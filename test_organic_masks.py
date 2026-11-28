@@ -11232,7 +11232,11 @@ class TestColorspaceConsistencyCheck(unittest.TestCase):
         import inspect
         body = inspect.getsource(App._tab_fixframes)
         self.assertIn("cs_peak", body)
-        self.assertIn("#4488FF", body)
+        # The colours live in one table now, read by the timeline.
+        self.assertIn("self._ff_kind_color(fa[\"kind\"])", body)
+        self.assertEqual(App.FF_KIND_COLORS["cs_peak"], "#4488FF")
+        self.assertNotEqual(App.FF_KIND_COLORS["cs_peak"],
+                            App.FF_KIND_COLORS["held"])
 
 
 class TestTopazExpansionProvider(unittest.TestCase):
