@@ -336,6 +336,7 @@ class App(tk.Tk):
         self._tab_sam()
         self._tab_pipeline()
         self._viewer_info_attach_all()
+        self._node_graph_install()
         # Range sync map for playback
         if not hasattr(self, "_range_synced"):
             self._range_synced = set()
@@ -348,6 +349,24 @@ class App(tk.Tk):
             self.show(_prefer[0] if _prefer else self._enabled_tabs[0])
         else:
             self.show("sam")
+
+    def _node_graph_install(self):
+        """Editions that ship node_graph.py beside this file (the
+        "Studio Toolbox Nodes" branch) get a node graph in place of the
+        tab bar; everywhere else the module is simply absent and
+        nothing changes. Not for a module-restricted window (the
+        pipeline CLI builds one)."""
+        self.node_graph = None
+        if self._enabled_tabs is not None:
+            return
+        try:
+            import node_graph
+        except ImportError:
+            return
+        try:
+            self.node_graph = node_graph.install(self)
+        except Exception as ex:
+            print(f"node graph not installed: {ex}", file=sys.stderr)
 
     def _add_venv_to_path(self):
         """Add ~/RifeApp/venv site-packages and Homebrew to PATH."""
@@ -36855,59 +36874,72 @@ def cs_convert(a, src, dst):
         self._pipeline_log(f"── {st['i'] + 1}/{len(st['steps'])} "
                            f"{self._pipeline_label(key)}: {os.path.basename(cur)}")
         try:
-            if key == "exr":
-                if os.path.isdir(cur):
-                    self._pipeline_log("  already a frame folder — skipped")
-                    return self._pipeline_next(cur)
-                self._e_accept(cur)
-                if not self.exr_file:
-                    raise RuntimeError("MOV → EXR did not accept the input")
-                self._erun()
-                if not self._e_running:
-                    raise RuntimeError("MOV → EXR did not start")
-                st["busy"] = lambda: self._e_running
-                st["result"] = lambda: self._pipeline_exr_out(cur)
-            elif key == "fixframes":
-                self._ff_accept(cur)
-                if not self.ff_input:
-                    raise RuntimeError("Fix Missing Frames did not accept the input")
-                self._ff_scan_start()
-                if not self._ff_busy:
-                    raise RuntimeError("the scan did not start")
-                st["busy"] = lambda: self._ff_busy
-                st["result"] = lambda: self._pipeline_ff_after_scan(cur)
-            elif key in ("upstudio", "detail", "upscale"):
-                accept, run, flag, tag = {
-                    "upstudio": (self._ups_accept, self._ups_run, "_ups_running", "UPSCALE"),
-                    "detail":   (self._det_accept, self._det_run, "_det_running", "DETAIL"),
-                    "upscale":  (self._usc_accept, self._usc_run, "_usc_running", "EXPAND"),
-                }[key]
-                accept(cur)
-                frames = {"upstudio": "_ups_frames", "detail": "_det_frames",
-                          "upscale": "_usc_frames"}[key]
-                if not getattr(self, frames, None):
-                    raise RuntimeError(f"{self._pipeline_label(key)} did not accept the input")
-                run()
-                if not getattr(self, flag):
-                    raise RuntimeError(f"{self._pipeline_label(key)} did not start")
-                root = self._adw_output_root(cur)
-                st["busy"] = lambda flag=flag: getattr(self, flag)
-                st["result"] = lambda root=root, tag=tag: self._pipeline_newest(root, tag)
-            elif key == "organic":
-                self._organic_load_folder(cur)
-                if not self.organic_frames:
-                    raise RuntimeError("Lens Studio did not accept the input")
-                self._organic_run()
-                if not self._organic_running:
-                    raise RuntimeError("Lens Studio did not start")
-                root = self._adw_output_root(cur)
-                st["busy"] = lambda: self._organic_running
-                st["result"] = lambda: self._pipeline_newest(root, self.LENS_OUT_NAME)
-            else:
-                raise RuntimeError(f"unknown step {key}")
+            skip = self._pipeline_launch(key, cur, st)
         except Exception as ex:
             return self._pipeline_finish(False, f"{self._pipeline_label(key)}: {ex}")
+        if skip is not None:
+            return self._pipeline_next(skip)
         self.after(500, self._pipeline_wait)
+
+    def _pipeline_launch(self, key, cur, st):
+        """Start module `key` on `cur` through its tab's own accept +
+        Run. Sets st["busy"] (is it still going?) and st["result"]
+        (where did it write? -- or _PIPELINE_WAIT_MORE) for the caller
+        to poll, and returns None; or returns a path when the step has
+        nothing to do and `cur` simply passes through. Raises when the
+        module refuses the input or does not start. Shared by the
+        Batch chain and the node graph (node_graph.py)."""
+        if key == "exr":
+            if os.path.isdir(cur):
+                self._pipeline_log("  already a frame folder — skipped")
+                return cur
+            self._e_accept(cur)
+            if not self.exr_file:
+                raise RuntimeError("MOV → EXR did not accept the input")
+            self._erun()
+            if not self._e_running:
+                raise RuntimeError("MOV → EXR did not start")
+            st["busy"] = lambda: self._e_running
+            st["result"] = lambda: self._pipeline_exr_out(cur)
+        elif key == "fixframes":
+            self._ff_accept(cur)
+            if not self.ff_input:
+                raise RuntimeError("Fix Missing Frames did not accept the input")
+            self._ff_scan_start()
+            if not self._ff_busy:
+                raise RuntimeError("the scan did not start")
+            st["busy"] = lambda: self._ff_busy
+            st["result"] = lambda: self._pipeline_ff_after_scan(cur)
+        elif key in ("upstudio", "detail", "upscale"):
+            accept, run, flag, tag = {
+                "upstudio": (self._ups_accept, self._ups_run, "_ups_running", "UPSCALE"),
+                "detail":   (self._det_accept, self._det_run, "_det_running", "DETAIL"),
+                "upscale":  (self._usc_accept, self._usc_run, "_usc_running", "EXPAND"),
+            }[key]
+            accept(cur)
+            frames = {"upstudio": "_ups_frames", "detail": "_det_frames",
+                      "upscale": "_usc_frames"}[key]
+            if not getattr(self, frames, None):
+                raise RuntimeError(f"{self._pipeline_label(key)} did not accept the input")
+            run()
+            if not getattr(self, flag):
+                raise RuntimeError(f"{self._pipeline_label(key)} did not start")
+            root = self._adw_output_root(cur)
+            st["busy"] = lambda flag=flag: getattr(self, flag)
+            st["result"] = lambda root=root, tag=tag: self._pipeline_newest(root, tag)
+        elif key == "organic":
+            self._organic_load_folder(cur)
+            if not self.organic_frames:
+                raise RuntimeError("Lens Studio did not accept the input")
+            self._organic_run()
+            if not self._organic_running:
+                raise RuntimeError("Lens Studio did not start")
+            root = self._adw_output_root(cur)
+            st["busy"] = lambda: self._organic_running
+            st["result"] = lambda: self._pipeline_newest(root, self.LENS_OUT_NAME)
+        else:
+            raise RuntimeError(f"unknown step {key}")
+        return None
 
     def _pipeline_exr_out(self, movie):
         out = os.path.join(os.path.dirname(movie), "EXR")
