@@ -34886,19 +34886,19 @@ def cs_convert(a, src, dst):
         self.ff_do_black = tk.BooleanVar(value=True)
         self.ff_do_held = tk.BooleanVar(value=True)
         self.ff_do_colorspace = tk.BooleanVar(value=True)
-        for var, label, tip in (
-            (self.ff_do_missing, "Missing files",
+        for var, label, _kind, tip in (
+            (self.ff_do_missing, "Missing files", "missing",
              "Frame numbers absent from the sequence.\n"
              "Read off the filenames, so it is exact.\n"
              "A movie cannot have these — the container\n"
              "always hands over a frame."),
-            (self.ff_do_black, "Black frames",
+            (self.ff_do_black, "Black frames", "black",
              "Frames that decoded to nothing.\nJudged on the brightest pixel, so a\n"
              "night exterior is not mistaken for one."),
-            (self.ff_do_held, "Held / dropped frames",
+            (self.ff_do_held, "Held / dropped frames", "held",
              "The previous frame repeated — what a\ndropped frame looks like coming out of\n"
              "a movie, where the numbering cannot\ntell you anything."),
-            (self.ff_do_colorspace, "Color space",
+            (self.ff_do_colorspace, "Color space", "cs_peak",
              "Catches a sequence that switched\nprocessing partway through — the peak,\n"
              "black floor, or colour balance jumps\nby more than this clip's own frames\n"
              "ever differ from each other.\n\n"
@@ -34909,14 +34909,27 @@ def cs_convert(a, src, dst):
              "or a slow fade will not trip it. A\ngenuine flash, muzzle flare, or hard cut\n"
              "can look the same from statistics\nalone, so check the frame before treating\n"
              "a hit as broken.")):
+            # Each detector's name wears the colour its hits get on the
+            # timeline and in the Found list, with a swatch of the box
+            # itself, so the three places read as one legend.
+            _kc = self._ff_kind_color(_kind)
             _r = tk.Frame(c_det, bg=S); _r.pack(fill="x", pady=1)
-            tk.Checkbutton(_r, text=label, variable=var, bg=S, fg=W,
-                selectcolor=R, activebackground=S, activeforeground=W,
+            tk.Checkbutton(_r, text=label, variable=var, bg=S, fg=_kc,
+                selectcolor="#1A1A1A", activebackground=S,
+                activeforeground=_kc,
                 font=FSM, highlightthickness=0, bd=0).pack(side="left")
+            tk.Frame(_r, bg=_kc, width=10, height=10).pack(
+                side="left", padx=(6, 0))
             _i = tk.Label(_r, text="\u24d8", font=FSM, bg=S, fg="#555555",
                           cursor="hand2")
-            _i.pack(side="left", padx=(4, 0))
+            _i.pack(side="left", padx=(6, 0))
             self._tooltip(tip)(_i)
+        _r = tk.Frame(c_det, bg=S); _r.pack(fill="x", pady=(1, 0))
+        tk.Label(_r, text="Unreadable files are always flagged",
+                 font=FSM, bg=S, fg=self._ff_kind_color("corrupt")
+                 ).pack(side="left", padx=(22, 0))
+        tk.Frame(_r, bg=self._ff_kind_color("corrupt"), width=10,
+                 height=10).pack(side="left", padx=(6, 0))
 
         self.ff_sens = tk.DoubleVar(value=1.0)
         _srow = tk.Frame(c_det, bg=S); _srow.pack(fill="x", pady=(6, 0))
@@ -35009,6 +35022,12 @@ def cs_convert(a, src, dst):
         _hdr = tk.Frame(_fftb, bg=BG); _hdr.pack(fill="x")
         tk.Label(_hdr, text="Work frames", font=FM, bg=BG, fg=G,
                  anchor="w").pack(side="left")
+        # A scan is a suggestion: a flash or a hard cut can look like a
+        # fault. These take markers off so Fix leaves those frames be.
+        self._mkbtn(_hdr, "Clear all in range", self._ff_clear_range
+                    ).pack(side="right", padx=(4, 0))
+        self._mkbtn(_hdr, "Clear selected frame", self._ff_clear_current
+                    ).pack(side="right")
         _row2 = tk.Frame(_fftb, bg=BG); _row2.pack(fill="x")
 
         def _ff_frame_color(i):
@@ -35016,15 +35035,16 @@ def cs_convert(a, src, dst):
             glance instead of only as a list of numbers."""
             for fa in self.ff_faults:
                 if fa["first"] <= i <= fa["last"]:
-                    return {"missing": "#CC4444", "black": "#AA44CC",
-                            "corrupt": "#FF8800",
-                            "cs_peak": "#4488FF", "cs_black": "#4488FF",
-                            "cs_bal": "#4488FF"}.get(fa["kind"], "#CCAA44")
+                    return self._ff_kind_color(fa["kind"])
             return None
         self.ff_frame_cb = self._timeline(_row2,
             lambda i: self._ff_show_frame(i), fill=True,
             get_frame_color=_ff_frame_color, taller=True,
             show_numbers=True)
+        # Right-click a marked frame -> Clear marker. Button-2 and
+        # Ctrl-click as well: a Mac trackpad's "right click" is either.
+        for _ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            self.ff_frame_cb.canvas.bind(_ev, self._ff_timeline_menu)
 
         _lf = tk.Frame(rf, bg=S2, highlightthickness=1,
                        highlightbackground=BD)
@@ -35412,15 +35432,24 @@ def cs_convert(a, src, dst):
         except Exception:
             pass
 
-    def _ff_scan_done(self):
-        self._ff_scan_reset()
+    # One colour per detector, used by the Detection ticks, the Found
+    # list and the timeline boxes alike.
+    FF_KIND_COLORS = {"missing": "#CC4444", "black": "#AA44CC",
+                      "held": "#CCAA44", "corrupt": "#FF8800",
+                      "cs_peak": "#4488FF", "cs_black": "#4488FF",
+                      "cs_bal": "#4488FF"}
+
+    @classmethod
+    def _ff_kind_color(cls, kind):
+        return cls.FF_KIND_COLORS.get(kind, "#CCAA44")
+
+    def _ff_list_refresh(self):
+        """The Found card from ff_faults: the counts line and one row
+        per marker, each in its detector's colour."""
         self.ff_list.delete(0, "end")
-        n = len(self.ff_faults)
-        if not n:
+        if not self.ff_faults:
             self.ff_result_lbl.configure(
-                text="No faults found. Nothing to fix.", fg="#66CC66")
-            self.log(self.ff_log_txt, "Scan clean \u2014 no faults.", "ok")
-            self._ff_redraw()
+                text="No faults marked. Nothing to fix.", fg="#66CC66")
             return
         counts = {}
         for fa in self.ff_faults:
@@ -35429,11 +35458,123 @@ def cs_convert(a, src, dst):
             text="  ".join(f"{v} {k}" for k, v in sorted(counts.items())),
             fg="#DDAA44")
         for fa in self.ff_faults:
-            span = (f"{fa['first']}" if fa["first"] == fa["last"]
-                    else f"{fa['first']}\u2013{fa['last']}")
+            # Numbered as the timeline boxes are (from 1).
+            span = (f"{fa['first'] + 1}" if fa["first"] == fa["last"]
+                    else f"{fa['first'] + 1}\u2013{fa['last'] + 1}")
             self.ff_list.insert("end", f"{fa['kind']:9s} {span}")
+            try:
+                c = self._ff_kind_color(fa["kind"])
+                self.ff_list.itemconfig("end", fg=c, selectforeground=c)
+            except Exception:
+                pass
+
+    def _ff_scan_done(self):
+        self._ff_scan_reset()
+        n = len(self.ff_faults)
+        self._ff_list_refresh()
+        if not n:
+            self.ff_result_lbl.configure(
+                text="No faults found. Nothing to fix.", fg="#66CC66")
+            self.log(self.ff_log_txt, "Scan clean \u2014 no faults.", "ok")
+            self._ff_redraw()
+            return
         self.log(self.ff_log_txt, f"Found {n} fault(s).", "hi")
         self._ff_redraw()
+
+    # ── clearing markers ─────────────────────────────────────────────
+    # A marker is a frame Fix will rebuild. Clearing one says "this is
+    # not a fault" -- the frame is then left exactly as it is.
+
+    @staticmethod
+    def _ff_faults_without(faults, lo, hi):
+        """`faults` with frames lo..hi (inclusive) unmarked: a marker
+        wholly inside goes, one that straddles an edge is trimmed, one
+        that spans the range is split in two."""
+        out = []
+        for fa in faults:
+            a, b = fa["first"], fa["last"]
+            if b < lo or a > hi:
+                out.append(fa)
+                continue
+            if a < lo:
+                out.append({**fa, "first": a, "last": lo - 1})
+            if b > hi:
+                out.append({**fa, "first": hi + 1, "last": b})
+        return out
+
+    def _ff_clear_markers(self, lo, hi, what=""):
+        """Unmark frames lo..hi; returns how many frames lost a marker."""
+        if self._ff_busy:
+            self.log(self.ff_log_txt, "Busy \u2014 wait for the scan or "
+                     "fix to finish.", "err")
+            return 0
+        lo, hi = int(min(lo, hi)), int(max(lo, hi))
+        marked = lambda fs: {i for fa in fs
+                             for i in range(fa["first"], fa["last"] + 1)}
+        before = marked(self.ff_faults)
+        self.ff_faults = self._ff_faults_without(self.ff_faults, lo, hi)
+        n = len(before - marked(self.ff_faults))
+        self._ff_list_refresh()
+        self._ff_redraw()
+        if n:
+            self.log(self.ff_log_txt,
+                     f"Cleared {n} marked frame(s){what}. "
+                     f"{len(self.ff_faults)} marker(s) left.", "hi")
+        else:
+            self.log(self.ff_log_txt, f"No markers{what} to clear.", "dim")
+        return n
+
+    def _ff_clear_current(self):
+        """Button: the marker on the frame being shown."""
+        i = getattr(self, "_ff_idx", 0)
+        return self._ff_clear_markers(i, i, f" on frame {i + 1}")
+
+    def _ff_clear_range(self):
+        """Button: every marker inside the range slider's span (the
+        whole clip when the slider is fully open)."""
+        n = len(self.ff_names)
+        v0, v1 = 0, n
+        try:
+            v0, v1 = self.ff_range_bar.get_range()
+        except Exception:
+            pass
+        if v1 <= v0:
+            v0, v1 = 0, n
+        return self._ff_clear_markers(v0, max(v0, v1 - 1),
+                                      f" in range {v0 + 1}\u2013{max(v0 + 1, v1)}")
+
+    def _ff_fault_at(self, i):
+        for fa in self.ff_faults:
+            if fa["first"] <= i <= fa["last"]:
+                return fa
+        return None
+
+    def _ff_timeline_menu(self, e):
+        """Right-click on the timeline: Clear marker, for a marked
+        frame. Nothing pops up on an unmarked one."""
+        try:
+            i = self.ff_frame_cb.hit(e.x)
+        except Exception:
+            return "break"
+        fa = self._ff_fault_at(i)
+        if fa is None:
+            return "break"
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label=f"Clear marker (frame {i + 1}, {fa['kind']})",
+                      command=lambda: self._ff_clear_markers(
+                          i, i, f" on frame {i + 1}"))
+        if fa["last"] > fa["first"]:
+            m.add_command(
+                label=f"Clear whole marker (frames {fa['first'] + 1}"
+                      f"\u2013{fa['last'] + 1})",
+                command=lambda: self._ff_clear_markers(
+                    fa["first"], fa["last"],
+                    f" on frames {fa['first'] + 1}\u2013{fa['last'] + 1}"))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+        return "break"
 
     def _ff_goto_fault(self, _e=None):
         sel = self.ff_list.curselection()
@@ -35488,12 +35629,13 @@ def cs_convert(a, src, dst):
             if fa["first"] <= i <= fa["last"]:
                 cv.create_text(8, 8, anchor="nw",
                     text=f"{fa['kind'].upper()}  \u2014  this frame is "
-                         f"marked for repair", font=FM, fill="#FF6666")
+                         f"marked for repair", font=FM,
+                    fill=self._ff_kind_color(fa["kind"]))
                 return
 
     def _ff_redraw(self):
         try:
-            self.ff_frame_cb.redraw()
+            self.ff_frame_cb.refresh()
         except Exception:
             pass
         self._ff_show_frame(getattr(self, "_ff_idx", 0))
