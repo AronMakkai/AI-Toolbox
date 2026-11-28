@@ -21120,5 +21120,100 @@ class TestFalKeyTestSaysWhy(unittest.TestCase):
         self.assertIn("self._fal_clean_key(", inspect.getsource(App._fal_save_key))
 
 
+class TestFixFramesMarkers(unittest.TestCase):
+    """Fix Missing Frames: one colour per detector across the Detection
+    ticks, the Found list and the timeline; markers can be cleared for
+    the selected frame, for the range slider's span, or by right-click
+    on a marked frame."""
+
+    def test_one_colour_table_for_ticks_list_and_timeline(self):
+        import inspect
+        self.assertEqual(App._ff_kind_color("missing"), "#CC4444")
+        self.assertEqual(App._ff_kind_color("black"), "#AA44CC")
+        self.assertEqual(App._ff_kind_color("held"), "#CCAA44")
+        self.assertEqual(App._ff_kind_color("corrupt"), "#FF8800")
+        for k in ("cs_peak", "cs_black", "cs_bal"):
+            self.assertEqual(App._ff_kind_color(k), "#4488FF")
+        ui = inspect.getsource(App._tab_fixframes)
+        self.assertIn("_kc = self._ff_kind_color(_kind)", ui)
+        self.assertIn("fg=_kc", ui)
+        self.assertIn("return self._ff_kind_color(fa[\"kind\"])", ui)
+        self.assertNotIn('"#AA44CC"', ui)                 # no second table
+        self.assertIn("itemconfig", inspect.getsource(App._ff_list_refresh))
+        for s in ('"Clear all in range", self._ff_clear_range',
+                  '"Clear selected frame", self._ff_clear_current',
+                  '"<Button-3>", "<Button-2>", "<Control-Button-1>"',
+                  "self._ff_timeline_menu"):
+            self.assertIn(s, ui)
+
+    def test_unmarking_trims_and_splits(self):
+        F = lambda k, a, b: {"kind": k, "first": a, "last": b}
+        fs = [F("missing", 8, 8), F("black", 14, 15), F("held", 21, 25)]
+        f = App._ff_faults_without
+        self.assertEqual(f(fs, 8, 8), fs[1:])
+        self.assertEqual(f(fs, 23, 23), fs[:2] + [F("held", 21, 22), F("held", 24, 25)])
+        self.assertEqual(f(fs, 15, 22), [fs[0], F("black", 14, 14), F("held", 23, 25)])
+        self.assertEqual(f(fs, 0, 99), [])
+        self.assertEqual(f(fs, 30, 40), fs)
+        self.assertEqual(fs[2], F("held", 21, 25))        # input untouched
+
+    def _app(self):
+        app = App.__new__(App)
+        app._ff_busy = False
+        app.ff_faults = [{"kind": "missing", "first": 8, "last": 8},
+                         {"kind": "black", "first": 14, "last": 15},
+                         {"kind": "held", "first": 21, "last": 23}]
+        app.ff_names = ["f"] * 40
+        app.logs = []
+        app.ff_log_txt = None
+        app.log = lambda w, m, tag="dim": app.logs.append(m)
+        app._ff_list_refresh = lambda: None
+        app._ff_redraw = lambda: None
+        return app
+
+    def test_clear_selected_frame_and_range(self):
+        app = self._app()
+        app._ff_idx = 22
+        self.assertEqual(app._ff_clear_current(), 1)
+        self.assertEqual([(f["first"], f["last"]) for f in app.ff_faults],
+                         [(8, 8), (14, 15), (21, 21), (23, 23)])
+        self.assertIn("frame 23", app.logs[-1])           # timeline numbering
+        app._ff_idx = 0
+        self.assertEqual(app._ff_clear_current(), 0)
+        class RB:
+            def get_range(self): return (10, 22)
+        app.ff_range_bar = RB()
+        self.assertEqual(app._ff_clear_range(), 3)        # 14, 15, 21
+        self.assertEqual([(f["first"], f["last"]) for f in app.ff_faults],
+                         [(8, 8), (23, 23)])
+        app._ff_busy = True
+        self.assertEqual(app._ff_clear_current(), 0)
+
+    def test_right_click_menu_only_on_a_marked_frame(self):
+        import unittest.mock as um
+        app = self._app()
+        class CB:
+            def __init__(self, i): self.i = i
+            def hit(self, x): return self.i
+        made = []
+        class M:
+            def __init__(self, *a, **k): self.items = []; made.append(self)
+            def add_command(self, label, command): self.items.append((label, command))
+            def tk_popup(self, x, y): pass
+            def grab_release(self): pass
+        E = type("E", (), {"x": 5, "x_root": 0, "y_root": 0})
+        with um.patch.object(ai_toolbox.tk, "Menu", M):
+            app.ff_frame_cb = CB(3)
+            self.assertEqual(app._ff_timeline_menu(E()), "break")
+            self.assertEqual(made, [])
+            app.ff_frame_cb = CB(22)
+            app._ff_timeline_menu(E())
+        labels = [l for l, _c in made[0].items]
+        self.assertEqual(labels, ["Clear marker (frame 23, held)",
+                                  "Clear whole marker (frames 22–24)"])
+        made[0].items[1][1]()
+        self.assertEqual([f["kind"] for f in app.ff_faults], ["missing", "black"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
