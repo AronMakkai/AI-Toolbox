@@ -9,6 +9,7 @@ as…". This runs one input -- a movie or a frame folder -- through the
 ticked modules in order, each one's output folder feeding the next,
 exactly as the tabs would. A movie is converted by MOV -> EXR first.
 
+    python pipeline.py run --script chain.stscript [--input shot.mov]
     python pipeline.py list
     python pipeline.py show --preset NAME-or-file.json
     python pipeline.py run --preset NAME-or-file.json --input shot.mov
@@ -75,7 +76,60 @@ def cmd_show(args):
     return 0
 
 
+def cmd_run_script(args):
+    """Run a Studio Toolbox script (*.stscript, saved from the node
+    graph): every node in order, each with its own settings."""
+    try:
+        import node_graph
+    except ImportError:
+        sys.exit("this edition has no node graph (node_graph.py is missing)")
+    try:
+        script = node_graph.read_script(args.script)
+    except Exception as ex:
+        sys.exit(f"could not read script {args.script!r}: {ex}")
+    probs = node_graph.check(script, args.input)
+    if probs:
+        sys.exit(" ".join(probs))
+    App = _app_class()
+    app = App(modules=["pipeline"], title="Script")
+    app.withdraw()
+    result = {"ok": False, "outputs": {}, "error": None,
+              "script": os.path.abspath(args.script), "input": args.input}
+
+    def on_log(msg):
+        if not args.quiet:
+            print(msg, flush=True)
+        if msg.startswith("\u2716") and not result["error"]:
+            result["error"] = msg[1:].strip()
+
+    def on_done(ok, outputs):
+        result["ok"] = bool(ok)
+        # node id -> folder, plus the node's type for the caller
+        result["outputs"] = {
+            nid: {"type": node_graph.node(script, nid)["type"], "path": p}
+            for nid, p in outputs.items()}
+        app.after(100, app.destroy)
+
+    try:
+        node_graph.run_script(app, script, input_override=args.input,
+                              on_log=on_log, on_done=on_done)
+    except Exception as ex:
+        result["error"] = str(ex)
+        print(f"\u2716 {ex}", file=sys.stderr)
+        app.destroy()
+    else:
+        app.mainloop()
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=1)
+    return 0 if result["ok"] else 1
+
+
 def cmd_run(args):
+    if getattr(args, "script", None):
+        return cmd_run_script(args)
+    if not args.preset or not args.input:
+        sys.exit("run needs --script FILE, or --preset NAME with --input PATH")
     App = _app_class()
     preset = _read_preset(App, args.preset)
     steps = list(args.steps) if args.steps else None
@@ -124,8 +178,11 @@ def main(argv=None):
     sp = sub.add_parser("show", help="print a preset's JSON")
     sp.add_argument("--preset", required=True, help="preset name or .json path")
     rp = sub.add_parser("run", help="run a preset on an input")
-    rp.add_argument("--preset", required=True, help="preset name or .json path")
-    rp.add_argument("--input", required=True, help="a movie, or a frame folder")
+    rp.add_argument("--script", metavar="FILE",
+                    help="a Studio Toolbox script (*.stscript) from the node graph")
+    rp.add_argument("--preset", help="preset name or .json path")
+    rp.add_argument("--input", help="a movie, or a frame folder (with "
+                    "--script: replaces the script's Input)")
     rp.add_argument("--steps", nargs="+", metavar="STEP",
                     help="override the preset's steps: " + " ".join(STEP_KEYS))
     rp.add_argument("--json", metavar="FILE", help="write the result here")
