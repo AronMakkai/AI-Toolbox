@@ -2,7 +2,7 @@ STUDIO TOOLBOX — INSTALL (macOS)
 =================================
 
 1. INSTALL THE APP
-   Drag "Studio-Toolbox" onto the "Applications" folder in this window.
+   Drag "Studio-Toolbox-Nodes" onto the "Applications" folder in this window.
 
 2. LET macOS RUN IT (one time)
    The app is not signed with a paid Apple Developer ID, so macOS will
@@ -14,13 +14,13 @@ STUDIO TOOLBOX — INSTALL (macOS)
 
    b) Open Terminal (Spotlight -> "Terminal") and paste:
 
-        xattr -cr /Applications/Studio-Toolbox.app
-        chmod +x /Applications/Studio-Toolbox.app/Contents/MacOS/Studio-Toolbox
-        open /Applications/Studio-Toolbox.app
+        xattr -cr /Applications/Studio-Toolbox-Nodes.app
+        chmod +x /Applications/Studio-Toolbox-Nodes.app/Contents/MacOS/Studio-Toolbox-Nodes
+        open /Applications/Studio-Toolbox-Nodes.app
 
    If macOS still refuses: right-click the app -> Open -> "Open",
    or System Settings -> Privacy & Security -> scroll to the
-   "Studio-Toolbox was blocked" line -> "Open Anyway".
+   "Studio-Toolbox-Nodes was blocked" line -> "Open Anyway".
 
 3. PYTHON (one time, automatic)
    The first time you open the app on a Mac with no Python set up,
@@ -32,7 +32,7 @@ STUDIO TOOLBOX — INSTALL (macOS)
 
    Already have a conda env with torch? Choose Cancel and launch once
    from a Terminal where that env is active:
-        open /Applications/Studio-Toolbox.app
+        open /Applications/Studio-Toolbox-Nodes.app
    The app remembers that Python and starts from the Dock after.
 
 4. FIRST RUN — SETUP TAB

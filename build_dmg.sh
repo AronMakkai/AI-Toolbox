@@ -18,8 +18,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 # Hyphenated on disk (bundle, executable, DMG) so no path needs quoting
 # in Finder, Terminal or the xattr hint below; the display name has the
 # space.
-APP_NAME="Studio-Toolbox"
-DISPLAY_NAME="Studio Toolbox"
+APP_NAME="Studio-Toolbox-Nodes"
+DISPLAY_NAME="Studio Toolbox Nodes"
 VERSION="1.0"
 TOOLBOX="$DIR/ai_toolbox.py"
 ICON="$DIR/AppIcon.icns"          # optional -- ignored if missing
@@ -62,7 +62,7 @@ cat > "$APP/Contents/Info.plist" << PLIST
 <dict>
     <key>CFBundleName</key><string>$APP_NAME</string>
     <key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
-    <key>CFBundleIdentifier</key><string>com.aronmakkai.aitoolbox</string>
+    <key>CFBundleIdentifier</key><string>com.aronmakkai.studiotoolboxnodes</string>
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -83,6 +83,9 @@ fi
 
 cp "$TOOLBOX" "$APP/Contents/Resources/ai_toolbox.py"
 [ -f "$DIR/pipeline.py" ] && cp "$DIR/pipeline.py" "$APP/Contents/Resources/pipeline.py"
+# The node graph that replaces the tab bar on this branch: ai_toolbox.py
+# picks it up simply by finding it beside itself.
+cp "$DIR/node_graph.py" "$APP/Contents/Resources/node_graph.py"
 # The one-time Python setup the launcher offers when it finds no
 # usable Python (and the DMG's "Set Up Python.command" runs).
 cp "$DIR/tools/setup_python.sh" "$APP/Contents/Resources/setup_python.sh"
@@ -151,7 +154,7 @@ if [ -z "$PYTHON" ]; then
     # a Terminal window so the download and install are visible, and
     # it reopens the app when done.
     APP_PATH="$(cd "$DIR/../.." && pwd)"
-    CHOICE=$(osascript -e 'display dialog "Studio Toolbox needs a Python with its libraries (torch, OpenCV, OpenEXR…), and none was found on this Mac.\n\nSet it up now? A Terminal window will open and install everything into your home folder (~/.ai_toolbox) — a few GB, 10–20 minutes, no password needed. The app opens by itself when it is done.\n\nIf you already have a conda env with torch, choose Cancel and launch once from a Terminal where that env is active:\n  open /Applications/Studio-Toolbox.app" with title "Studio Toolbox — first-time setup" buttons {"Cancel", "Set up now"} default button "Set up now" with icon note' 2>/dev/null)
+    CHOICE=$(osascript -e 'display dialog "Studio Toolbox needs a Python with its libraries (torch, OpenCV, OpenEXR…), and none was found on this Mac.\n\nSet it up now? A Terminal window will open and install everything into your home folder (~/.ai_toolbox) — a few GB, 10–20 minutes, no password needed. The app opens by itself when it is done.\n\nIf you already have a conda env with torch, choose Cancel and launch once from a Terminal where that env is active:\n  open /Applications/Studio-Toolbox-Nodes.app" with title "Studio Toolbox — first-time setup" buttons {"Cancel", "Set up now"} default button "Set up now" with icon note' 2>/dev/null)
     if [[ "$CHOICE" == *"Set up now"* ]]; then
         RUN="$HOME/.ai_toolbox/setup_python.command"
         mkdir -p "$HOME/.ai_toolbox"
@@ -181,7 +184,7 @@ echo "App bundle built: $APP"
 #    accepts "-" as a self-identity, no Apple account needed). This
 #    does NOT satisfy Gatekeeper's "identified developer" check, so
 #    first launch on another Mac still needs either right-click ->
-#    Open -> Open Anyway, or:  xattr -cr /Applications/Studio-Toolbox.app
+#    Open -> Open Anyway, or:  xattr -cr /Applications/Studio-Toolbox-Nodes.app
 #    What it DOES fix is a separate, more confusing failure --
 #    "Studio Toolbox is damaged and can't be opened" -- which unsigned
 #    apps can hit depending on how they were zipped/AirDropped/
@@ -264,7 +267,7 @@ fi
 
 echo ""
 echo "Done — $DMG_NAME"
-echo "    Open DMG → drag Studio-Toolbox to Applications →"
+echo "    Open DMG → drag Studio-Toolbox-Nodes to Applications →"
 echo "    double-click 'Fix Permissions.command' (or follow READ ME FIRST) → launch"
 echo ""
 open "$DIR"

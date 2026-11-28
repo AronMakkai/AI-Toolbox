@@ -1,5 +1,7 @@
 # Studio Toolbox
 
+> **This is the `studio-toolbox-nodes` branch — Studio Toolbox Nodes.** The row of module tabs is replaced by a node graph: add modules as nodes, wire them into a chain (red wire = movie, yellow = image sequence; MOV → EXR converts), click a node to edit its own settings, and save the graph as a Studio Toolbox script (`*.stscript`) that runs without the UI: `python pipeline.py run --script chain.stscript --input shot.mov`. It replaces the Batch tab of the `studio-toolbox` branch.
+
 A Python/Tkinter desktop application for VFX workflows on macOS.
 
 Studio Toolbox is AI-Toolbox without the ADW modules (ADW-Blur,
