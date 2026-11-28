@@ -525,8 +525,12 @@ class NodeGraphUI:
                                                     COL_UNK)
 
     def _wire_points(self, x0, y0, x1, y1):
-        dx = max(30, abs(x1 - x0) // 2)
-        return (x0, y0, x0 + dx, y0, x1 - dx, y1, x1, y1)
+        # Turn inside the gap between two columns of nodes, so a wire
+        # to a lower row drops beside its source instead of running
+        # behind the next node and seeming to come out of it.
+        dx = 18
+        return (x0, y0, x0 + dx, y0, x0 + dx, y1, x1 - dx, y1, x1, y1) \
+            if abs(y1 - y0) > 4 else (x0, y0, x1, y1)
 
     def redraw(self):
         cv, at, s = self.cv, self.at, self.script
