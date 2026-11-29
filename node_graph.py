@@ -3,24 +3,34 @@
 Present beside ai_toolbox.py only on the "studio-toolbox-nodes" branch;
 ai_toolbox.App._node_graph_install() imports it when it is there.
 
-The idea: instead of ticking modules in a Batch tab, each module is a
-node. Nodes are wired left to right into a chain (or a tree: one output
-can feed several nodes), each node keeps its OWN copy of its module's
-settings -- so the same module can appear twice with different settings
--- and the whole graph is saved as a Studio Toolbox script
+The strip always starts with the Input and ends with the Output: two
+blocks, one at either end, that are not nodes to add or delete. Between
+them each module is a node. Nodes are not placed by hand -- layout()
+works out where everything sits from the wires alone: evenly spaced
+columns, the stream from Input to Output on the top row, and every
+branch on a row of its own underneath.
+
+A node can branch: its output feeds a second (third...) node on the
+next row down. An EXR Merge node brings a branch back into the stream
+as a named EXR layer -- so one Lens Studio branch can become the layer
+"lens_smudge" and another, with different settings, "aberration", both
+riding in the same final EXR beside the main image. Each node keeps its
+OWN copy of its module's settings, so a module can appear any number
+of times. The whole graph is saved as a Studio Toolbox script
 (*.stscript, JSON) that pipeline.py runs without the UI.
 
 Wires are coloured by what flows through them:
     red     a movie file (MOV / MP4 / MXF ...)
     yellow  an image sequence (EXR, or PNG / TIFF / DPX frames)
-    grey    not known yet (an Input node with nothing chosen)
-Only the "MOV -> EXR" node takes a red wire; wiring a movie into any
-other node drops a MOV -> EXR node in between automatically.
+    grey    not known yet (nothing chosen for the Input)
+Only the "MOV -> EXR" node takes a red wire; a movie reaching any
+other node gets a MOV -> EXR node dropped in before it automatically.
 
 Two layers, kept apart on purpose:
-  * the script functions at the top (new_script, kind_of, order,
-    run_script ...) work on a plain dict and an App, with no widgets,
-    so the CLI and the tests use exactly what the window uses;
+  * the script functions at the top (new_script, insert_after,
+    branch_from, merge_back, layout, order, run_script ...) work on a
+    plain dict and an App, with no widgets, so the CLI and the tests
+    use exactly what the window uses;
   * NodeGraphUI draws the strip and edits that dict.
 
 Running goes through App._pipeline_launch -- the same accept + Run the
@@ -47,8 +57,13 @@ NODE_TYPES = (
     ("detail",    "Detail Studio",      "detail"),
     ("upscale",   "Expansion Studio",   "upscale"),
     ("organic",   "Lens Studio",        "organic"),
+    ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
+# Input and Output are not nodes to add or remove: there is always one
+# of each, a block at either end of the strip. These are what a user
+# can put between them.
+ADDABLE = tuple(t for t, _l, _m in NODE_TYPES if t not in ("input", "output"))
 _LABEL = {t: l for t, l, _m in NODE_TYPES}
 _MODULE = {t: m for t, _l, m in NODE_TYPES}
 
@@ -79,20 +94,27 @@ COL_UNK = "#666666"      # grey: nothing chosen yet
 # ══ the script: a plain dict ═════════════════════════════════════════
 
 def new_script(name="untitled"):
-    return {"kind": SCRIPT_KIND, "version": 1, "name": name,
-            "nodes": [], "edges": []}
+    """An empty script: the Input and the Output, joined."""
+    s = {"kind": SCRIPT_KIND, "version": 2, "name": name,
+         "nodes": [], "edges": []}
+    a = add_node(s, "input")
+    b = add_node(s, "output")
+    s["edges"].append([a["id"], b["id"]])
+    return s
 
 
-def add_node(script, ntype, x=40, y=40, **extra):
+def add_node(script, ntype, **extra):
     if ntype not in _LABEL:
         raise ValueError(f"unknown node type {ntype!r}")
     used = {n["id"] for n in script["nodes"]}
     i = 1
     while f"n{i}" in used:
         i += 1
-    node = {"id": f"n{i}", "type": ntype, "x": int(x), "y": int(y)}
+    node = {"id": f"n{i}", "type": ntype}
     if ntype in INPUT_LAYER_DEFAULT_ON:
         node["keep_input"] = True
+    if ntype == "merge":
+        node["layer"] = "layer"
     node.update(extra)
     script["nodes"].append(node)
     return node
@@ -105,36 +127,90 @@ def node(script, nid):
     return None
 
 
-def source_of(script, nid):
-    """The node feeding `nid`, or None (a node has one input)."""
-    for a, b in script["edges"]:
-        if b == nid:
-            return a
+def the(script, ntype):
+    """The script's one Input or Output."""
+    for n in script["nodes"]:
+        if n["type"] == ntype:
+            return n
     return None
 
 
-def targets_of(script, nid):
-    return [b for a, b in script["edges"] if a == nid]
+# An edge is [src, dst] for a node's main input, or [src, dst, "layer"]
+# for the second input of an EXR Merge: the branch whose image becomes
+# a layer of the stream passing through the merge.
+
+def _port(e):
+    return e[2] if len(e) > 2 else "in"
+
+
+def source_of(script, nid):
+    """The node feeding `nid`'s main input, or None."""
+    for e in script["edges"]:
+        if e[1] == nid and _port(e) == "in":
+            return e[0]
+    return None
+
+
+def layer_source_of(script, nid):
+    """The node feeding an EXR Merge's layer input, or None."""
+    for e in script["edges"]:
+        if e[1] == nid and _port(e) == "layer":
+            return e[0]
+    return None
+
+
+def sources_of(script, nid):
+    return [e[0] for e in script["edges"] if e[1] == nid]
+
+
+def targets_of(script, nid, port=None):
+    return [e[1] for e in script["edges"]
+            if e[0] == nid and (port is None or _port(e) == port)]
+
+
+def disconnect(script, a, b, port=None):
+    script["edges"] = [e for e in script["edges"]
+                       if not (e[0] == a and e[1] == b
+                               and (port is None or _port(e) == port))]
 
 
 def remove_node(script, nid):
-    script["nodes"] = [n for n in script["nodes"] if n["id"] != nid]
-    script["edges"] = [e for e in script["edges"] if nid not in e]
-
-
-def disconnect(script, a, b):
-    script["edges"] = [e for e in script["edges"] if list(e) != [a, b]]
+    """Take a node out and close the gap: whatever fed its main input
+    now feeds whatever it fed. The Input and Output cannot go."""
+    n = node(script, nid)
+    if n is None or n["type"] in ("input", "output"):
+        return False
+    src = source_of(script, nid)
+    outs = [e for e in script["edges"] if e[0] == nid]
+    script["nodes"] = [m for m in script["nodes"] if m["id"] != nid]
+    edges = []
+    for e in script["edges"]:
+        if e[0] == nid:
+            continue
+        if e[1] == nid:
+            # The wire into the node becomes the wires out of it, in the
+            # same place in the list: the order of a node's wires is
+            # what decides which one stays on its row.
+            if _port(e) == "in" and src:
+                edges.extend([src, o[1]] + list(o[2:]) for o in outs)
+            continue
+        edges.append(e)
+    script["edges"] = edges
+    enforce_converters(script)
+    return True
 
 
 def is_upstream(script, a, b):
-    """True when `a` is `b` or feeds it, however far up."""
-    seen = set()
-    cur = b
-    while cur is not None and cur not in seen:
+    """True when `a` is `b` or feeds it, by any input, however far up."""
+    seen, todo = set(), [b]
+    while todo:
+        cur = todo.pop()
         if cur == a:
             return True
+        if cur in seen:
+            continue
         seen.add(cur)
-        cur = source_of(script, cur)
+        todo.extend(sources_of(script, cur))
     return False
 
 
@@ -159,76 +235,196 @@ def kind_of(script, nid):
     return "exr"
 
 
-def connect(script, a, b):
-    """Wire a -> b. Returns the list of node ids inserted on the way
-    (a MOV -> EXR when a movie is wired into anything else). Raises
-    ValueError for a wire that cannot exist."""
+def connect(script, a, b, port="in"):
+    """Wire a -> b (b's main input, or port="layer" on an EXR Merge).
+    Returns the ids of nodes inserted on the way (a MOV -> EXR when a
+    movie is wired into anything else). Raises ValueError for a wire
+    that cannot exist."""
     na, nb = node(script, a), node(script, b)
     if na is None or nb is None or a == b:
         raise ValueError("no such connection")
     if nb["type"] == "input":
-        raise ValueError("An Input has no input.")
+        raise ValueError("The Input has no input.")
     if na["type"] == "output":
-        raise ValueError("An Output is the end of a chain.")
+        raise ValueError("The Output is the end of the chain.")
+    if port == "layer" and nb["type"] != "merge":
+        raise ValueError("Only an EXR Merge has a layer input.")
     if is_upstream(script, b, a):
         raise ValueError("That would make a loop.")
-    script["edges"] = [e for e in script["edges"] if e[1] != b]   # one input
-    script["edges"].append([a, b])
+    script["edges"] = [e for e in script["edges"]
+                       if not (e[1] == b and _port(e) == port)]   # one per port
+    script["edges"].append([a, b] if port == "in" else [a, b, port])
     return enforce_converters(script)
 
 
+def insert_after(script, after_id, ntype, **extra):
+    """A new node on the stream right after `after_id`: it takes over
+    that node's main-stream target (the next node along its row)."""
+    nxt = main_target_of(script, after_id)
+    n = add_node(script, ntype, **extra)
+    if nxt:
+        # In place, so the new node keeps the old wire's turn (and with
+        # it the row) among whatever else after_id feeds.
+        i = [k for k, e in enumerate(script["edges"])
+             if e[0] == after_id and e[1] == nxt and _port(e) == "in"][0]
+        script["edges"][i] = [after_id, n["id"]]
+        script["edges"].append([n["id"], nxt])
+    else:
+        script["edges"].append([after_id, n["id"]])
+    enforce_converters(script)
+    return n
+
+
+def branch_from(script, from_id, ntype, **extra):
+    """A new node fed by `from_id` beside whatever it already feeds:
+    the start of a branch, drawn on a row of its own underneath."""
+    n = add_node(script, ntype, **extra)
+    script["edges"].append([from_id, n["id"]])
+    enforce_converters(script)
+    return n
+
+
+def merge_back(script, branch_end, layer="layer"):
+    """Bring a branch back: an EXR Merge goes onto the stream the
+    branch left -- at the end of that stream, just before whatever it
+    reaches last -- with the branch on its layer input."""
+    row = layout(script)["row"]
+    # The stream the branch left: walk up the branch to where the row changes.
+    cur = branch_end
+    while source_of(script, cur) and row[source_of(script, cur)] == row[cur]:
+        cur = source_of(script, cur)
+    parent = source_of(script, cur)
+    if parent is None:
+        raise ValueError("That node is not on a branch.")
+    # ...and along that stream to its last node before the Output/merge-in.
+    tail = parent
+    while True:
+        nxt = main_target_of(script, tail)
+        if nxt is None or node(script, nxt)["type"] == "output" \
+                or row[nxt] != row[parent]:
+            break
+        tail = nxt
+    m = insert_after(script, tail, "merge", layer=clean_layer(layer))
+    script["edges"].append([branch_end, m["id"], "layer"])
+    return m
+
+
+def clean_layer(name):
+    """A layer name EXR channel names can carry: letters, digits and
+    underscores ("lens smudge" -> "lens_smudge")."""
+    import re
+    v = re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "").strip()).strip("_")
+    return v or "layer"
+
+
 def enforce_converters(script):
-    """Every movie wire that does not end at a MOV -> EXR node gets one
-    put in the middle. Returns the ids of the nodes added."""
+    """Every movie wire that does not end at a MOV -> EXR node (or run
+    straight into the Output) gets one put in the middle. Returns the
+    ids of the nodes added."""
     added = []
-    for a, b in [list(e) for e in script["edges"]]:
-        nb = node(script, b)
-        if kind_of(script, a) != "mov" or nb is None or nb["type"] == "exr":
+    for e in list(script["edges"]):
+        a, b = e[0], e[1]
+        na, nb = node(script, a), node(script, b)
+        if na is None or nb is None or kind_of(script, a) != "mov":
             continue
-        # The converter takes b's place and b, with everything after
-        # it, moves one slot to the right -- the chain stays a line.
-        bx, by = nb["x"], nb["y"]
-        shift_downstream(script, b, NODE_STEP)
-        conv = add_node(script, "exr", bx, by)
-        disconnect(script, a, b)
-        script["edges"].append([a, conv["id"]])
-        script["edges"].append([conv["id"], b])
+        if nb["type"] in ("exr", "output"):
+            continue
+        conv = add_node(script, "exr")
+        i = script["edges"].index(e)
+        script["edges"][i] = [a, conv["id"]]          # in place: keeps its row
+        script["edges"].append([conv["id"], b] + e[2:])
         added.append(conv["id"])
     return added
 
 
-NODE_STEP = 190          # one node plus its gap, in pixels
+# ── layout: nothing is placed by hand ────────────────────────────────
+
+def main_target_of(script, nid):
+    """Of the nodes `nid` feeds, the one that carries its stream on
+    (stays on its row): the first it was wired to by a main input."""
+    t = targets_of(script, nid, "in")
+    return t[0] if t else None
 
 
-def shift_downstream(script, nid, dx):
-    """Move `nid` and every node it feeds `dx` pixels right."""
-    seen, todo = set(), [nid]
-    while todo:
-        cur = todo.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        n = node(script, cur)
-        if n is not None:
-            n["x"] += dx
-        todo.extend(targets_of(script, cur))
+def layout(script):
+    """Where everything sits, worked out from the wires alone:
+    {"col": {id: column}, "row": {id: row}, "cols": n, "rows": n}.
+    Column = how many steps from the Input (an EXR Merge sits after
+    both of its inputs); the Output is always the last column. Row 0 is
+    the stream from the Input; every branch gets the next row down, and
+    a node carries on along the row of the node feeding its main input."""
+    col, row = {}, {}
+    inp = the(script, "input")
+    out = the(script, "output")
+    next_row = [1]
+
+    def depth(nid, seen=()):
+        if nid in col:
+            return col[nid]
+        if nid in seen:
+            return 0
+        srcs = sources_of(script, nid)
+        col[nid] = (max(depth(x, seen + (nid,)) for x in srcs) + 1) if srcs else 0
+        return col[nid]
+    for n in script["nodes"]:
+        depth(n["id"])
+
+    def walk(nid, r):
+        if nid in row:
+            return
+        row[nid] = r
+        first = True
+        for t in targets_of(script, nid, "in"):
+            if t in row:
+                continue
+            if first:
+                walk(t, r)
+                first = False
+            else:
+                r2 = next_row[0]
+                next_row[0] += 1
+                walk(t, r2)
+    if inp:
+        walk(inp["id"], 0)
+    for n in script["nodes"]:              # islands: a row each, at the bottom
+        if n["id"] not in row:
+            r2 = next_row[0]
+            next_row[0] += 1
+            walk(n["id"], r2)
+    if out:
+        others = [c for i, c in col.items() if i != out["id"]]
+        col[out["id"]] = max(others + [0]) + 1
+        row[out["id"]] = 0
+    return {"col": col, "row": row, "cols": max(col.values() or [0]) + 1,
+            "rows": max(row.values() or [0]) + 1}
 
 
 def order(script):
-    """Nodes in the order they run: each after the node that feeds it,
-    left-most chains first. Only nodes that hang off an Input are
-    included -- an island of unconnected nodes has nothing to work on."""
-    out = []
-    roots = sorted((n for n in script["nodes"] if n["type"] == "input"),
-                   key=lambda n: (n["x"], n["y"]))
-
-    def walk(nid):
-        out.append(nid)
-        for t in sorted(targets_of(script, nid),
-                        key=lambda t: (node(script, t)["x"], node(script, t)["y"])):
-            walk(t)
-    for r in roots:
-        walk(r["id"])
+    """Nodes in the order they run: each after everything that feeds
+    it (an EXR Merge after both the stream and its branch), upper rows
+    and earlier columns first. Only nodes the Input reaches are run."""
+    inp = the(script, "input")
+    if inp is None:
+        return []
+    reach, todo = set(), [inp["id"]]
+    while todo:
+        cur = todo.pop()
+        if cur in reach:
+            continue
+        reach.add(cur)
+        todo.extend(targets_of(script, cur))
+    lay = layout(script)
+    pending = sorted(reach, key=lambda i: (lay["col"].get(i, 0), lay["row"].get(i, 0)))
+    done, out = set(), []
+    while pending:
+        for i in pending:
+            if all(x in done or x not in reach for x in sources_of(script, i)):
+                out.append(i)
+                done.add(i)
+                pending.remove(i)
+                break
+        else:
+            break                       # a loop: cannot happen via connect()
     return out
 
 
@@ -240,24 +436,65 @@ def root_of(script, nid):
     return cur
 
 
+def normalise(script):
+    """Bring any script to the shape the strip draws: exactly one Input
+    and one Output (older scripts could hold several, or none), no
+    hand-placed positions, edges as lists."""
+    script["edges"] = [list(e) for e in script.get("edges", [])]
+    for kind in ("input", "output"):
+        same = [n for n in script["nodes"] if n["type"] == kind]
+        for extra in same[1:]:
+            script["nodes"].remove(extra)
+            script["edges"] = [e for e in script["edges"]
+                               if extra["id"] not in e[:2]]
+        if not same:
+            add_node(script, kind)
+    ids = {n["id"] for n in script["nodes"]}
+    script["edges"] = [e for e in script["edges"]
+                       if e[0] in ids and e[1] in ids]
+    for n in script["nodes"]:
+        n.pop("x", None)
+        n.pop("y", None)
+        if n["type"] == "merge":
+            n["layer"] = clean_layer(n.get("layer"))
+    out = the(script, "output")
+    if source_of(script, out["id"]) is None:
+        # Join the Output to the end of the Input's stream.
+        tail = the(script, "input")["id"]
+        seen = set()
+        while main_target_of(script, tail) and tail not in seen:
+            seen.add(tail)
+            tail = main_target_of(script, tail)
+        if tail != out["id"]:
+            script["edges"].append([tail, out["id"]])
+    script["version"] = 2
+    return script
+
+
 def check(script, input_override=None):
     """Problems that stop a run, as a list of sentences (empty = ok)."""
     probs = []
-    inputs = [n for n in script["nodes"] if n["type"] == "input"]
-    if not inputs:
-        probs.append("Add an Input node.")
-    if input_override and len(inputs) > 1:
-        probs.append("--input needs a script with one Input node; this "
-                     f"one has {len(inputs)}.")
-    for n in inputs:
-        p = input_override or n.get("path")
-        if not p:
-            probs.append("An Input node has no movie or folder chosen.")
-        elif not os.path.exists(p):
-            probs.append(f"Input not found: {p}")
+    inp, out = the(script, "input"), the(script, "output")
+    if inp is None or out is None:
+        return ["The script has no Input or no Output."]
+    p = input_override or inp.get("path")
+    if not p:
+        probs.append("Choose a movie or a frame folder for the Input.")
+    elif not os.path.exists(p):
+        probs.append(f"Input not found: {p}")
     ordered = order(script)
-    if inputs and not [i for i in ordered if node(script, i)["type"] != "input"]:
-        probs.append("Nothing is connected to the Input.")
+    if out["id"] not in ordered:
+        probs.append("Nothing reaches the Output.")
+    for nid in ordered:
+        n = node(script, nid)
+        if n["type"] == "merge" and layer_source_of(script, nid) is None:
+            probs.append(f"EXR Merge \u201c{n.get('layer')}\u201d has nothing "
+                         "wired to its layer input.")
+    names = [node(script, i).get("layer") for i in ordered
+             if node(script, i)["type"] == "merge"]
+    for nm in sorted({x for x in names if names.count(x) > 1}):
+        probs.append(f"Two EXR Merges both write the layer \u201c{nm}\u201d "
+                     "\u2014 give one another name.")
     return probs
 
 
@@ -426,8 +663,7 @@ def read_script(path):
         raise ValueError("not a Studio Toolbox script")
     d.setdefault("nodes", [])
     d.setdefault("edges", [])
-    d["edges"] = [list(e) for e in d["edges"]]
-    return d
+    return normalise(d)
 
 
 def write_script(script, path):
@@ -584,6 +820,73 @@ def _start_output(app, st, n, cur):
     st["result"] = result
 
 
+def _start_merge(app, st, n, cur):
+    """An EXR Merge: the stream's frames, each with the branch's frame
+    added as <layer>.R/G/B. Every channel the stream already carries is
+    kept (App._organic_write_layered), so merges stack. In a thread,
+    with the busy/result pair the poller expects."""
+    import threading
+    script = st["script"]
+    nid = n["id"]
+    layer = clean_layer(n.get("layer"))
+    side = st["outputs"].get(layer_source_of(script, nid))
+    if not side or not os.path.isdir(side):
+        raise RuntimeError("nothing arrived on the layer input")
+    if os.path.isfile(cur):
+        raise RuntimeError("a movie arrived \u2014 an EXR Merge works on frames")
+    root = os.path.join(app._adw_output_root(cur), "MERGE")
+    v = 1
+    while os.path.exists(f"{root}_v{v:02d}"):
+        v += 1
+    out_dir = f"{root}_v{v:02d}"
+    box = {"out": None}
+
+    def work():
+        try:
+            box["out"] = merge_layer(app, cur, side, out_dir, layer)
+        except Exception as ex:
+            st["out_err"] = str(ex)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    st["busy"] = t.is_alive
+
+    def result():
+        if st.get("out_err"):
+            raise RuntimeError(st["out_err"])
+        return box["out"]
+    st["result"] = result
+
+
+def merge_layer(app, main_dir, layer_dir, out_dir, layer):
+    """main_dir's EXR frames into out_dir, each with layer_dir's
+    matching frame as <layer>.R/G/B. The two must hold the same number
+    of frames at the same size -- a branch that changed the resolution
+    cannot be a layer of a stream that did not."""
+    import shutil
+    frames = [f for f in frame_files(main_dir) if f.lower().endswith(".exr")]
+    side = frame_files(layer_dir)
+    if not frames:
+        raise RuntimeError(f"no EXR frames in {main_dir}")
+    if len(side) != len(frames):
+        raise RuntimeError(f"layer \u201c{layer}\u201d: the branch has "
+                           f"{len(side)} frame(s), the stream {len(frames)}")
+    os.makedirs(out_dir, exist_ok=True)
+    for i, f in enumerate(frames):
+        rgb = app._ff_read_frame(os.path.join(layer_dir, side[i]))
+        try:
+            app._organic_write_layered(os.path.join(out_dir, f),
+                                       os.path.join(main_dir, f), rgb,
+                                       half=True, layer=layer)
+        except ValueError as ex:
+            raise RuntimeError(f"layer \u201c{layer}\u201d does not fit "
+                               f"the stream: {ex}")
+    for f in os.listdir(main_dir):                  # the colourspace note
+        p = os.path.join(main_dir, f)
+        if os.path.isfile(p) and f not in frames and f.endswith(".json"):
+            shutil.copy2(p, os.path.join(out_dir, f))
+    return out_dir
+
+
 def _next(app):
     st = app._pipeline_state
     if st is None:
@@ -615,6 +918,15 @@ def _next(app):
             _start_output(app, st, n, cur)
         except Exception as ex:
             return _finish(app, False, f"Output: {ex}")
+        return app.after(200, lambda: _wait(app))
+    if n["type"] == "merge":
+        app._pipeline_log(f"\u2500\u2500 EXR Merge \u201c{n.get('layer')}\u201d: "
+                          f"{os.path.basename(cur)}")
+        _mark(st, nid, "running")
+        try:
+            _start_merge(app, st, n, cur)
+        except Exception as ex:
+            return _finish(app, False, f"EXR Merge: {ex}")
         return app.after(200, lambda: _wait(app))
     module = _MODULE[n["type"]]
     # A movie reaching a node that works on frames is converted first,
@@ -693,14 +1005,20 @@ def _landed(app, out, skipped=False):
 
 # ══ the strip ════════════════════════════════════════════════════════
 
-NODE_W, NODE_H, PORT_R = 152, 42, 6
-STRIP_H = 150
+NODE_H, PORT_R = 40, 6
+NODE_W_MAX = 150           # a node is this wide, or narrower when crowded
+BLOCK_W = 150              # the Input and Output blocks at either end
+ROW_GAP, TOP = 12, 12
+STRIP_MIN_H = 92
 
 
 class NodeGraphUI:
-    """The strip that replaces the tab bar: a toolbar row and a wide,
-    low canvas of nodes. Clicking a node shows its module underneath,
-    with that node's own settings loaded into it."""
+    """The strip that replaces the tab bar. The Input is a block at the
+    left end and the Output a block at the right; the nodes between
+    them are laid out by the wires alone (layout()): evenly spaced
+    columns, the stream on the top row, each branch on a row beneath.
+    Nothing is dragged into place. Clicking a node shows its module
+    underneath, with that node's own settings loaded into it."""
 
     def __init__(self, app):
         import ai_toolbox as at
@@ -709,10 +1027,11 @@ class NodeGraphUI:
         self.script = new_script()
         self.path = None                 # the .stscript on disk, if any
         self.sel = None                  # selected node id
-        self.sel_edge = None             # selected [a, b]
+        self.sel_edge = None             # selected edge (a list from the script)
         self.status = {}                 # node id -> run status
         self.log_lines = []
         self._drag = None
+        self._geo = {}                   # node id -> (x, y, w, h)
         self._loaded_preview = {}        # module -> path previewed
         self._outputs = {}               # node id -> last run's output
         self._build()
@@ -738,6 +1057,7 @@ class NodeGraphUI:
             b.bind("<Leave>", lambda e: b.configure(fg=fg))
             return b
         link(top, "+ Node ▾", self._add_menu, fg=W)
+        link(top, "+ Branch ▾", self._branch_menu, fg=W)
         self.run_btn = link(top, "▶ Run script", lambda e: self.run(),
                             fg="#66CC66")
         link(top, "Save script", lambda e: self.save())
@@ -753,15 +1073,15 @@ class NodeGraphUI:
                           ("Setup & Install", "setup")):
             link(top, text, lambda e, k=key: self.show_tool(k), side="right")
         link(top, "Project ▾", self._project_menu, side="right")
-        self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_H,
+        self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_MIN_H,
                             highlightthickness=0, bd=0)
         self.cv.pack(fill="x")
         tk.Frame(self.frame, bg=BD, height=1).pack(fill="x")
         self.status_lbl = tk.Label(
             self.frame, font=at.FSM, bg=BG, fg=G, anchor="w", padx=10,
-            text="Drag from a node's right dot to the next node's left dot "
-                 "to connect.  Click a node to edit its settings below.  "
-                 "Right-click for more.")
+            text="Click a node to edit its settings below.  + Node adds "
+                 "after the selected node, + Branch starts a row under "
+                 "it.  Right-click a node for more.")
         self.status_lbl.pack(fill="x")
         tk.Frame(self.frame, bg=BD, height=1).pack(fill="x")
         cv = self.cv
@@ -777,122 +1097,183 @@ class NodeGraphUI:
 
     def _default_graph(self):
         s = self.script
-        a = add_node(s, "input", 30, 50)
-        b = add_node(s, "fixframes", 30 + NODE_STEP, 50)
-        c = add_node(s, "upscale", 30 + 2 * NODE_STEP, 50)
-        d = add_node(s, "output", 30 + 3 * NODE_STEP, 50)
-        connect(s, a["id"], b["id"])
-        connect(s, b["id"], c["id"])
-        connect(s, c["id"], d["id"])
+        a = insert_after(s, the(s, "input")["id"], "fixframes")
+        insert_after(s, a["id"], "upscale")
 
-    # ── drawing ──────────────────────────────────────────────────────
-    def _ports(self, n):
-        y = n["y"] + NODE_H // 2
-        return (n["x"], y), (n["x"] + NODE_W, y)
+    # ── geometry: from layout(), never from the mouse ────────────────
+    def _place(self):
+        """node id -> (x, y, w, h) for the current canvas width."""
+        s, cv = self.script, self.cv
+        lay = layout(s)
+        W = max(cv.winfo_width(), 700)
+        rows = lay["rows"]
+        H = max(STRIP_MIN_H, TOP + rows * (NODE_H + ROW_GAP) + 8)
+        if int(cv.cget("height")) != H:
+            cv.configure(height=H)
+        mid = max(lay["cols"] - 2, 0)             # columns between the blocks
+        left, right = 10 + BLOCK_W + 14, W - 10 - BLOCK_W - 14
+        slot = (right - left) / mid if mid else 0
+        nw = int(max(70, min(NODE_W_MAX, slot - 26))) if mid else NODE_W_MAX
+        geo = {}
+        for n in s["nodes"]:
+            nid = n["id"]
+            y = TOP + lay["row"].get(nid, 0) * (NODE_H + ROW_GAP)
+            if n["type"] == "input":
+                geo[nid] = (10, 6, BLOCK_W, H - 12)
+            elif n["type"] == "output":
+                geo[nid] = (W - 10 - BLOCK_W, 6, BLOCK_W, H - 12)
+            else:
+                c = lay["col"].get(nid, 1)
+                cx = left + slot * (c - 1) + slot / 2
+                geo[nid] = (int(cx - nw / 2), y, nw, NODE_H)
+        self._geo, self._H = geo, H
+        return geo
+
+    def _port_out(self, nid):
+        x, y, w, h = self._geo[nid]
+        if node(self.script, nid)["type"] == "input":
+            return x + w, TOP + NODE_H // 2
+        return x + w, y + h // 2
+
+    def _port_in(self, nid, port="in"):
+        x, y, w, h = self._geo[nid]
+        t = node(self.script, nid)["type"]
+        if t == "output":
+            return x, TOP + NODE_H // 2
+        if port == "layer":
+            return x + w // 2, y + h          # underneath: branches come from below
+        return x, y + h // 2
 
     def _wire_colour(self, a):
         return {"mov": COL_MOV, "exr": COL_EXR}.get(kind_of(self.script, a),
                                                     COL_UNK)
 
-    def _wire_points(self, x0, y0, x1, y1):
-        # Turn inside the gap between two columns of nodes, so a wire
-        # to a lower row drops beside its source instead of running
-        # behind the next node and seeming to come out of it.
-        dx = 18
-        return (x0, y0, x0 + dx, y0, x0 + dx, y1, x1 - dx, y1, x1, y1) \
-            if abs(y1 - y0) > 4 else (x0, y0, x1, y1)
+    def _wire_points(self, e):
+        x0, y0 = self._port_out(e[0])
+        x1, y1 = self._port_in(e[1], _port(e))
+        if _port(e) == "layer":
+            if abs(y1 - y0) < 3:
+                return (x0, y0, x1, y0)
+            return (x0, y0, x1, y0, x1, y1)          # along its row, then up
+        if abs(y1 - y0) < 3:
+            return (x0, y0, x1, y1)
+        g = 10
+        return (x0, y0, x0 + g, y0, x0 + g, y1, x1, y1)
 
+    # ── drawing ──────────────────────────────────────────────────────
     def redraw(self):
-        cv, at, s = self.cv, self.at, self.script
+        cv, s = self.cv, self.script
+        self._place()
+        out = the(s, "output")
+        # The nodes whose input can ride to the Output as a layer: the
+        # ones on the stream that reaches it, not those on a branch.
+        self._on_stream = set(upstream_chain(s, out["id"])) if out else set()
         cv.delete("all")
-        for a, b in s["edges"]:
-            na, nb = node(s, a), node(s, b)
-            if na is None or nb is None:
+        for e in s["edges"]:
+            if e[0] not in self._geo or e[1] not in self._geo:
                 continue
-            x0, y0 = self._ports(na)[1]
-            x1, y1 = self._ports(nb)[0]
-            sel = self.sel_edge == [a, b]
-            cv.create_line(*self._wire_points(x0, y0, x1, y1), smooth=True,
-                           fill=self._wire_colour(a), width=4 if sel else 2,
-                           tags=("edge", f"e:{a}:{b}"))
+            sel = self.sel_edge is not None and list(self.sel_edge) == list(e)
+            cv.create_line(*self._wire_points(e), fill=self._wire_colour(e[0]),
+                           width=4 if sel else 2, joinstyle="round",
+                           tags=("edge",))
         for n in s["nodes"]:
             self._draw_node(n)
         name = s.get("name") or "untitled"
         self.name_lbl.configure(
             text=(os.path.basename(self.path) if self.path else name + " (unsaved)"))
-        cv.create_text(cv.winfo_width() - 8, STRIP_H - 6, anchor="se",
-                       font=at.FSM, fill="#444444",
-                       text="red = movie    yellow = image sequence")
 
     def _draw_node(self, n):
         cv, at = self.cv, self.at
-        x, y, nid = n["x"], n["y"], n["id"]
+        nid, t = n["id"], n["type"]
+        x, y, w, h = self._geo[nid]
         stt = self.status.get(nid)
         outline = {"running": "#DDAA44", "done": "#4A8A4A",
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
-        if nid == self.sel:
-            outline = "#C04040" if stt is None else outline
-        fill = {"input": "#16202A", "output": "#1F2A16"}.get(n["type"], "#1E1E1E")
-        cv.create_rectangle(x, y, x + NODE_W, y + NODE_H, fill=fill,
-                            outline=outline, width=2 if (nid == self.sel or stt) else 1,
-                            tags=("node", f"n:{nid}"))
-        cv.create_text(x + 10, y + 13, anchor="w", text=_LABEL[n["type"]],
-                       font=at.FSM, fill=at.W, tags=("node", f"n:{nid}"))
-        if n["type"] == "input":
+        if nid == self.sel and stt is None:
+            outline = "#C04040"
+        block = t in ("input", "output")
+        fill = {"input": "#16202A", "output": "#1F2A16",
+                "merge": "#2A2416"}.get(t, "#1E1E1E")
+        cv.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline,
+                            width=2 if (nid == self.sel or stt) else 1)
+        title = _LABEL[t].upper() if block else _LABEL[t]
+        if not block and w < 120:
+            title = {"fixframes": "Fix Frames", "upstudio": "Upscale",
+                     "detail": "Detail", "upscale": "Expansion",
+                     "organic": "Lens", "merge": "Merge",
+                     "exr": "MOV→EXR"}.get(t, title)
+        ty = TOP + 12 if block else y + 12
+        cv.create_text(x + 10, ty, anchor="w", text=title, font=at.FSM,
+                       fill=at.W)
+        run = {"running": "running…", "done": "done",
+               "skipped": "nothing to do", "failed": "failed"}.get(stt)
+        if t == "input":
             p = n.get("path")
             sub = (os.path.basename(str(p).rstrip(os.sep)) if p
-                   else "double-click to choose")
-        elif n["type"] == "output":
+                   else "click to choose")
+        elif t == "output":
             p = n.get("path")
-            sub = {"running": "collecting\u2026", "done": "done",
-                   "failed": "failed"}.get(stt) or (
-                os.path.basename(str(p).rstrip(os.sep)) if p
-                else (n.get("name") or OUT_NAME) + "_v##")
+            sub = run or (os.path.basename(str(p).rstrip(os.sep)) if p
+                          else (n.get("name") or OUT_NAME) + "_v##")
+        elif t == "merge":
+            sub = run or ("layer: " + str(n.get("layer") or "layer"))
         else:
-            sub = {"running": "running…", "done": "done",
-                   "skipped": "nothing to do", "failed": "failed"}.get(stt, "")
-            if not sub:
-                sub = "configured" if n.get("settings") else "click to set up"
-            if n.get("keep_input") and n["type"] in INPUT_LAYER:
+            sub = run or ("configured" if n.get("settings") else "click to set up")
+            if n.get("keep_input") and t in INPUT_LAYER and w >= 120 \
+                    and nid in self._on_stream:
                 sub += "  +layer"
-        if len(sub) > 22:
-            sub = sub[:10] + "…" + sub[-10:]
-        cv.create_text(x + 10, y + 29, anchor="w", text=sub, font=at.FSM,
-                       fill=at.G, tags=("node", f"n:{nid}"))
-        (ix, iy), (ox, oy) = self._ports(n)
-        if n["type"] != "input":
+        room = max(6, (w - 16) // 7)
+        if len(sub) > room:
+            sub = sub[:max(2, room - 5)] + "…" + sub[-4:]
+        cv.create_text(x + 10, ty + 15, anchor="w", text=sub, font=at.FSM,
+                       fill=at.G)
+        if t != "input":
+            ix, iy = self._port_in(nid)
             src = source_of(self.script, nid)
             c = self._wire_colour(src) if src else "#333333"
             cv.create_oval(ix - PORT_R, iy - PORT_R, ix + PORT_R, iy + PORT_R,
-                           fill=c, outline="#0D0D0D", tags=("in", f"i:{nid}"))
-        if n["type"] != "output":
+                           fill=c, outline="#0D0D0D")
+        if t == "merge":
+            lx, ly = self._port_in(nid, "layer")
+            src = layer_source_of(self.script, nid)
+            c = self._wire_colour(src) if src else "#333333"
+            cv.create_oval(lx - PORT_R, ly - PORT_R, lx + PORT_R, ly + PORT_R,
+                           fill=c, outline="#0D0D0D")
+        if t != "output":
+            ox, oy = self._port_out(nid)
             cv.create_oval(ox - PORT_R, oy - PORT_R, ox + PORT_R, oy + PORT_R,
-                           fill=self._wire_colour(nid), outline="#0D0D0D",
-                           tags=("out", f"o:{nid}"))
+                           fill=self._wire_colour(nid), outline="#0D0D0D")
 
     # ── hit testing ──────────────────────────────────────────────────
     def _at(self, x, y):
-        """("out"|"in"|"node"|"edge", id...) under the pointer, or None."""
+        """("out"|"layer"|"node", id) or ("edge", edge) under the
+        pointer, or None."""
         s = self.script
-        for n in reversed(s["nodes"]):
-            (ix, iy), (ox, oy) = self._ports(n)
-            if n["type"] != "output" and abs(x - ox) <= PORT_R + 3 \
-                    and abs(y - oy) <= PORT_R + 3:
-                return ("out", n["id"])
-            if n["type"] != "input" and abs(x - ix) <= PORT_R + 3 \
-                    and abs(y - iy) <= PORT_R + 3:
-                return ("in", n["id"])
-        for n in reversed(s["nodes"]):
-            if n["x"] <= x <= n["x"] + NODE_W and n["y"] <= y <= n["y"] + NODE_H:
+        near = lambda p: abs(x - p[0]) <= PORT_R + 3 and abs(y - p[1]) <= PORT_R + 3
+        for n in s["nodes"]:
+            nid = n["id"]
+            if nid not in self._geo:
+                continue
+            if n["type"] != "output" and near(self._port_out(nid)):
+                return ("out", nid)
+            if n["type"] == "merge" and near(self._port_in(nid, "layer")):
+                return ("layer", nid)
+        for n in s["nodes"]:
+            g = self._geo.get(n["id"])
+            if g and g[0] <= x <= g[0] + g[2] and g[1] <= y <= g[1] + g[3]:
                 return ("node", n["id"])
-        for item in self.cv.find_overlapping(x - 4, y - 4, x + 4, y + 4):
-            for t in self.cv.gettags(item):
-                if t.startswith("e:"):
-                    _e, a, b = t.split(":")
-                    return ("edge", a, b)
+        for e in s["edges"]:
+            if e[0] not in self._geo or e[1] not in self._geo:
+                continue
+            p = self._wire_points(e)
+            for i in range(0, len(p) - 2, 2):
+                xa, ya, xb, yb = p[i], p[i + 1], p[i + 2], p[i + 3]
+                if min(xa, xb) - 4 <= x <= max(xa, xb) + 4 and \
+                        min(ya, yb) - 4 <= y <= max(ya, yb) + 4:
+                    return ("edge", e)
         return None
 
-    # ── mouse ────────────────────────────────────────────────────────
+    # ── mouse: select, and drag a wire from an output dot ────────────
     def _press(self, e):
         self.cv.focus_set()
         hit = self._at(e.x, e.y)
@@ -902,109 +1283,131 @@ class NodeGraphUI:
             return self.redraw()
         if hit[0] == "out":
             self._drag = {"what": "wire", "from": hit[1]}
-        elif hit[0] in ("node", "in"):
-            n = node(self.script, hit[1])
-            self._drag = {"what": "move", "id": hit[1], "dx": e.x - n["x"],
-                          "dy": e.y - n["y"], "moved": False}
+        elif hit[0] in ("node", "layer"):
+            self.select(hit[1])
         elif hit[0] == "edge":
-            self.sel_edge = [hit[1], hit[2]]
+            self.sel_edge = list(hit[1])
             self.redraw()
 
     def _motion(self, e):
         d = self._drag
         if not d:
             return
-        if d["what"] == "move":
-            n = node(self.script, d["id"])
-            nx = max(4, e.x - d["dx"])
-            ny = max(4, min(STRIP_H - NODE_H - 4, e.y - d["dy"]))
-            if abs(nx - n["x"]) + abs(ny - n["y"]) > 2:
-                d["moved"] = True
-            n["x"], n["y"] = nx, ny
-            self.redraw()
-        elif d["what"] == "wire":
-            self.redraw()
-            _i, (x0, y0) = self._ports(node(self.script, d["from"]))
-            self.cv.create_line(*self._wire_points(x0, y0, e.x, e.y),
-                                smooth=True, fill=self._wire_colour(d["from"]),
-                                width=2, dash=(4, 3))
+        self.redraw()
+        x0, y0 = self._port_out(d["from"])
+        self.cv.create_line(x0, y0, e.x, e.y, fill=self._wire_colour(d["from"]),
+                            width=2, dash=(4, 3))
 
     def _release(self, e):
         d, self._drag = self._drag, None
         if not d:
             return
-        if d["what"] == "wire":
-            hit = self._at(e.x, e.y)
-            if hit and hit[0] in ("node", "in", "out") and hit[1] != d["from"]:
-                self.connect(d["from"], hit[1])
-            return self.redraw()
-        if d["what"] == "move" and not d["moved"]:
-            self.select(d["id"])
+        hit = self._at(e.x, e.y)
+        src = d["from"]
+        if hit and hit[0] in ("node", "layer") and hit[1] != src:
+            tgt = node(self.script, hit[1])
+            if tgt["type"] == "merge":
+                self.connect(src, hit[1], port="layer")
+            else:
+                self.say("Drag a branch onto an EXR Merge to bring it back "
+                         "in.  Nodes are added with + Node and + Branch.")
+        elif hit is None and e.y > TOP + NODE_H:
+            # Let go in the open, below: a branch from that node.
+            self._type_menu(e, lambda t: self.branch(src, t), "Branch: ")
         self.redraw()
 
     def _double(self, e):
         hit = self._at(e.x, e.y)
         if not hit or hit[0] != "node":
             return
-        t = node(self.script, hit[1])["type"]
-        if t == "input":
-            self._input_menu(hit[1], e)
-        elif t == "output":
-            self.choose_output(hit[1])
+        n = node(self.script, hit[1])
+        if n["type"] == "input":
+            self._input_menu(e)
+        elif n["type"] == "output":
+            self.choose_output()
+        elif n["type"] == "merge":
+            self.name_layer(n["id"])
+
+    def _type_menu(self, e, cmd, prefix="", dy=0):
+        m = tk.Menu(self.app, tearoff=0)
+        for t in ADDABLE:
+            m.add_command(label=prefix + _LABEL[t], command=lambda t=t: cmd(t))
+        try:
+            m.tk_popup(e.x_root, e.y_root + dy)
+        finally:
+            m.grab_release()
 
     def _context(self, e):
         hit = self._at(e.x, e.y)
         m = tk.Menu(self.app, tearoff=0)
-        if hit and hit[0] in ("node", "in", "out"):
+        s = self.script
+        if hit and hit[0] in ("node", "layer", "out"):
             nid = hit[1]
-            n = node(self.script, nid)
-            if n["type"] == "input":
+            n = node(s, nid)
+            t = n["type"]
+            if t == "input":
                 m.add_command(label="Choose movie…",
-                              command=lambda: self.choose_input(nid, movie=True))
+                              command=lambda: self.choose_input(movie=True))
                 m.add_command(label="Choose frame folder…",
-                              command=lambda: self.choose_input(nid, movie=False))
-            elif n["type"] == "output":
-                m.add_command(label="Choose output folder\u2026",
-                              command=lambda: self.choose_output(nid))
+                              command=lambda: self.choose_input(movie=False))
+            elif t == "output":
+                m.add_command(label="Choose output folder…",
+                              command=self.choose_output)
                 m.add_command(
                     label="Use the default folder (StudioToolbox_v## by the input)",
                     command=lambda: self.set_node(nid, path=None))
-                m.add_command(label="Name\u2026 (now: "
+                m.add_command(label="Name… (now: "
                               + (n.get("name") or OUT_NAME) + ")",
-                              command=lambda: self.name_output(nid))
+                              command=self.name_output)
                 keep = tk.BooleanVar(value=bool(n.get("keep_intermediates")))
                 m.add_checkbutton(
                     label="Keep each module's own folder too", variable=keep,
                     command=lambda: self.set_node(
                         nid, keep_intermediates=keep.get()))
                 m._keep = keep
-                if source_of(self.script, nid):
-                    m.add_command(label="Disconnect input",
-                                  command=lambda: self.disconnect_input(nid))
             else:
-                m.add_command(label="Edit settings",
-                              command=lambda: self.select(nid))
-                if n["type"] in INPUT_LAYER:
+                if _MODULE.get(t):
+                    m.add_command(label="Edit settings",
+                                  command=lambda: self.select(nid))
+                if t == "merge":
+                    m.add_command(label="Layer name… (now: "
+                                  + str(n.get("layer")) + ")",
+                                  command=lambda: self.name_layer(nid))
+                if t in INPUT_LAYER:
                     lay = tk.BooleanVar(value=bool(n.get("keep_input")))
                     m.add_checkbutton(
                         label="Keep this node's input as an EXR layer in "
-                              f"the Output ({INPUT_LAYER[n['type']]})",
+                              f"the Output ({INPUT_LAYER[t]})",
                         variable=lay,
                         command=lambda: self.set_node(nid, keep_input=lay.get()))
                     m._lay = lay
-                if source_of(self.script, nid):
-                    m.add_command(label="Disconnect input",
-                                  command=lambda: self.disconnect_input(nid))
-            m.add_separator()
-            m.add_command(label="Delete node",
-                          command=lambda: self.delete_node(nid))
+            if t != "output":
+                sub = tk.Menu(m, tearoff=0)
+                for a in ADDABLE:
+                    sub.add_command(label=_LABEL[a],
+                                    command=lambda a=a: self.add(a, after=nid))
+                m.add_cascade(label="Add after this", menu=sub)
+                sub2 = tk.Menu(m, tearoff=0)
+                for a in ADDABLE:
+                    sub2.add_command(label=_LABEL[a],
+                                     command=lambda a=a: self.branch(nid, a))
+                m.add_cascade(label="Branch from here (new row)", menu=sub2)
+            if t not in ("input", "output"):
+                if self._is_branch_end(nid):
+                    m.add_command(
+                        label="Merge back into the stream as an EXR layer…",
+                        command=lambda: self.merge(nid))
+                m.add_separator()
+                m.add_command(label="Delete node",
+                              command=lambda: self.delete_node(nid))
         elif hit and hit[0] == "edge":
+            ed = hit[1]
             m.add_command(label="Delete connection",
-                          command=lambda: self.delete_edge(hit[1], hit[2]))
+                          command=lambda: self.delete_edge(ed))
         else:
-            for t, label, _m in NODE_TYPES:
-                m.add_command(label="Add " + label,
-                              command=lambda t=t, x=e.x, y=e.y: self.add(t, x, y))
+            for a in ADDABLE:
+                m.add_command(label="Add " + _LABEL[a],
+                              command=lambda a=a: self.add(a))
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
@@ -1012,20 +1415,20 @@ class NodeGraphUI:
         return "break"
 
     def _add_menu(self, e):
-        m = tk.Menu(self.app, tearoff=0)
-        for t, label, _m in NODE_TYPES:
-            m.add_command(label=label, command=lambda t=t: self.add(t))
-        try:
-            m.tk_popup(e.x_root, e.y_root + 12)
-        finally:
-            m.grab_release()
+        self._type_menu(e, self.add, dy=12)
 
-    def _input_menu(self, nid, e):
+    def _branch_menu(self, e):
+        if not self.sel or node(self.script, self.sel)["type"] == "output":
+            return self.say("Click the node to branch from first, then "
+                            "+ Branch.", err=True)
+        self._type_menu(e, lambda t: self.branch(self.sel, t), dy=12)
+
+    def _input_menu(self, e):
         m = tk.Menu(self.app, tearoff=0)
         m.add_command(label="Movie file…",
-                      command=lambda: self.choose_input(nid, movie=True))
+                      command=lambda: self.choose_input(movie=True))
         m.add_command(label="Frame folder…",
-                      command=lambda: self.choose_input(nid, movie=False))
+                      command=lambda: self.choose_input(movie=False))
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
@@ -1045,55 +1448,80 @@ class NodeGraphUI:
     def say(self, text, err=False):
         self.status_lbl.configure(text=text, fg="#FF6666" if err else self.at.G)
 
-    def add(self, ntype, x=None, y=None):
-        """A new node. Dropped where asked (right-click on the canvas),
-        it is left unwired. From "+ Node" it joins the chain: it goes
-        in just before the Output -- taking the Output's place, which
-        moves one slot right -- wired after the selected node, or after
-        whatever fed the Output."""
+    def _is_branch_end(self, nid):
+        """A node on a branch row with nothing after it: one that can
+        be merged back."""
         s = self.script
-        if x is not None:
-            n = add_node(s, ntype, max(4, x - NODE_W // 2),
-                         max(4, min(STRIP_H - NODE_H - 4, y - NODE_H // 2)))
+        return not targets_of(s, nid) and layout(s)["row"].get(nid, 0) > 0
+
+    def add(self, ntype, after=None):
+        """A new node on the stream: after `after`, else after the
+        selected node, else at the end of the top row, just before the
+        Output."""
+        s = self.script
+        if after is None and self.sel and node(s, self.sel) \
+                and node(s, self.sel)["type"] != "output":
+            after = self.sel
+        if after is None:
+            after = source_of(s, the(s, "output")["id"]) or the(s, "input")["id"]
+        n = insert_after(s, after, ntype)
+        self.sel_edge = None
+        if _MODULE.get(ntype):
+            self.select(n["id"])
+        else:
+            self.sel = n["id"]
             self.redraw()
-            return n
-        outs = [o for o in s["nodes"] if o["type"] == "output"]
-        out = max(outs, key=lambda o: o["x"]) if outs else None
-        if ntype in ("input", "output") or out is None:
-            nx = max([m["x"] for m in s["nodes"]] or [30 - NODE_STEP]) + NODE_STEP
-            ny = 50 if ntype != "input" or not s["nodes"] else \
-                min(STRIP_H - NODE_H - 4, max(m["y"] for m in s["nodes"]) + NODE_H + 12)
-            if ntype == "input" and s["nodes"]:
-                nx = 30
-            n = add_node(s, ntype, nx, ny)
-            self.redraw()
-            return n
-        src = source_of(s, out["id"])
-        sel = node(s, self.sel) if self.sel else None
-        if sel and sel["type"] != "output" and \
-                not [t for t in targets_of(s, sel["id"]) if t != out["id"]]:
-            src = sel["id"]
-        if src is None:
-            ins = [m for m in s["nodes"] if m["type"] == "input"]
-            src = ins[0]["id"] if len(ins) == 1 else None
-        n = add_node(s, ntype, out["x"], out["y"])
-        out["x"] += NODE_STEP
-        try:
-            # Output first: a MOV -> EXR dropped in by the second wire
-            # then pushes the new node AND the Output along together.
-            feeds_out = source_of(s, out["id"])
-            if feeds_out is None or feeds_out == src:
-                connect(s, n["id"], out["id"])
-            if src:
-                connect(s, src, n["id"])
-        except ValueError:
-            pass
-        self.redraw()
         return n
 
-    def connect(self, a, b, quiet=False):
+    def branch(self, from_id, ntype):
+        """A new node on a row of its own, fed by `from_id`."""
+        n = branch_from(self.script, from_id, ntype)
+        self.say(f"Branch from {_LABEL[node(self.script, from_id)['type']]}. "
+                 "When the branch is built, right-click its last node → "
+                 "Merge back into the stream as an EXR layer.")
+        if _MODULE.get(ntype):
+            self.select(n["id"])
+        else:
+            self.sel = n["id"]
+            self.redraw()
+        return n
+
+    def ask_layer(self, initial="layer"):
+        from tkinter import simpledialog
+        v = simpledialog.askstring(
+            "EXR layer", "Name of the layer this branch becomes in the EXR "
+            "(e.g. lens_smudge):", initialvalue=initial, parent=self.app)
+        return None if v is None else clean_layer(v)
+
+    def merge(self, branch_end, layer=None):
+        """An EXR Merge on the stream the branch left, the branch on
+        its layer input."""
+        if layer is None:
+            t = node(self.script, branch_end)["type"]
+            layer = self.ask_layer({"organic": "lens"}.get(t, t))
+            if layer is None:
+                return None
         try:
-            added = connect(self.script, a, b)
+            m = merge_back(self.script, branch_end, layer)
+        except ValueError as ex:
+            self.say(str(ex), err=True)
+            return None
+        self.say(f"Merged as layer “{m['layer']}”: the final EXR "
+                 f"carries {m['layer']}.R/G/B beside the main image.")
+        self.sel = m["id"]
+        self.redraw()
+        return m
+
+    def name_layer(self, nid):
+        n = node(self.script, nid)
+        v = self.ask_layer(n.get("layer") or "layer")
+        if v is not None:
+            n["layer"] = v
+            self.redraw()
+
+    def connect(self, a, b, port="in", quiet=False):
+        try:
+            added = connect(self.script, a, b, port)
         except ValueError as ex:
             self.say(str(ex), err=True)
             return False
@@ -1103,18 +1531,18 @@ class NodeGraphUI:
         self.redraw()
         return True
 
-    def disconnect_input(self, nid):
-        src = source_of(self.script, nid)
-        if src:
-            disconnect(self.script, src, nid)
-        self.redraw()
-
-    def delete_edge(self, a, b):
-        disconnect(self.script, a, b)
+    def delete_edge(self, e):
+        if _port(e) != "layer":
+            return self.say("That wire is part of the chain — delete the "
+                            "node instead.", err=True)
+        disconnect(self.script, e[0], e[1], "layer")
         self.sel_edge = None
         self.redraw()
 
     def delete_node(self, nid):
+        n = node(self.script, nid)
+        if n is None or n["type"] in ("input", "output"):
+            return self.say("The Input and the Output stay.", err=True)
         if self.sel == nid:
             self.sel = None
         remove_node(self.script, nid)
@@ -1123,21 +1551,9 @@ class NodeGraphUI:
 
     def delete_selected(self):
         if self.sel_edge:
-            return self.delete_edge(*self.sel_edge)
+            return self.delete_edge(self.sel_edge)
         if self.sel:
             return self.delete_node(self.sel)
-
-    def choose_input(self, nid, movie=True):
-        if movie:
-            p = filedialog.askopenfilename(
-                title="Movie for this Input",
-                filetypes=[("Movies", " ".join("*" + e for e in MOVIE_EXTS)),
-                           ("All files", "*")])
-        else:
-            p = filedialog.askdirectory(title="Frame folder for this Input")
-        if not p:
-            return
-        self.set_input(nid, p)
 
     def set_node(self, nid, **fields):
         """Set (or, with None / False, clear) fields of a node."""
@@ -1151,32 +1567,41 @@ class NodeGraphUI:
                 n[k] = v
         self.redraw()
 
-    def choose_output(self, nid):
+    def choose_input(self, movie=True):
+        if movie:
+            p = filedialog.askopenfilename(
+                title="Movie for the Input",
+                filetypes=[("Movies", " ".join("*" + e for e in MOVIE_EXTS)),
+                           ("All files", "*")])
+        else:
+            p = filedialog.askdirectory(title="Frame folder for the Input")
+        if p:
+            self.set_input(p)
+
+    def set_input(self, path):
+        the(self.script, "input")["path"] = path
+        if enforce_converters(self.script):
+            self.say("That is a movie — a MOV → EXR node was added "
+                     "after the Input.")
+        self._loaded_preview.clear()
+        self.redraw()
+
+    def choose_output(self):
         p = filedialog.askdirectory(
             title="Folder for the script's output (the frames go straight in)")
         if p:
-            self.set_node(nid, path=p)
+            self.set_node(the(self.script, "output")["id"], path=p)
 
-    def name_output(self, nid):
+    def name_output(self):
         from tkinter import simpledialog
-        n = node(self.script, nid)
+        n = the(self.script, "output")
         v = simpledialog.askstring(
             "Output name", "Files are written as NAME.####.exr, in a folder "
             "NAME_v## unless you chose one:",
             initialvalue=n.get("name") or OUT_NAME, parent=self.app)
         if v is not None:
             v = "".join(c for c in v.strip() if c.isalnum() or c in "_-")
-            self.set_node(nid, name=v or None)
-
-    def set_input(self, nid, path):
-        n = node(self.script, nid)
-        n["path"] = path
-        added = enforce_converters(self.script)
-        if added:
-            self.say("That is a movie — a MOV → EXR node was added "
-                     "after the Input.")
-        self._loaded_preview.clear()
-        self.redraw()
+            self.set_node(n["id"], name=v or None)
 
     # ── selection: a node's settings live in its tab while it is open ─
     def stash(self):
@@ -1203,12 +1628,16 @@ class NodeGraphUI:
             self._preview(n, module)
             self.say(f"{_LABEL[n['type']]} — its settings are below and "
                      "belong to this node.")
+        elif n["type"] == "merge":
+            self.say(f"EXR Merge — the branch wired in from below becomes "
+                     f"the layer “{n.get('layer')}” of the stream "
+                     "passing through. Double-click to rename the layer.")
         elif n["type"] == "output":
-            self.say("Output \u2014 the script's one result folder. "
+            self.say("Output — the script's one result folder. "
                      "Double-click to choose where; right-click for its name "
                      "and whether the modules' own folders are kept.")
         else:
-            self.say("Input \u2014 double-click it to choose a movie or a "
+            self.say("Input — double-click to choose a movie or a "
                      "frame folder.")
         self.redraw()
 
@@ -1264,8 +1693,6 @@ class NodeGraphUI:
         self.script = new_script()
         self.path, self.sel, self.sel_edge = None, None, None
         self.status.clear()
-        add_node(self.script, "input", 30, 50)
-        add_node(self.script, "output", 30 + NODE_STEP, 50)
         self.redraw()
 
     def save(self, ask=False):
@@ -1348,11 +1775,9 @@ class NodeGraphUI:
         def on_done(ok, outputs):
             self._outputs = outputs
             self.redraw()
-            if ok and outputs:
-                ids = [i for i in order(self.script) if i in outputs]
-                outs = [i for i in ids
-                        if node(self.script, i)["type"] == "output"]
-                last = outputs[(outs or ids)[-1]]
+            out = the(self.script, "output")
+            if ok and out and outputs.get(out["id"]):
+                last = outputs[out["id"]]
                 self.say(f"✓ Done — {last}")
                 try:
                     self.app._reveal(last)

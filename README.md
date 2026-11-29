@@ -1,6 +1,6 @@
 # Studio Toolbox
 
-> **This is the `studio-toolbox-nodes` branch — Studio Toolbox Nodes.** The row of module tabs is replaced by a node graph: add modules as nodes, wire them into a chain (red wire = movie, yellow = image sequence; MOV → EXR converts), click a node to edit its own settings, and save the graph as a Studio Toolbox script (`*.stscript`) that runs without the UI: `python pipeline.py run --script chain.stscript --input shot.mov`. It replaces the Batch tab of the `studio-toolbox` branch.
+> **This is the `studio-toolbox-nodes` branch — Studio Toolbox Nodes.** The row of module tabs is replaced by a node graph between an Input block and an Output block: add modules as nodes (they lay themselves out, evenly spaced), branch a node onto a row underneath, and bring a branch back with an EXR Merge as a named EXR layer. Red wire = movie, yellow = image sequence. Each node has its own settings; the graph saves as a Studio Toolbox script (`*.stscript`) that runs without the UI: `python pipeline.py run --script chain.stscript --input shot.mov`, and writes one `StudioToolbox_v##` folder. It replaces the Batch tab of the `studio-toolbox` branch.
 
 A Python/Tkinter desktop application for VFX workflows on macOS.
 

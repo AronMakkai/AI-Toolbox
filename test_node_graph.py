@@ -15,99 +15,162 @@ import node_graph as ng  # noqa: E402
 
 
 def chain(*types, path=None):
-    """A script with the given node types wired left to right."""
+    """A script whose stream is Input -> the given node types ->
+    Output. Returns (script, [ids of those nodes, in order])."""
     s = ng.new_script("t")
-    prev = None
-    for i, t in enumerate(types):
-        extra = {"path": path} if (t == "input" and path) else {}
-        n = ng.add_node(s, t, 30 + i * ng.NODE_STEP, 50, **extra)
-        if prev:
-            s["edges"].append([prev["id"], n["id"]])
-        prev = n
-    return s
+    if path:
+        ng.the(s, "input")["path"] = path
+    prev, ids = ng.the(s, "input")["id"], []
+    for t in types:
+        n = ng.insert_after(s, prev, t)
+        prev = n["id"]
+        ids.append(prev)
+    return s, ids
+
+
+IN, OUT = "n1", "n2"          # new_script() always makes them first
 
 
 class TestScript(unittest.TestCase):
-    def test_wire_colour_follows_what_flows(self):
-        s = chain("input", "exr", "upscale")
-        self.assertIsNone(ng.kind_of(s, "n1"))               # nothing chosen
-        ng.node(s, "n1")["path"] = "/jobs/sh010/plate.mov"
-        self.assertEqual(ng.kind_of(s, "n1"), "mov")         # red
-        self.assertEqual(ng.kind_of(s, "n2"), "exr")         # yellow after MOV -> EXR
-        self.assertEqual(ng.kind_of(s, "n3"), "exr")
-        ng.node(s, "n1")["path"] = "/jobs/sh010/plate"
-        self.assertEqual(ng.kind_of(s, "n1"), "exr")
-        self.assertEqual(ng.path_kind("/x/a.MP4"), "mov")
-        self.assertNotEqual(ng.COL_MOV, ng.COL_EXR)
-
-    def test_a_movie_wired_into_a_module_gets_a_converter(self):
+    def test_a_script_always_has_one_input_and_one_output(self):
         s = ng.new_script()
-        a = ng.add_node(s, "input", 30, 50, path="/jobs/sh010/plate.mov")
-        b = ng.add_node(s, "upscale", 220, 50)
-        c = ng.add_node(s, "organic", 410, 50)
-        ng.connect(s, b["id"], c["id"])
-        added = ng.connect(s, a["id"], b["id"])
-        self.assertEqual(len(added), 1)
-        conv = ng.node(s, added[0])
-        self.assertEqual(conv["type"], "exr")
-        self.assertEqual(ng.order(s), ["n1", conv["id"], "n2", "n3"])
-        self.assertEqual((conv["x"], conv["y"]), (220, 50))  # took b's place
-        self.assertEqual(ng.node(s, "n2")["x"], 220 + ng.NODE_STEP)
-        self.assertEqual(ng.node(s, "n3")["x"], 410 + ng.NODE_STEP)
-        # Wiring a movie straight into MOV -> EXR adds nothing, and a
-        # frame folder needs no converter at all.
-        self.assertEqual(ng.enforce_converters(s), [])
-        s2 = ng.new_script()
-        a = ng.add_node(s2, "input", path="/jobs/sh010/plate")
-        b = ng.add_node(s2, "detail")
-        self.assertEqual(ng.connect(s2, a["id"], b["id"]), [])
+        self.assertEqual([n["type"] for n in s["nodes"]], ["input", "output"])
+        self.assertEqual(s["edges"], [[IN, OUT]])
+        self.assertFalse(ng.remove_node(s, IN))              # they stay
+        self.assertFalse(ng.remove_node(s, OUT))
+        self.assertNotIn("input", ng.ADDABLE)
+        self.assertNotIn("output", ng.ADDABLE)
+        self.assertIn("merge", ng.ADDABLE)
+        # An older, free-form script is brought to this shape on load.
+        old = {"kind": ng.SCRIPT_KIND, "nodes": [
+            {"id": "a", "type": "input", "x": 3, "y": 9, "path": "/p"},
+            {"id": "b", "type": "upscale", "x": 200, "y": 9},
+            {"id": "c", "type": "input", "x": 3, "y": 90}],
+            "edges": [("a", "b")]}
+        ng.normalise(old)
+        self.assertEqual(sorted(n["type"] for n in old["nodes"]),
+                         ["input", "output", "upscale"])
+        self.assertTrue(all("x" not in n for n in old["nodes"]))
+        out = ng.the(old, "output")["id"]
+        self.assertEqual(ng.source_of(old, out), "b")        # joined to the end
 
-    def test_choosing_a_movie_later_inserts_the_converter(self):
-        s = chain("input", "fixframes")
-        self.assertEqual(ng.enforce_converters(s), [])       # unknown yet
-        ng.node(s, "n1")["path"] = "/a/b.mov"
-        self.assertEqual(len(ng.enforce_converters(s)), 1)
+    def test_nodes_are_laid_out_by_the_wires_evenly(self):
+        s, ids = chain("fixframes", "upscale", "detail", "organic", "upstudio")
+        lay = ng.layout(s)
+        self.assertEqual([lay["col"][i] for i in [IN] + ids + [OUT]],
+                         [0, 1, 2, 3, 4, 5, 6])              # one column each
+        self.assertEqual(set(lay["row"].values()), {0})      # one row
+        self.assertEqual(lay["rows"], 1)
+        self.assertTrue(all("x" not in n for n in s["nodes"]))
 
-    def test_one_input_per_node_no_loops_no_wire_into_an_input(self):
-        s = chain("input", "upscale", "organic")
-        d = ng.add_node(s, "detail")
-        ng.connect(s, d["id"], "n3")                         # replaces n2 -> n3
-        self.assertEqual(ng.source_of(s, "n3"), d["id"])
-        with self.assertRaises(ValueError):
-            ng.connect(s, "n3", d["id"])                     # loop
-        with self.assertRaises(ValueError):
-            ng.connect(s, "n2", "n1")                        # into an Input
-        with self.assertRaises(ValueError):
-            ng.connect(s, "n2", "n2")
+    def test_insert_goes_after_a_node_and_delete_closes_the_gap(self):
+        s, (a, b) = chain("fixframes", "organic")
+        m = ng.insert_after(s, a, "upscale")
+        self.assertEqual(ng.order(s), [IN, a, m["id"], b, OUT])
+        ng.remove_node(s, m["id"])
+        self.assertEqual(ng.order(s), [IN, a, b, OUT])
+        ng.remove_node(s, a)
+        ng.remove_node(s, b)
+        self.assertEqual(s["edges"], [[IN, OUT]])
 
-    def test_order_follows_the_wires_and_skips_islands(self):
-        s = chain("input", "fixframes", "upscale")
-        lens = ng.add_node(s, "organic", 600, 100)
-        ng.connect(s, "n2", lens["id"])                      # a branch
-        ng.add_node(s, "detail", 900, 20)                    # an island
-        self.assertEqual(ng.order(s), ["n1", "n2", "n3", lens["id"]])
-        ng.remove_node(s, "n2")
-        self.assertEqual(ng.order(s), ["n1"])
-        self.assertEqual(s["edges"], [])
+    def test_a_branch_stacks_on_the_row_below(self):
+        s, (a, b) = chain("fixframes", "upscale")
+        l1 = ng.branch_from(s, b, "organic")
+        l2 = ng.branch_from(s, b, "organic")
+        l1b = ng.insert_after(s, l1["id"], "detail")
+        lay = ng.layout(s)
+        self.assertEqual(lay["row"][b], 0)
+        self.assertEqual(lay["row"][l1["id"]], 1)
+        self.assertEqual(lay["row"][l1b["id"]], 1)           # carries on its row
+        self.assertEqual(lay["row"][l2["id"]], 2)
+        self.assertEqual(lay["rows"], 3)
+        self.assertEqual(lay["row"][OUT], 0)
+        # Adding to the stream after the branch point keeps the rows.
+        ng.insert_after(s, b, "detail")
+        lay = ng.layout(s)
+        self.assertEqual((lay["row"][l1["id"]], lay["row"][l2["id"]]), (1, 2))
 
-    def test_check_names_what_stops_a_run(self):
-        self.assertIn("Add an Input node.", ng.check(ng.new_script()))
-        s = chain("input", "upscale")
-        self.assertTrue(any("no movie or folder" in p for p in ng.check(s)))
-        self.assertTrue(any("not found" in p for p in ng.check(s, "/nope/x.mov")))
+    def test_exr_merge_brings_branches_back_as_named_layers(self):
+        s, (a, b) = chain("fixframes", "upscale")
+        l1 = ng.branch_from(s, b, "organic")
+        l2 = ng.branch_from(s, b, "organic")
+        m1 = ng.merge_back(s, l1["id"], "lens smudge")
+        m2 = ng.merge_back(s, l2["id"], "Aberration!")
+        self.assertEqual((m1["layer"], m2["layer"]), ("lens_smudge", "Aberration"))
+        self.assertEqual(ng.source_of(s, m1["id"]), b)       # on the stream
+        self.assertEqual(ng.layer_source_of(s, m1["id"]), l1["id"])
+        self.assertEqual(ng.source_of(s, m2["id"]), m1["id"])
+        self.assertEqual(ng.source_of(s, OUT), m2["id"])
+        lay = ng.layout(s)
+        self.assertEqual((lay["row"][m1["id"]], lay["row"][m2["id"]]), (0, 0))
+        self.assertGreater(lay["col"][m1["id"]], lay["col"][l1["id"]])
+        # Both arms run before the merge that needs them.
+        o = ng.order(s)
+        self.assertLess(o.index(l1["id"]), o.index(m1["id"]))
+        self.assertLess(o.index(l2["id"]), o.index(m2["id"]))
+        self.assertEqual(o[-1], OUT)
         tmp = tempfile.mkdtemp()
         self.assertEqual(ng.check(s, tmp), [])
-        self.assertTrue(any("Nothing is connected" in p
-                            for p in ng.check(chain("input"), tmp)))
-        two = chain("input", "upscale")
-        ng.add_node(two, "input")
-        self.assertTrue(any("one Input" in p for p in ng.check(two, tmp)))
+        with self.assertRaises(ValueError):
+            ng.merge_back(s, a)                              # not on a branch
+        with self.assertRaises(ValueError):
+            ng.connect(s, l1["id"], a, "layer")              # only a merge has one
+
+    def test_check_names_what_stops_a_run(self):
+        tmp = tempfile.mkdtemp()
+        s, (a,) = chain("upscale")
+        self.assertTrue(any("Choose a movie" in p for p in ng.check(s)))
+        self.assertTrue(any("not found" in p for p in ng.check(s, "/nope/x.mov")))
+        self.assertEqual(ng.check(s, tmp), [])
+        m = ng.insert_after(s, a, "merge")
+        self.assertTrue(any("nothing wired to its layer input" in p
+                            for p in ng.check(s, tmp)))
+        b = ng.branch_from(s, a, "organic")
+        ng.connect(s, b["id"], m["id"], "layer")
+        self.assertEqual(ng.check(s, tmp), [])
+        b2 = ng.branch_from(s, a, "organic")
+        ng.merge_back(s, b2["id"], m["layer"])
+        self.assertTrue(any("both write the layer" in p for p in ng.check(s, tmp)))
+
+    def test_wire_colour_and_the_automatic_converter(self):
+        s, (a, b) = chain("fixframes", "upscale")
+        self.assertIsNone(ng.kind_of(s, IN))                 # nothing chosen: grey
+        ng.the(s, "input")["path"] = "/jobs/sh010/plate"
+        self.assertEqual(ng.kind_of(s, IN), "exr")           # yellow
+        self.assertEqual(ng.enforce_converters(s), [])
+        ng.the(s, "input")["path"] = "/jobs/sh010/plate.mov"
+        self.assertEqual(ng.kind_of(s, IN), "mov")           # red
+        added = ng.enforce_converters(s)
+        self.assertEqual(len(added), 1)
+        self.assertEqual(ng.node(s, added[0])["type"], "exr")
+        self.assertEqual(ng.order(s), [IN, added[0], a, b, OUT])
+        self.assertEqual(ng.kind_of(s, added[0]), "exr")
+        self.assertEqual(ng.enforce_converters(s), [])       # once
+        self.assertNotEqual(ng.COL_MOV, ng.COL_EXR)
+        # A branch straight off a movie Input gets its own converter.
+        s2 = ng.new_script()
+        ng.the(s2, "input")["path"] = "/a/b.mov"
+        br = ng.branch_from(s2, IN, "organic")
+        self.assertEqual(ng.node(s2, ng.source_of(s2, br["id"]))["type"], "exr")
+
+    def test_no_loops_and_one_wire_per_input(self):
+        s, (a, b) = chain("upscale", "organic")
+        with self.assertRaises(ValueError):
+            ng.connect(s, b, a)                              # loop
+        with self.assertRaises(ValueError):
+            ng.connect(s, a, IN)
+        with self.assertRaises(ValueError):
+            ng.connect(s, OUT, a)
+        ng.connect(s, a, OUT)                                # replaces b -> Output
+        self.assertEqual(ng.source_of(s, OUT), a)
 
     def test_script_file_roundtrip(self):
         tmp = tempfile.mkdtemp()
-        s = chain("input", "organic", path="/jobs/sh010/plate")
-        ng.node(s, "n2")["settings"] = {"vars": {"og_bl_int": 0.4},
-                                        "state": {"mute": {"veil": True}}}
+        s, (a,) = chain("organic", path="/jobs/sh010/plate")
+        ng.node(s, a)["settings"] = {"vars": {"og_bl_int": 0.4},
+                                     "state": {"mute": {"veil": True}}}
+        br = ng.branch_from(s, a, "organic")
+        ng.merge_back(s, br["id"], "glow")
         p = ng.write_script(s, os.path.join(tmp, "sub", "look" + ng.SCRIPT_EXT))
         self.assertEqual(ng.read_script(p), s)
         self.assertEqual(ng.SCRIPT_EXT, ".stscript")
@@ -154,6 +217,9 @@ class FakeApp:
     def _pipeline_state_apply(self, key, d):
         pass
 
+    def _adw_output_root(self, folder):
+        return os.path.join(self.tmp, "ADW")
+
     def _pipeline_launch(self, key, cur, st):
         self.launched.append((key, cur, st.get("input")))
         if key == self.fail_on:
@@ -174,40 +240,53 @@ class FakeApp:
 
 class TestRun(unittest.TestCase):
     def _run(self, s, app, **kw):
+        """These tests are about the modules: the Output's file work
+        (TestOutputNode) is stood in for by a pass-through."""
+        import unittest.mock as um
         done, marks = [], []
-        ng.run_script(app, s, on_done=lambda ok, o: done.append((ok, o)),
-                      on_node=lambda n, st: marks.append((n, st)), **kw)
-        self.assertTrue(app._pipeline_active)
-        app.drain()
+
+        def passthrough(app_, st, n, cur):
+            st["busy"] = lambda: False
+            st["result"] = lambda: cur
+        with um.patch.object(ng, "_start_output", passthrough):
+            ng.run_script(app, s, on_done=lambda ok, o: done.append((ok, o)),
+                          on_node=lambda n, st: marks.append((n, st)), **kw)
+            self.assertTrue(app._pipeline_active)
+            app.drain()
         return done, marks
+
+    def _noout(self, s):
+        return s
 
     def test_each_node_runs_on_the_output_of_the_one_before(self):
         tmp = tempfile.mkdtemp()
         plate = os.path.join(tmp, "plate")
         os.makedirs(plate)
-        s = chain("input", "fixframes", "upscale", "organic", path=plate)
-        ng.node(s, "n3")["settings"] = {"vars": {"usc_x": 1}}
-        ng.node(s, "n4")["settings"] = {"vars": {"og_bl_int": 0.4}}
+        s, (a, b, c) = chain("fixframes", "upscale", "organic", path=plate)
+        self._noout(s)
+        ng.node(s, b)["settings"] = {"vars": {"usc_x": 1}}
+        ng.node(s, c)["settings"] = {"vars": {"og_bl_int": 0.4}}
         app = FakeApp(tmp)
         done, marks = self._run(s, app)
         ok, out = done[0]
         self.assertTrue(ok)
         self.assertEqual([k for k, _c, _i in app.launched],
                          ["fixframes", "upscale", "organic"])
-        self.assertEqual(app.launched[1][1], out["n2"])
-        self.assertEqual(app.launched[2][1], out["n3"])
+        self.assertEqual(app.launched[1][1], out[a])
+        self.assertEqual(app.launched[2][1], out[b])
         self.assertTrue(all(i == plate for _k, _c, i in app.launched))  # shot key
         self.assertEqual(app.applied, [{"usc_x": 1}, {"og_bl_int": 0.4}])
-        self.assertEqual([m for m in marks if m[0] == "n4"],
-                         [("n4", "running"), ("n4", "done")])
+        self.assertEqual([m for m in marks if m[0] == c],
+                         [(c, "running"), (c, "done")])
         self.assertIsNone(app._pipeline_state)
         self.assertFalse(app._pipeline_active)
 
     def test_the_same_module_twice_keeps_two_sets_of_settings(self):
         tmp = tempfile.mkdtemp()
-        s = chain("input", "organic", "organic", path=tmp)
-        ng.node(s, "n2")["settings"] = {"vars": {"og_bl_int": 0.2}}
-        ng.node(s, "n3")["settings"] = {"vars": {"og_bl_int": 0.9}}
+        s, (a, b) = chain("organic", "organic", path=tmp)
+        self._noout(s)
+        ng.node(s, a)["settings"] = {"vars": {"og_bl_int": 0.2}}
+        ng.node(s, b)["settings"] = {"vars": {"og_bl_int": 0.9}}
         app = FakeApp(tmp)
         self._run(s, app)
         self.assertEqual(app.applied, [{"og_bl_int": 0.2}, {"og_bl_int": 0.9}])
@@ -215,29 +294,32 @@ class TestRun(unittest.TestCase):
 
     def test_a_branch_runs_both_arms_from_the_same_output(self):
         tmp = tempfile.mkdtemp()
-        s = chain("input", "fixframes", "upscale", path=tmp)
-        lens = ng.add_node(s, "organic", 600, 100)
-        ng.connect(s, "n2", lens["id"])
+        s, (a, b) = chain("fixframes", "upscale", path=tmp)
+        self._noout(s)
+        lens = ng.branch_from(s, a, "organic")
         app = FakeApp(tmp)
         done, _ = self._run(s, app)
-        self.assertEqual(app.launched[1][1], app.launched[2][1])
-        self.assertEqual(sorted(done[0][1]), ["n1", "n2", "n3", lens["id"]])
+        srcs = {k: c for k, c, _i in app.launched}
+        self.assertEqual(srcs["upscale"], srcs["organic"])
+        self.assertEqual(sorted(done[0][1]), sorted([IN, a, b, lens["id"], OUT]))
 
     def test_input_override_replaces_the_scripts_input(self):
         tmp = tempfile.mkdtemp()
         other = os.path.join(tmp, "other")
         os.makedirs(other)
-        s = chain("input", "upscale", path=os.path.join(tmp, "gone"))
+        s, _ = chain("upscale", path=os.path.join(tmp, "gone"))
+        self._noout(s)
         app = FakeApp(tmp)
         done, _ = self._run(s, app, input_override=other)
-        self.assertEqual(done[0][1]["n1"], other)
+        self.assertEqual(done[0][1][IN], other)
         self.assertEqual(app.launched[0][1], other)
 
     def test_a_movie_reaching_a_frame_module_is_converted_first(self):
         tmp = tempfile.mkdtemp()
         mov = os.path.join(tmp, "sh.mov")
         open(mov, "w").close()
-        s = chain("input", "upscale")            # no converter on the wire
+        s, _ = chain("upscale")                  # no converter on the wire
+        self._noout(s)
         app = FakeApp(tmp)
         done, _ = self._run(s, app, input_override=mov)
         self.assertEqual([k for k, _c, _i in app.launched], ["exr", "upscale"])
@@ -246,12 +328,12 @@ class TestRun(unittest.TestCase):
 
     def test_a_failure_stops_the_run_and_marks_the_node(self):
         tmp = tempfile.mkdtemp()
-        s = chain("input", "upscale", "organic", path=tmp)
+        s, (a, b) = chain("upscale", "organic", path=tmp)
         app = FakeApp(tmp)
         app.fail_on = "upscale"
         done, marks = self._run(s, app)
         self.assertEqual(done[0][0], False)
-        self.assertIn(("n2", "failed"), marks)
+        self.assertIn((a, "failed"), marks)
         self.assertEqual([k for k, _c, _i in app.launched], ["upscale"])
         self.assertTrue(any("did not start" in m for m in app.logs))
         self.assertIsNone(app._pipeline_state)
@@ -260,15 +342,15 @@ class TestRun(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         app = FakeApp(tmp)
         with self.assertRaises(ValueError):
-            ng.run_script(app, chain("input", "upscale"))
+            ng.run_script(app, chain("upscale")[0])
         app._pipeline_state = {"x": 1}
         with self.assertRaises(RuntimeError):
-            ng.run_script(app, chain("input", "upscale", path=tmp))
+            ng.run_script(app, chain("upscale", path=tmp)[0])
 
 
 class OutApp(FakeApp):
     """FakeApp whose modules write real (stand-in) frame files, plus the
-    two App helpers collect_output uses."""
+    two App helpers the Output and the EXR Merge use."""
     def __init__(self, tmp, frames=3):
         super().__init__(tmp)
         self.frames = frames
@@ -278,12 +360,13 @@ class OutApp(FakeApp):
         self.launched.append((key, cur, st.get("input")))
         self.n += 1
         out = os.path.join(self.tmp, "ADW", f"{key}_v{self.n:02d}")
+        tag = f"{key}{self.n}"
 
         def result():
             os.makedirs(out, exist_ok=True)
             for i in range(1, self.frames + 1):
                 with open(os.path.join(out, f"{key}.{i:04d}.exr"), "w") as fh:
-                    fh.write(f"{key}:{i}")
+                    fh.write(f"{tag}:{i}")
             with open(os.path.join(out, "_adw_colorspace.json"), "w") as fh:
                 fh.write("{}")
             return out
@@ -296,18 +379,19 @@ class OutApp(FakeApp):
 
     def _organic_write_layered(self, dst, src, rgb, half=True, layer=None):
         self.layered.append((os.path.basename(src), layer, rgb))
+        body = open(src).read()
         with open(dst, "w") as fh:
-            fh.write(open(src).read() + f"+{layer}[{rgb}]")
+            fh.write(body + f"+{layer}[{rgb}]")
         return dst
 
     def drain(self):
         import time
-        for _ in range(200):
+        for _ in range(400):
             while self.pending:
                 self.pending.pop(0)()
             if self._pipeline_state is None:
                 return
-            time.sleep(0.01)           # the Output's collecting thread
+            time.sleep(0.01)           # a collecting / merging thread
 
 
 class TestOutputNode(unittest.TestCase):
@@ -328,90 +412,100 @@ class TestOutputNode(unittest.TestCase):
     def test_one_output_folder_and_the_modules_folders_are_gone(self):
         tmp = tempfile.mkdtemp()
         plate = self._plate(tmp)
-        s = chain("input", "upscale", "organic", "output", path=plate)
+        s, _ = chain("upscale", "organic", path=plate)
         app = OutApp(os.path.join(tmp, "sh010"))
         ok, out = self._run(s, app)
         self.assertTrue(ok, app.logs)
         final = os.path.join(tmp, "sh010", "StudioToolbox_v01")
-        self.assertEqual(out["n4"], final)
+        self.assertEqual(out[OUT], final)
         self.assertEqual(sorted(os.listdir(final)),
                          ["StudioToolbox.0001.exr", "StudioToolbox.0002.exr",
                           "StudioToolbox.0003.exr", "_adw_colorspace.json"])
-        # Nothing else is left beside the plate: no ADW, no per-module folder.
         self.assertEqual(sorted(os.listdir(os.path.join(tmp, "sh010"))),
                          ["StudioToolbox_v01", "plate"])
         self.assertEqual(len(os.listdir(plate)), 3)          # the input is untouched
 
-    def test_lens_hands_its_input_down_as_a_layer(self):
+    def test_two_lens_branches_become_two_layers_of_the_stream(self):
+        """The case the Merge exists for: Expansion, then one Lens
+        branch merged as "lens_smudge" and another as "aberration"."""
         tmp = tempfile.mkdtemp()
         plate = self._plate(tmp)
-        s = chain("input", "upscale", "organic", "output", path=plate)
-        self.assertTrue(ng.node(s, "n3").get("keep_input"))  # Lens: on by default
-        self.assertFalse(ng.node(s, "n2").get("keep_input"))
-        self.assertEqual(ng.input_layers(s, "n4"), [("lens_in", "n3")])
+        s, (exp,) = chain("upscale", path=plate)
+        l1 = ng.branch_from(s, exp, "organic")
+        l2 = ng.branch_from(s, exp, "organic")
+        ng.node(s, l1["id"])["settings"] = {"vars": {"og_sm_int": 1.0}}
+        ng.node(s, l2["id"])["settings"] = {"vars": {"og_ca_int": 1.0}}
+        ng.merge_back(s, l1["id"], "lens smudge")
+        ng.merge_back(s, l2["id"], "aberration")
         app = OutApp(os.path.join(tmp, "sh010"))
         ok, out = self._run(s, app)
         self.assertTrue(ok, app.logs)
-        # The layer is what went INTO Lens: the Expansion node's frame.
-        self.assertEqual(app.layered[0], ("organic.0001.exr", "lens_in", "upscale:1"))
-        f = open(os.path.join(out["n4"], "StudioToolbox.0002.exr")).read()
-        self.assertEqual(f, "organic:2+lens_in[upscale:2]")
-        # Switched off, the frames are just moved.
-        s2 = chain("input", "organic", "output", path=plate)
-        ng.node(s2, "n2").pop("keep_input")
-        app2 = OutApp(os.path.join(tmp, "sh010"))
-        ok, out2 = self._run(s2, app2)
-        self.assertEqual(app2.layered, [])
-        self.assertTrue(out2["n3"].endswith("StudioToolbox_v02"))  # next version
+        self.assertEqual(app.applied, [{"og_sm_int": 1.0}, {"og_ca_int": 1.0}])
+        f = open(os.path.join(out[OUT], "StudioToolbox.0002.exr")).read()
+        # Main image = the Expansion frame; each branch rides as its layer.
+        self.assertEqual(f, "upscale1:2+lens_smudge[organic2:2]+aberration[organic3:2]")
+        # ...and the run left one folder behind, not five.
+        self.assertEqual(sorted(os.listdir(os.path.join(tmp, "sh010"))),
+                         ["StudioToolbox_v01", "plate"])
 
-    def test_two_lens_nodes_get_numbered_layers(self):
-        s = chain("input", "organic", "detail", "organic", "output")
-        ng.node(s, "n3")["keep_input"] = True
-        self.assertEqual(ng.input_layers(s, "n5"),
-                         [("lens_in", "n2"), ("detail_in", "n3"), ("lens2_in", "n4")])
-
-    def test_a_layer_that_does_not_line_up_is_left_out(self):
+    def test_a_branch_that_does_not_fit_stops_the_merge(self):
         tmp = tempfile.mkdtemp()
         a, b, out = (os.path.join(tmp, x) for x in ("a", "b", "out"))
         for d, n in ((a, 3), (b, 2)):
             os.makedirs(d)
             for i in range(1, n + 1):
                 open(os.path.join(d, f"f.{i:04d}.exr"), "w").close()
-        logs = []
-        app = OutApp(tmp)
-        ng.collect_output(app, a, out, layers=[("lens_in", b)], move=False,
-                          log=logs.append)
-        self.assertEqual(app.layered, [])
-        self.assertTrue(any("left out" in m for m in logs))
-        self.assertEqual(len(ng.frame_files(a)), 3)          # move=False: copied
-        self.assertEqual(len(ng.frame_files(out)), 3)
+        with self.assertRaises(RuntimeError) as cm:
+            ng.merge_layer(OutApp(tmp), a, b, out, "glow")
+        self.assertIn("2 frame(s), the stream 3", str(cm.exception))
+        self.assertEqual(ng.clean_layer(" lens smudge "), "lens_smudge")
+        self.assertEqual(ng.clean_layer(""), "layer")
+
+    def test_lens_on_the_stream_hands_its_input_down_as_a_layer(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        s, (exp, lens) = chain("upscale", "organic", path=plate)
+        self.assertTrue(ng.node(s, lens).get("keep_input"))  # Lens: on by default
+        self.assertFalse(ng.node(s, exp).get("keep_input"))
+        self.assertEqual(ng.input_layers(s, OUT), [("lens_in", lens)])
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app)
+        self.assertTrue(ok, app.logs)
+        f = open(os.path.join(out[OUT], "StudioToolbox.0002.exr")).read()
+        self.assertEqual(f, "organic2:2+lens_in[upscale1:2]")
+        # A Lens on a BRANCH is not on the stream: no lens_in from it.
+        s2, (e2,) = chain("upscale", path=plate)
+        br = ng.branch_from(s2, e2, "organic")
+        ng.merge_back(s2, br["id"], "glow")
+        self.assertEqual(ng.input_layers(s2, OUT), [])
 
     def test_output_options_folder_name_keep_and_override(self):
         tmp = tempfile.mkdtemp()
         plate = self._plate(tmp)
         chosen = os.path.join(tmp, "deliver")
-        s = chain("input", "upscale", "output", path=plate)
-        ng.node(s, "n3").update(path=chosen, name="sh010_final",
-                                keep_intermediates=True)
+        s, _ = chain("upscale", path=plate)
+        ng.the(s, "output").update(path=chosen, name="sh010_final",
+                                   keep_intermediates=True)
         app = OutApp(os.path.join(tmp, "sh010"))
         ok, out = self._run(s, app)
-        self.assertEqual(out["n3"], chosen)
+        self.assertEqual(out[OUT], chosen)
         self.assertIn("sh010_final.0001.exr", os.listdir(chosen))
         self.assertTrue(os.path.isdir(os.path.join(tmp, "sh010", "ADW", "upscale_v01")))
         other = os.path.join(tmp, "cli")
         app = OutApp(os.path.join(tmp, "sh010"))
         ok, out = self._run(s, app, output_override=other)
-        self.assertEqual(out["n3"], other)
+        self.assertEqual(out[OUT], other)
 
-    def test_an_input_wired_straight_to_output_is_copied_never_moved(self):
+    def test_input_straight_to_output_is_copied_never_moved(self):
         tmp = tempfile.mkdtemp()
         plate = self._plate(tmp)
-        s = chain("input", "output", path=plate)
+        s = ng.new_script()
+        ng.the(s, "input")["path"] = plate
         app = OutApp(os.path.join(tmp, "sh010"))
         ok, out = self._run(s, app)
         self.assertTrue(ok, app.logs)
         self.assertEqual(len(os.listdir(plate)), 3)
-        self.assertEqual(len(ng.frame_files(out["n2"])), 3)
+        self.assertEqual(len(ng.frame_files(out[OUT])), 3)
 
     def test_only_folders_born_in_the_run_are_removed(self):
         import time
@@ -425,11 +519,6 @@ class TestOutputNode(unittest.TestCase):
         self.assertEqual(gone, [new])
         self.assertFalse(os.path.exists(os.path.join(tmp, "ADW")))   # emptied
         self.assertTrue(os.path.isdir(keep))
-
-    def test_output_is_the_end_of_a_chain(self):
-        s = chain("input", "upscale", "output")
-        with self.assertRaises(ValueError):
-            ng.connect(s, "n3", "n2")
         self.assertEqual(ng.frame_number("Lens_Studio.0042.exr", 0), 42)
         self.assertEqual(ng.frame_number("noframe.exr", 4), 5)
 
