@@ -108,6 +108,26 @@ SHOT_NOTE = "this shot only"
 # prefixes, so the node carries them like any other node's.
 EXTRA_PREFIXES = {"sam": ("sam",)}
 
+# Colour is managed at the two ends only. The Input says what the
+# footage IS; it is converted once to the working space, every node
+# between works in that one space (each module's own Input colour is
+# held at Auto -- it reads the folder's tag -- and its Output colour at
+# Same as input; a module that sends frames to an AI model encodes
+# them for the model and brings the result back to the working space
+# itself); the Output converts to what is to be delivered.
+WORKING_CS = "acescg"                    # ACEScg: linear, AP1, float
+OUT_SAME = "Same as the input"
+WORK_NAME = "WORK"                       # ADW/WORK_vNN: the Input in ACEScg
+# module -> (its Input colour variable, its Output colour variable)
+CS_VARS = {"fixframes": ("ff_cs_var", "ff_cs_out_var"),
+           "upstudio": ("ups_in_var", "ups_cs_out_var"),
+           "detail": ("det_in_var", "det_cs_out_var"),
+           "upscale": ("usc_in_var", "usc_cs_out_var"),
+           "organic": ("organic_cs_var", "organic_cs_out_var"),
+           "sam": ("sam_in_var", "sam_cs_out_var"),
+           "smudge": ("sm_in_var", "sm_cs_out_var"),
+           "exr": ("exr_csp_var", "exr_out_var")}
+
 COL_MOV = "#D04545"      # red: a movie stream
 COL_EXR = "#C6A455"      # gold, as the Amazon MGM Studios logo: an image-sequence stream
 COL_UNK = "#666666"      # grey: nothing chosen yet
@@ -605,14 +625,16 @@ def default_output_dir(root_input, name=OUT_NAME):
 
 
 def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
-                   move=True, log=None):
+                   move=True, log=None, convert=None, half=None):
     """The last node's frames into `out_dir` as <name>.####.<ext>.
     `layers`: [(layer name, folder)] -- each folder's frames are added
     to the matching final EXR as <layer>.R/G/B, every channel the final
     frame already has kept (App._organic_write_layered). A layer whose
     frames do not line up (count or size) is left out, with a note.
     Whatever else sits in the final folder (the colourspace note, a
-    Rec.709 preview movie) comes along. Returns out_dir."""
+    Rec.709 preview movie) comes along. `convert`: (from key, to key)
+    -- the frames leave the working space for the delivery space on
+    the way out (EXR only; `half` as recolour_frame). Returns out_dir."""
     import shutil
     say = log or (lambda m: None)
     frames = frame_files(final_dir)
@@ -650,7 +672,16 @@ def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
                 except Exception as ex:
                     dropped.add(lname)
                     say(f"  layer {lname}: {ex} \u2014 left out")
-        if cur != src:
+        if convert and ext == ".exr" and (convert[0] != convert[1]
+                                          or half is not None):
+            recolour_frame(app, cur, dst + ".cs.tmp", convert[0], convert[1],
+                           half=half)
+            if cur != src:
+                os.remove(cur)
+            os.replace(dst + ".cs.tmp", dst)
+            if move:
+                os.remove(src)
+        elif cur != src:
             os.replace(cur, dst)
             if move:
                 os.remove(src)
@@ -666,6 +697,10 @@ def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
                 (shutil.move if move else shutil.copy2)(p, q)
             except Exception:
                 pass
+    if convert and convert[0] != convert[1]:
+        app._adw_write_colorspace(out_dir, *app._cs_sidecar(convert[1]))
+        say(f"  colour: {app._cs_name(convert[0])} \u2192 "
+            f"{app._cs_name(convert[1])}")
     kept = [l for l, _f, _x in usable if l not in dropped]
     say(f"  {len(frames)} frame(s) \u2192 {out_dir}"
         + (f"  (layers: {', '.join(kept)})" if kept else ""))
@@ -742,10 +777,165 @@ def collect_settings(app, module):
 
 
 def apply_settings(app, module, settings):
-    if not settings:
+    if settings:
+        app._project_restore_vars(settings.get("vars") or {})
+        app._pipeline_state_apply(module, settings.get("state") or {})
+    force_working_colour(app, module)
+
+
+def force_working_colour(app, module):
+    """Hold a module's own colour controls where the graph needs them:
+    Input colour Auto (the folder's tag says ACEScg), Output colour Same
+    as input. MOV -> EXR is the one that converts: it reads the movie
+    as the Input node says and writes the working space. Set only when
+    different -- some of these reload the sequence when they change."""
+    pair = CS_VARS.get(module)
+    if not pair:
         return
-    app._project_restore_vars(settings.get("vars") or {})
-    app._pipeline_state_apply(module, settings.get("state") or {})
+    auto = getattr(app, "CS_AUTO", "Auto")
+    same = getattr(app, "CS_SAME", "Same as input")
+    want_in, want_out = auto, same
+    if module == "exr":
+        want_in = getattr(app, "_ng_in_colour", None) or auto
+        want_out = (getattr(app, "CS_NAMES", {}) or {}).get(WORKING_CS)
+    for name, want in zip(pair, (want_in, want_out)):
+        var = getattr(app, name, None)
+        if var is None or want is None:
+            continue
+        try:
+            if var.get() != want:
+                var.set(want)
+        except Exception:
+            pass
+
+
+def cs_key(app, choice):
+    """A colour choice's text as the app's short key, or None for
+    Auto / Same / nothing."""
+    try:
+        k = app._cs_key(choice or "")
+    except Exception:
+        return None
+    return k if k in getattr(app, "CS_KEYS", ()) else None
+
+
+def recolour_frame(app, src, dst, src_key, dst_key, half=None):
+    """One frame from colourspace `src_key` to `dst_key`, written as an
+    EXR tagged for what it now holds. Every channel comes along: R, G,
+    B and each <layer>.R/G/B are converted, everything else (alpha,
+    mattes, masks) is copied as data. `half`: None keeps the source's
+    precision (32-bit float stays 32-bit)."""
+    import numpy as np
+    with open(src, "rb") as fh:                   # by content, not by name:
+        is_exr = fh.read(4) == b"\x76\x2f\x31\x01"  # a part-built frame is *.tmp
+    if not is_exr:
+        rgb = app._cs_convert(app._ups_raw_float(src), src_key, dst_key)
+        app._exr_write_planes(dst, {c: rgb[:, :, i] for i, c in enumerate("RGB")},
+                              half=True if half is None else half, tag=dst_key)
+        return dst
+    import OpenEXR, Imath
+    f = OpenEXR.InputFile(src)
+    try:
+        hdr = f.header()
+        dw = hdr["dataWindow"]
+        w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        chans = hdr["channels"]
+        fl = Imath.PixelType(Imath.PixelType.FLOAT)
+        planes = {c: np.frombuffer(f.channel(c, fl), np.float32).reshape(h, w).copy()
+                  for c in chans}
+        if half is None:
+            half = not any("FLOAT" in str(chans[c].type).upper()
+                           for c in ("R", "G", "B") if c in chans)
+        pa = hdr.get("pixelAspectRatio")
+    finally:
+        f.close()
+    groups = {""} | {c.rsplit(".", 1)[0] for c in planes if "." in c}
+    for g in sorted(groups):
+        names = [(g + "." if g else "") + c for c in "RGB"]
+        if all(n in planes for n in names):
+            out = app._cs_convert(np.dstack([planes[n] for n in names]),
+                                  src_key, dst_key)
+            for i, n in enumerate(names):
+                planes[n] = np.ascontiguousarray(out[:, :, i])
+    app._exr_write_planes(dst, planes, half=half, tag=dst_key,
+                          pixel_aspect=float(pa) if pa else None)
+    return dst
+
+
+def to_working(app, folder, src_key, out_dir, log=None):
+    """A frame folder into the working space: out_dir gets one EXR per
+    frame (same names), tagged ACEScg so every node's Auto reads it
+    right. Returns out_dir."""
+    frames = frame_files(folder)
+    if not frames:
+        raise RuntimeError(f"no frames in {folder}")
+    os.makedirs(out_dir, exist_ok=True)
+    for f in frames:
+        recolour_frame(app, os.path.join(folder, f),
+                       os.path.join(out_dir, os.path.splitext(f)[0] + ".exr"),
+                       src_key, WORKING_CS)
+    app._adw_write_colorspace(out_dir, *app._cs_sidecar(WORKING_CS))
+    if log:
+        log(f"  {len(frames)} frame(s): {app._cs_name(src_key)} \u2192 "
+            f"{app._cs_name(WORKING_CS)}")
+    return out_dir
+
+
+def _start_input_key(app, st, n, p):
+    """What _start_input works out, without converting (a cached
+    working copy is being used)."""
+    choice = n.get("colour") or getattr(app, "CS_AUTO", "Auto")
+    app._ng_in_colour = choice
+    st["in_key"] = None
+    if os.path.isdir(p) and hasattr(app, "_resolve_input_colour"):
+        names = frame_files(p)
+        if names:
+            st["in_key"] = app._resolve_input_colour(choice, p, names)[0]
+
+
+def _start_input(app, st, n, p):
+    """The Input of a run. A frame folder that is not already tagged
+    as the working space is converted to it (ADW/WORK_vNN); a movie is
+    left for its MOV -> EXR node, which is told to do the same. Returns
+    True when a conversion was started (to be waited for)."""
+    import threading
+    choice = n.get("colour") or getattr(app, "CS_AUTO", "Auto")
+    app._ng_in_colour = choice
+    st["in_key"] = None
+    if not os.path.isdir(p) or not hasattr(app, "_resolve_input_colour"):
+        return False
+    names = frame_files(p)
+    if not names:
+        return False
+    key, why, _hdr = app._resolve_input_colour(choice, p, names)
+    st["in_key"] = key
+    app._pipeline_log(f"  input colour: {app._cs_name(key)}"
+                      + (f" ({why})" if why else ""))
+    if key == WORKING_CS and app._cs_tagged_key(p) == WORKING_CS \
+            and all(f.lower().endswith(".exr") for f in names):
+        return False                          # already what the nodes work in
+    root = os.path.join(app._adw_output_root(p), WORK_NAME)
+    v = 1
+    while os.path.exists(f"{root}_v{v:02d}"):
+        v += 1
+    out_dir = f"{root}_v{v:02d}"
+    box = {"out": None}
+
+    def work():
+        try:
+            box["out"] = to_working(app, p, key, out_dir, app._pipeline_log)
+        except Exception as ex:
+            st["out_err"] = f"could not convert the input: {ex}"
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    st["busy"] = t.is_alive
+
+    def result():
+        if st.get("out_err"):
+            raise RuntimeError(st["out_err"])
+        return box["out"]
+    st["result"] = result
+    return True
 
 
 # ══ running a script ═════════════════════════════════════════════════
@@ -954,7 +1144,9 @@ def node_signature(script, nid, input_path, work=None):
                           [list(e[2:]) for e in script["edges"] if e[1] == i],
                           (work or {}).get(i)])
     walk(nid)
-    blob = json.dumps([os.path.abspath(str(input_path)), chain],
+    inp = the(script, "input") or {}
+    blob = json.dumps([os.path.abspath(str(input_path)),
+                       inp.get("colour") or "", chain],
                       sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
@@ -1082,7 +1274,7 @@ def _tidy(app, st):
     if not outs or any(n.get("keep_intermediates") for n in outs):
         return
     keep = [st["outputs"][n["id"]] for n in script["nodes"]
-            if n["type"] in ("input", "output") and n["id"] in st["outputs"]]
+            if n["type"] == "output" and n["id"] in st["outputs"]]
     keep += [n.get("path") for n in script["nodes"] if n["type"] == "input"]
     keep.append(st.get("override"))
     keep.append(st.get("root_input"))
@@ -1123,12 +1315,20 @@ def _start_output(app, st, n, cur):
         or os.path.abspath(cur) in mine \
         or cur not in st["made"] or bool(n.get("keep_intermediates"))
     box = {"out": None}
+    # Out of the working space, into what is to be delivered.
+    convert, half = None, None
+    if hasattr(app, "_cs_tagged_key"):
+        have = app._cs_tagged_key(cur) or WORKING_CS
+        want = cs_key(app, n.get("colour")) or st.get("in_key") or have
+        convert = (have, want)
+        half = {"16-bit half": True, "32-bit float": False}.get(n.get("depth"))
 
     def work():
         try:
             box["out"] = collect_output(app, cur, out_dir, name, layers,
                                         move=not shared,
-                                        log=app._pipeline_log)
+                                        log=app._pipeline_log,
+                                        convert=convert, half=half)
         except Exception as ex:
             st["out_err"] = str(ex)
             return
@@ -1358,9 +1558,21 @@ def _next(app):
     label = _LABEL[n["type"]]
     if n["type"] == "input":
         p = os.path.abspath(str(st["override"] or n.get("path")))
-        st["outputs"][nid] = p
         st["root_input"] = p
         app._pipeline_log(f"── Input: {p}")
+        hit = cache_hit(st.get("cache"), nid, _sig(st, nid))
+        try:
+            if hit:
+                _start_input_key(app, st, n, p)
+                app._pipeline_log(f"  cached \u2192 {hit}")
+                st["outputs"][nid] = hit
+            elif _start_input(app, st, n, p):
+                _mark(st, nid, "running")
+                return app.after(200, lambda: _wait(app))
+            else:
+                st["outputs"][nid] = p
+        except Exception as ex:
+            return _finish(app, False, f"Input: {ex}")
         _mark(st, nid, "done")
         st["queue"].pop(0)
         return app.after(10, lambda: _next(app))
@@ -1368,7 +1580,9 @@ def _next(app):
     cur = st["outputs"].get(src)
     if not cur:
         return _finish(app, False, f"{label}: nothing arrived from the node before it")
-    st["input"] = st["outputs"].get(root_of(script, nid)) or cur
+    # What the modules key a shot by is the Input as chosen, not the
+    # working copy made from it.
+    st["input"] = st.get("root_input") or cur
     if n["type"] != "output" and st.get("cache"):
         hit = cache_hit(st["cache"], nid, _sig(st, nid))
         if hit:
@@ -1413,6 +1627,7 @@ def _next(app):
                           "converting with MOV → EXR first")
         st["convert_for"] = nid
         module = "exr"
+        force_working_colour(app, "exr")
     else:
         st["convert_for"] = None
         apply_settings(app, module, n.get("settings"))
@@ -1475,7 +1690,8 @@ def _landed(app, out, skipped=False):
                  or os.path.abspath(out) != os.path.abspath(came_in)):
         st["made"].append(out)      # a folder this node wrote, not one it passed on
     if st.get("upto") and st.get("cache") is not None and not skipped \
-            and node(st["script"], nid)["type"] != "output":
+            and node(st["script"], nid)["type"] != "output" \
+            and out != st.get("root_input"):
         st["cache"][nid] = {"sig": _sig(st, nid), "path": out,
                             "made": out in st["made"]}
     _mark(st, nid, "skipped" if skipped else "done")
@@ -1609,6 +1825,7 @@ class NodeGraphUI:
         self._make_block_tab()
         self._make_holders()
         self._lock_inputs()
+        self._hide_colour_rows()
         # Follow the tabs: whatever shows a tab re-docks the strip.
         orig_show = app.show
 
@@ -1702,6 +1919,20 @@ class NodeGraphUI:
             e.bind("<FocusOut>", lambda _e: apply(v.get(), quiet=True))
             return v
 
+        def choose(c, label, options, value, apply):
+            from tkinter import ttk
+            row = tk.Frame(c, bg=at.S)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=12,
+                     anchor="w").pack(side="left")
+            v = tk.StringVar(value=value)
+            cb = ttk.Combobox(row, textvariable=v, values=options,
+                              state="readonly", font=at.FSM, width=24)
+            cb.pack(side="left", padx=4)
+            cb.bind("<<ComboboxSelected>>", lambda _e: apply(v.get()))
+            self._block_vars[label] = v
+            return v
+
         def tick(c, text, value, apply):
             v = tk.BooleanVar(value=bool(value))
             tk.Checkbutton(c, text=text, variable=v, font=at.FSM, bg=at.S,
@@ -1761,6 +1992,24 @@ class NodeGraphUI:
                 line(c, "Nothing chosen yet.")
             buttons(c, ("Movie\u2026", lambda: self.choose_input(movie=True)),
                     ("Frame folder\u2026", lambda: self.choose_input(movie=False)))
+            c = app._card(body, "Colour")
+            choose(c, "Input colour", list(app.CS_IN_CHOICES),
+                   n.get("colour") or app.CS_AUTO,
+                   lambda v: self.set_node(
+                       nid, colour=None if v == app.CS_AUTO else v))
+            note = ""
+            try:
+                if p and os.path.isdir(p) and frame_files(p):
+                    key, why, _h = app._resolve_input_colour(
+                        n.get("colour") or app.CS_AUTO, p, frame_files(p))
+                    note = (f"Read as {app._cs_name(key)}"
+                            + (f" \u2014 {why}" if why else "") + ". ")
+            except Exception:
+                pass
+            line(c, note + f"What the footage is. It is converted once to "
+                 f"{app._cs_name(WORKING_CS)} \u2014 linear float \u2014 and "
+                 "every node works in that. A node that sends frames to an AI "
+                 "model encodes them for the model and brings the result back.")
         elif t == "output":
             head("Write \u2014 Output", "The script's one result: the last "
                  "node's frames, with the layers the nodes handed down.")
@@ -1789,6 +2038,21 @@ class NodeGraphUI:
                     if not quiet:
                         self._block_panel(n)
             entry(c, n.get("name") or OUT_NAME, name)
+            c = app._card(body, "Colour")
+            choose(c, "Output colour",
+                   [OUT_SAME] + [app.CS_NAMES[k] for k in app.CS_KEYS],
+                   n.get("colour") or OUT_SAME,
+                   lambda v: self.set_node(
+                       nid, colour=None if v == OUT_SAME else v))
+            choose(c, "Bit depth", ["As the frames are", "16-bit half",
+                                    "32-bit float"],
+                   n.get("depth") or "As the frames are",
+                   lambda v: self.set_node(
+                       nid, depth=None if v.startswith("As") else v))
+            line(c, "What is delivered: the frames leave "
+                 f"{app._cs_name(WORKING_CS)} for this on the way out. "
+                 f"{OUT_SAME}: whatever the Input was read as (a movie "
+                 "input: the working space).")
             c = app._card(body, "Options")
             tick(c, "Keep each module's own folder too",
                  n.get("keep_intermediates"),
@@ -2540,6 +2804,7 @@ class NodeGraphUI:
         self.sel, self.sel_edge = nid, None
         module = _MODULE[n["type"]]
         if module:
+            self.app._ng_in_colour = the(self.script, "input").get("colour")
             apply_settings(self.app, module, n.get("settings"))
             if not n.get("settings"):
                 # First visit: the tab as it stands becomes this node's.
@@ -2579,8 +2844,8 @@ class NodeGraphUI:
             seen.add(cur)
             n = node(self.script, cur)
             p = self._outputs.get(cur)
-            if not p and n["type"] == "input":
-                p = n.get("path")
+            if n["type"] == "input" and not (p and os.path.exists(p)):
+                p = n.get("path")        # no working copy (left) on disk
             if p and os.path.exists(p):
                 return p
             if n["type"] == "exr":
@@ -2800,6 +3065,85 @@ class NodeGraphUI:
         self._loaded_preview.clear()
         self.redraw()
         self.say(f"Cache cleared \u2014 {len(gone)} folder(s) removed.")
+
+    # ── colour is the Input's and the Output's business ──────────────
+    def _hide_colour_rows(self):
+        """Take every module's own Input colour / Output colour
+        dropdown out of its panel (they are held at Auto / Same as
+        input: see force_working_colour). The line under them that
+        says what the frames were read as stays."""
+        from tkinter import ttk
+        hidden = []
+
+        def forget(w):
+            m = w.winfo_manager()
+            if m == "pack":
+                w.pack_forget()
+            elif m == "grid":
+                w.grid_remove()
+            elif m == "place":
+                w.place_forget()
+
+        def walk(w, key):
+            for c in w.winfo_children():
+                try:
+                    is_lbl = isinstance(c, tk.Label) and c.cget("text") in (
+                        "Input colour", "Output colour")
+                except Exception:
+                    is_lbl = False
+                if is_lbl:
+                    row = c.master
+                    kids = row.winfo_children()
+                    if len(kids) > 6:
+                        continue                 # not a row of its own
+                    if not any(isinstance(k, ttk.Combobox) for k in kids):
+                        # the dropdown is on the next line (a wide one)
+                        sibs = row.master.winfo_children()
+                        i = sibs.index(row)
+                        if i + 1 < len(sibs) and any(
+                                isinstance(k, ttk.Combobox)
+                                for k in sibs[i + 1].winfo_children()):
+                            forget(sibs[i + 1])
+                    forget(row)
+                    hidden.append((key, c.cget("text")))
+                else:
+                    walk(c, key)
+        for key, tab in self.app.tabs.items():
+            if key in ("setup", self.BLOCK_TAB):
+                continue
+            try:
+                walk(tab, key)
+            except Exception:
+                pass
+        # A dropdown built on a line of its own, away from its label.
+        held = set()
+        for pair in CS_VARS.values():
+            for name in pair:
+                var = getattr(self.app, name, None)
+                if var is not None:
+                    held.add(str(var))
+
+        def boxes(w, key):
+            for c in w.winfo_children():
+                if isinstance(c, ttk.Combobox):
+                    try:
+                        mine = str(c.cget("textvariable")) in held
+                    except Exception:
+                        mine = False
+                    if mine and c.winfo_manager():
+                        forget(c)
+                        hidden.append((key, "dropdown"))
+                else:
+                    boxes(c, key)
+        for key, tab in self.app.tabs.items():
+            if key not in ("setup", self.BLOCK_TAB):
+                try:
+                    boxes(tab, key)
+                except Exception:
+                    pass
+        self._colour_rows_hidden = hidden
+        for module in CS_VARS:
+            force_working_colour(self.app, module)
 
     # ── the modules take their input from the node before ────────────
     def _lock_inputs(self):

@@ -658,5 +658,106 @@ class TestModelHoldsUnderAnyEdit(unittest.TestCase):
         self.assertEqual(ng.node(s, ng.source_of(s, n["id"]))["type"], "exr")
 
 
+class TestColourAtTheEnds(unittest.TestCase):
+    """Colour is the Input's and the Output's business; between them
+    everything is ACEScg."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import numpy, OpenEXR, Imath   # noqa: F401
+            import ai_toolbox
+            cls.App = ai_toolbox.App
+        except Exception as ex:             # no OpenEXR / no Tk here
+            raise unittest.SkipTest(str(ex))
+
+    def _exr(self, path, planes, half=False):
+        self.App._exr_write_planes(path, planes, half=half)
+
+    def test_into_the_working_space_and_back_out(self):
+        import numpy as np
+        App = self.App
+        tmp = tempfile.mkdtemp()
+        plate = os.path.join(tmp, "plate")
+        os.makedirs(plate)
+        rng = np.random.default_rng(3)
+        rgb = (rng.random((6, 8, 3)) * 2.0).astype(np.float32)     # above white too
+        matte = rng.random((6, 8)).astype(np.float32)
+        side = rng.random((6, 8, 3)).astype(np.float32)
+        planes = {"R": rgb[:, :, 0], "G": rgb[:, :, 1], "B": rgb[:, :, 2],
+                  "A": matte, "BlowMask": matte * 0.5,
+                  "lens.R": side[:, :, 0], "lens.G": side[:, :, 1],
+                  "lens.B": side[:, :, 2]}
+        for i in (1, 2):
+            self._exr(os.path.join(plate, f"p.{i:04d}.exr"), planes)
+        work = ng.to_working(App, plate, "linear", os.path.join(tmp, "work"))
+        self.assertEqual(App._cs_tagged_key(work), "acescg")       # every node's Auto
+        self.assertEqual(ng.frame_files(work), ["p.0001.exr", "p.0002.exr"])
+        import OpenEXR, Imath
+        f = OpenEXR.InputFile(os.path.join(work, "p.0001.exr"))
+        chans = f.header()["channels"]
+        self.assertEqual(sorted(chans), sorted(planes))             # nothing lost
+        self.assertIn("FLOAT", str(chans["R"].type).upper())        # 32-bit stays 32-bit
+        fl = Imath.PixelType(Imath.PixelType.FLOAT)
+        get = lambda c: np.frombuffer(f.channel(c, fl), np.float32).reshape(6, 8)
+        got = np.dstack([get(c) for c in "RGB"])
+        np.testing.assert_allclose(got, App._cs_convert(rgb, "linear", "acescg"),
+                                   atol=1e-5)
+        np.testing.assert_allclose(get("A"), matte, atol=1e-6)      # data, untouched
+        np.testing.assert_allclose(get("BlowMask"), matte * 0.5, atol=1e-6)
+        np.testing.assert_allclose(
+            np.dstack([get("lens." + c) for c in "RGB"]),
+            App._cs_convert(side, "linear", "acescg"), atol=1e-5)   # a layer is colour
+        f.close()
+        self.assertFalse(App._exr_is_aces(os.path.join(work, "p.0001.exr")))
+        # ...and out again: ACES2065-1, tagged in the file and beside it.
+        out = ng.collect_output(App, work, os.path.join(tmp, "out"), "Final",
+                                move=False, convert=("acescg", "aces"))
+        f1 = os.path.join(out, "Final.0001.exr")
+        self.assertTrue(App._exr_is_aces(f1))
+        self.assertEqual(App._cs_tagged_key(out), "aces")
+        f = OpenEXR.InputFile(f1)
+        back = np.dstack([np.frombuffer(f.channel(c, fl), np.float32).reshape(6, 8)
+                          for c in "RGB"])
+        f.close()
+        np.testing.assert_allclose(back, App._cs_convert(rgb, "linear", "aces"),
+                                   atol=1e-4)
+        # Same space in and out: the frames are the plate's own again.
+        out2 = ng.collect_output(App, work, os.path.join(tmp, "out2"), "Final",
+                                 move=False, convert=("acescg", "linear"))
+        f = OpenEXR.InputFile(os.path.join(out2, "Final.0002.exr"))
+        back = np.dstack([np.frombuffer(f.channel(c, fl), np.float32).reshape(6, 8)
+                          for c in "RGB"])
+        f.close()
+        np.testing.assert_allclose(back, rgb, atol=1e-4)
+
+    def test_the_modules_own_colour_controls_are_held(self):
+        class V:
+            def __init__(self, v): self.v, self.sets = v, 0
+            def get(self): return self.v
+            def set(self, v): self.v, self.sets = v, self.sets + 1
+
+        class A:
+            CS_AUTO, CS_SAME = "Auto", "Same as input"
+            CS_NAMES = {"acescg": "Working ACEScg (AP1)"}
+        a = A()
+        a.usc_in_var, a.usc_cs_out_var = V("Display sRGB"), V("Same as input")
+        a.exr_csp_var, a.exr_out_var = V("Auto"), V("Scene-linear Rec.709")
+        ng.force_working_colour(a, "upscale")
+        self.assertEqual((a.usc_in_var.get(), a.usc_cs_out_var.get()),
+                         ("Auto", "Same as input"))
+        self.assertEqual(a.usc_cs_out_var.sets, 0)       # untouched when already right
+        a._ng_in_colour = "Display PQ / Rec.2020"        # what the Input node says
+        ng.force_working_colour(a, "exr")
+        self.assertEqual((a.exr_csp_var.get(), a.exr_out_var.get()),
+                         ("Display PQ / Rec.2020", "Working ACEScg (AP1)"))
+        self.assertEqual(set(ng.CS_VARS), set(m for m in ng._MODULE.values() if m))
+        # The Input's colour is part of what a cached result depends on.
+        s, (n,) = chain("upscale", path="/a/plate")
+        sig = ng.node_signature(s, n, "/a/plate")
+        ng.the(s, "input")["colour"] = "Display sRGB"
+        self.assertNotEqual(ng.node_signature(s, n, "/a/plate"), sig)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
