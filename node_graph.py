@@ -1826,6 +1826,7 @@ class NodeGraphUI:
         self._make_holders()
         self._lock_inputs()
         self._hide_colour_rows()
+        self._drop_empty_input_cards()
         # Follow the tabs: whatever shows a tab re-docks the strip.
         orig_show = app.show
 
@@ -3147,43 +3148,77 @@ class NodeGraphUI:
 
     # ── the modules take their input from the node before ────────────
     def _lock_inputs(self):
-        """A module's own "choose a folder" control has no place in a
-        graph: a node works on what the node before it hands over, and
-        only the Input reads a file. The pickers stop being clickable
-        (they still show what is loaded); Paint's and Lens's load
-        buttons are taken out."""
+        """A module's own input controls have no place in a graph: a
+        node works on what the node before it hands over, and only the
+        Input reads a file. Each module's picker ("click to select a
+        folder"), Paint's and Lens's load buttons and the Batch "all
+        shots in this folder" tick are taken out of its panel; a card
+        left with nothing but text in it goes too."""
         app = self.app
+        cards = []
+
+        def gone(w):
+            try:
+                if w.winfo_manager() == "pack":
+                    w.pack_forget()
+                elif w.winfo_manager() == "grid":
+                    w.grid_remove()
+            except Exception:
+                pass
+
         for attr in ("el", "ff_pick_lbl", "sam_lbl", "usc_picker_lbl",
                      "ups_picker_lbl", "det_picker_lbl"):
             lbl = getattr(app, attr, None)
             if lbl is None:
                 continue
             try:
-                for w in (lbl, lbl.master):
-                    w.unbind("<Button-1>")
-                    w.configure(cursor="")
-                if "lick" in str(lbl.cget("text")):
-                    lbl.configure(text="Input: from the node before this one")
+                gone(lbl.master)                  # the picker box
+                cards.append(lbl.master.master)   # the card's inner frame
             except Exception:
                 pass
         try:
-            app.sm_folder_btn.master.pack_forget()
+            gone(app.sm_folder_btn.master)
         except Exception:
             pass
         try:
-            for w in app.organic_src_lbl.master.winfo_children():
-                if isinstance(w, tk.Frame) and w.grid_slaves() \
-                        and len(w.grid_slaves()) == 2:
-                    w.pack_forget()
+            inner = app.organic_src_lbl.master
+            cards.append(inner)
+            for w in inner.winfo_children():
+                if isinstance(w, tk.Frame) and len(w.grid_slaves()) == 2:
+                    gone(w)
                     break
         except Exception:
             pass
+        self._input_cards = cards
 
-
-    # ══ shots: shared storage, ShotGrid, and a shot's own hand work ═══
-    # A script holds no shot. The Input block is pointed at one (shot +
-    # task -> latest published file), the Output writes to that shot's
-    # folder, and "Run on shots…" plays the same script over a list.
+    def _drop_empty_input_cards(self):
+        """After the pickers and the colour rows are out: a Batch tick
+        has no meaning here, and a card with only text left is hidden
+        whole."""
+        def controls(w):
+            n = 0
+            for c in w.winfo_children():
+                if not c.winfo_manager():
+                    continue
+                if isinstance(c, tk.Label):
+                    continue
+                if isinstance(c, tk.Frame):
+                    n += controls(c)
+                else:
+                    n += 1
+            return n
+        for inner in getattr(self, "_input_cards", []):
+            try:
+                for row in inner.winfo_children():
+                    if isinstance(row, tk.Frame) and any(
+                            isinstance(k, tk.Checkbutton)
+                            and str(k.cget("text")).startswith("Batch:")
+                            for k in row.winfo_children()):
+                        row.pack_forget()
+                if controls(inner) == 0:
+                    inner.master.pack_forget()
+            except Exception:
+                pass
 
     def cfg(self):
         import shot_tracker
