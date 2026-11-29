@@ -1581,9 +1581,9 @@ class NodeGraphUI:
             sub = run or str(n.get("layer") or "layer")
         else:
             sub = run or ("ready" if n.get("settings") else "set up")
-            if run is None and n.get("keep_input") and t in INPUT_LAYER \
-                    and nid in self._on_stream:
-                sub += " +layer"
+            if run is None and n.get("settings") and n.get("keep_input") \
+                    and t in INPUT_LAYER and nid in self._on_stream:
+                sub = "+layer"          # ready, and hands its input on
         room = max(5, int((w - 14) / 7.4))
         if len(sub) > room:
             sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
@@ -2375,7 +2375,7 @@ class NodeGraphUI:
                    fg="#66CC66").pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Test connection", self.setup_test).pack(
             side="left", padx=(0, 4))
-        app._mkbtn(br, "Install ShotGrid library", self.setup_install_sg
+        app._mkbtn(br, "Install library", self.setup_install_sg
                    ).pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Close", w.destroy).pack(side="left")
         self._setup_msg = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
