@@ -87,7 +87,14 @@ def cmd_run_script(args):
         script = node_graph.read_script(args.script)
     except Exception as ex:
         sys.exit(f"could not read script {args.script!r}: {ex}")
-    probs = node_graph.check(script, args.input)
+    shot = None
+    if getattr(args, "shot", None):
+        try:
+            import shot_tracker
+            shot = shot_tracker.parse_shot(args.shot, args.task or "")
+        except Exception as ex:
+            sys.exit(f"--shot: {ex}")
+    probs = [] if shot else node_graph.check(script, args.input)
     if probs:
         sys.exit(" ".join(probs))
     App = _app_class()
@@ -111,9 +118,10 @@ def cmd_run_script(args):
         app.after(100, app.destroy)
 
     try:
+        kw = {"shot": shot} if shot else {}
         node_graph.run_script(app, script, input_override=args.input,
                               output_override=getattr(args, "output", None),
-                              on_log=on_log, on_done=on_done)
+                              on_log=on_log, on_done=on_done, **kw)
     except Exception as ex:
         result["error"] = str(ex)
         print(f"\u2716 {ex}", file=sys.stderr)
@@ -181,6 +189,10 @@ def main(argv=None):
     rp = sub.add_parser("run", help="run a preset on an input")
     rp.add_argument("--script", metavar="FILE",
                     help="a Studio Toolbox script (*.stscript) from the node graph")
+    rp.add_argument("--shot", metavar="PROJECT/SEQUENCE/SHOT",
+                    help="with --script: run on this shot -- reads its latest "
+                         "publish, writes to its folder on shared storage")
+    rp.add_argument("--task", help="with --shot: the task whose publish is read")
     rp.add_argument("--output", metavar="DIR",
                     help="with --script: the folder its Output node writes to")
     rp.add_argument("--preset", help="preset name or .json path")
