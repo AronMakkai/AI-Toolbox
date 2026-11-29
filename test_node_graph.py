@@ -450,6 +450,42 @@ class TestOutputNode(unittest.TestCase):
                          ["StudioToolbox_v01", "plate"])
         self.assertEqual(len(os.listdir(plate)), 3)          # the input is untouched
 
+    def test_executing_a_node_caches_it_and_a_run_does_not_redo_it(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        s, (a, b) = chain("upscale", "organic", path=plate)
+        app = OutApp(os.path.join(tmp, "sh010"))
+        cache = {}
+        ok, out = self._run(s, app, upto=a, cache=cache)       # execute Expansion only
+        self.assertTrue(ok, app.logs)
+        self.assertEqual([k for k, _c, _i in app.launched], ["upscale"])
+        self.assertNotIn(OUT, out)                              # no Output written
+        self.assertEqual(list(cache), [a])
+        self.assertTrue(os.path.isdir(cache[a]["path"]))        # and nothing tidied
+        marks = []
+        ok, out = self._run(s, app, cache=cache,
+                            on_node=lambda i, st: marks.append((i, st)))
+        self.assertTrue(ok, app.logs)
+        self.assertEqual([k for k, _c, _i in app.launched], ["upscale", "organic"])
+        self.assertIn((a, "cached"), marks)
+        self.assertEqual(app.launched[1][1], cache[a]["path"])  # Lens read the cache
+        self.assertTrue(os.path.isdir(cache[a]["path"]))        # a run leaves it be
+        self.assertEqual(open(os.path.join(out[OUT], "StudioToolbox.0001.exr")).read()[:8],
+                         "organic2")
+        # A change to the node, or to anything before it, makes it stale.
+        sig = cache[a]["sig"]
+        self.assertEqual(ng.node_signature(s, a, plate), sig)
+        ng.node(s, a)["settings"] = {"vars": {"usc_scale": 4}}
+        self.assertNotEqual(ng.node_signature(s, a, plate), sig)
+        self.assertIsNone(ng.cache_hit(cache, a, ng.node_signature(s, a, plate)))
+        self.assertNotEqual(ng.node_signature(s, a, plate + "2"), sig)
+        ok, out = self._run(s, app, cache=cache)
+        self.assertEqual([k for k, _c, _i in app.launched][-2:], ["upscale", "organic"])
+        # Only what is wired to the Input can be executed.
+        lone = ng.add_node(s, "detail")
+        with self.assertRaises(ValueError):
+            ng.run_script(app, s, upto=lone["id"], cache=cache)
+
     def test_two_lens_branches_become_two_layers_of_the_stream(self):
         """The case the Merge exists for: Expansion, then one Lens
         branch merged as "lens_smudge" and another as "aberration"."""

@@ -518,8 +518,9 @@ def normalise(script):
     return script
 
 
-def check(script, input_override=None):
-    """Problems that stop a run, as a list of sentences (empty = ok)."""
+def check(script, input_override=None, upto=None):
+    """Problems that stop a run, as a list of sentences (empty = ok).
+    `upto`: only the nodes that feed that node (and it) are to run."""
     probs = []
     inp, out = the(script, "input"), the(script, "output")
     if inp is None or out is None:
@@ -530,7 +531,11 @@ def check(script, input_override=None):
     elif not os.path.exists(p):
         probs.append(f"Input not found: {p}")
     ordered = order(script)
-    if out["id"] not in ordered:
+    if upto:
+        if upto not in ordered:
+            probs.append("That node is not connected to the Input.")
+        ordered = [i for i in ordered if is_upstream(script, i, upto)]
+    elif out["id"] not in ordered:
         probs.append("Nothing reaches the Output.")
     for nid in ordered:
         n = node(script, nid)
@@ -917,6 +922,63 @@ def apply_sam_work(app, work, show=False):
                 pass
 
 
+def work_stamp(folder):
+    """When a shot's work files were last written (part of what makes
+    a cached result still good)."""
+    out = []
+    for f in ("markers.json", "paint.json", "sam.json"):
+        try:
+            out.append([f, round(os.path.getmtime(os.path.join(folder, f)), 3)])
+        except Exception:
+            pass
+    return out
+
+
+def node_signature(script, nid, input_path, work=None):
+    """A fingerprint of everything a node's result depends on: the
+    input, and the type, settings and layer name of every node that
+    feeds it (and itself), plus the shot's hand work (`work`: node id
+    -> work_stamp). A cached result is good while this stays the same."""
+    import hashlib
+    chain, seen = [], set()
+
+    def walk(i):
+        if i in seen:
+            return
+        seen.add(i)
+        for x in sources_of(script, i):
+            walk(x)
+        n = node(script, i)
+        if n["type"] != "input":
+            chain.append([n["type"], n.get("settings"), n.get("layer"),
+                          [list(e[2:]) for e in script["edges"] if e[1] == i],
+                          (work or {}).get(i)])
+    walk(nid)
+    blob = json.dumps([os.path.abspath(str(input_path)), chain],
+                      sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def _sig(st, nid):
+    script = st["script"]
+    work = {}
+    for n in script["nodes"]:
+        if n["type"] in SHOT_SPECIFIC and is_upstream(script, n["id"], nid):
+            try:
+                work[n["id"]] = work_stamp(_work_folder(st, n))
+            except Exception:
+                pass
+    return node_signature(script, nid, st.get("root_input"), work)
+
+
+def cache_hit(cache, nid, sig):
+    """The cached folder for a node, when it is still good."""
+    c = (cache or {}).get(nid)
+    if c and c.get("sig") == sig and frame_files(c.get("path")):
+        return c["path"]
+    return None
+
+
 def has_work(folder):
     return bool(folder) and any(
         os.path.isfile(os.path.join(folder, f))
@@ -924,7 +986,8 @@ def has_work(folder):
 
 
 def run_script(app, script, input_override=None, on_log=None, on_done=None,
-               on_node=None, output_override=None, shot=None, cfg=None):
+               on_node=None, output_override=None, shot=None, cfg=None,
+               upto=None, cache=None):
     """Run every node that hangs off an Input, in order(). Asynchronous,
     on the Tk loop. on_node(node_id, status) with status "running",
     "done", "skipped" or "failed"; on_done(ok, {node_id: output path}).
@@ -934,7 +997,12 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     one, and no input_override, the Input reads that shot's latest
     published file; the Output goes to the shot's folder on shared
     storage; and the shot's work files feed its hand-work nodes. With
-    none, the script's own Input shot (if it has one) is used."""
+    none, the script's own Input shot (if it has one) is used.
+
+    `upto`: execute only the nodes that feed this node, and it -- no
+    Output, nothing tidied away. `cache` ({node id: {"sig", "path"}}):
+    a node whose cached result is still good (node_signature) is not
+    run again; an `upto` run records every node it executes there."""
     import shot_tracker
     if app._pipeline_state is not None:
         raise RuntimeError("Something is already running.")
@@ -949,11 +1017,14 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         # latest when the shot was picked. A file chosen by hand for
         # the script's own shot stands.
         input_override, _pub = shot_tracker.resolve_input(cfg, shot)
-    probs = check(script, input_override)
+    probs = check(script, input_override, upto=upto)
     if probs:
         raise ValueError(" ".join(probs))
     import time
-    st = dict(queue=order(script), outputs={}, on_log=on_log, on_done=on_done,
+    queue = order(script)
+    if upto:
+        queue = [i for i in queue if is_upstream(script, i, upto)]
+    st = dict(queue=queue, upto=upto, cache=cache, outputs={}, on_log=on_log, on_done=on_done,
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
               convert_for=None, started=time.time(), made=[], out_err=None,
@@ -1298,6 +1369,14 @@ def _next(app):
     if not cur:
         return _finish(app, False, f"{label}: nothing arrived from the node before it")
     st["input"] = st["outputs"].get(root_of(script, nid)) or cur
+    if n["type"] != "output" and st.get("cache"):
+        hit = cache_hit(st["cache"], nid, _sig(st, nid))
+        if hit:
+            app._pipeline_log(f"\u2500\u2500 {label}: cached \u2192 {hit}")
+            st["outputs"][nid] = hit
+            _mark(st, nid, "cached")
+            st["queue"].pop(0)
+            return app.after(10, lambda: _next(app))
     if n["type"] == "output":
         app._pipeline_log(f"\u2500\u2500 Output: {os.path.basename(cur)}")
         _mark(st, nid, "running")
@@ -1395,6 +1474,10 @@ def _landed(app, out, skipped=False):
             and (not came_in
                  or os.path.abspath(out) != os.path.abspath(came_in)):
         st["made"].append(out)      # a folder this node wrote, not one it passed on
+    if st.get("upto") and st.get("cache") is not None and not skipped \
+            and node(st["script"], nid)["type"] != "output":
+        st["cache"][nid] = {"sig": _sig(st, nid), "path": out,
+                            "made": out in st["made"]}
     _mark(st, nid, "skipped" if skipped else "done")
     st["queue"].pop(0)
     app.after(50, lambda: _next(app))
@@ -1423,6 +1506,10 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "merge": ("EXR", "Merge")}
 
 
+def block_type(t):
+    return t in ("input", "output")
+
+
 class NodeGraphUI:
     """The strip that replaces the tab bar. The Input is a block at the
     left end and the Output a block at the right; the nodes between
@@ -1449,6 +1536,8 @@ class NodeGraphUI:
         self._geo = {}                   # node id -> (x, y, w, h)
         self._loaded_preview = {}        # module -> path previewed
         self._outputs = {}               # node id -> last run's output
+        self._cache = {}                 # node id -> {"sig", "path", "made"}
+        self._cache_folders = []         # every folder an Execute made
         self._build()
         self._default_graph()
         self.redraw()
@@ -1480,6 +1569,7 @@ class NodeGraphUI:
         link(top, "+ Branch ▾", self._branch_menu, fg=W)
         self.run_btn = link(top, "▶ Run script", lambda e: self.run(),
                             fg="#66CC66")
+        link(top, "\u25b6 Execute node", lambda e: self.execute(), fg=COL_EXR)
         link(top, "Save", lambda e: self.save())
         link(top, "Save as\u2026", lambda e: self.save(ask=True))
         link(top, "Load", lambda e: self.load())
@@ -1518,6 +1608,7 @@ class NodeGraphUI:
         cv.bind("<MouseWheel>", self._wheel)
         self._make_block_tab()
         self._make_holders()
+        self._lock_inputs()
         # Follow the tabs: whatever shows a tab re-docks the strip.
         orig_show = app.show
 
@@ -1907,8 +1998,10 @@ class NodeGraphUI:
         nid, t = n["id"], n["type"]
         x, y, w, h = self._geo[nid]
         stt = self.status.get(nid)
-        outline = {"running": "#DDAA44", "done": "#4A8A4A",
+        outline = {"running": "#DDAA44", "done": "#4A8A4A", "cached": "#4A8A4A",
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
+        cached = (not block_type(t)) and nid in self._cache \
+            and self.cache_good(nid)
         shot_only = t in SHOT_ONLY
         if shot_only and stt is None:
             outline = "#8A3030"
@@ -1935,8 +2028,10 @@ class NodeGraphUI:
             cv.create_text(x + 9, y + 28, anchor="w", text=l2, font=at.FSM,
                            fill=name_fg)
             sub_y = y + 47
-        run = {"running": "running…", "done": "done",
+        run = {"running": "running\u2026", "done": "done", "cached": "cached",
                "skipped": "skipped", "failed": "failed"}.get(stt)
+        if cached and stt in (None, "done"):
+            run = "cached"
         if t == "input":
             p = n.get("path")
             sub = (os.path.basename(str(p).rstrip(os.sep)) if p
@@ -1970,7 +2065,11 @@ class NodeGraphUI:
         if len(sub) > room:
             sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
         cv.create_text(x + 9, sub_y, anchor="w", text=sub, font=at.FSM,
-                       fill="#B06A64" if (shot_only and not block) else at.G)
+                       fill="#66CC66" if (cached and sub == "cached") else
+                       "#B06A64" if (shot_only and not block) else at.G)
+        if cached:
+            cv.create_oval(x + w - 12, y + 6, x + w - 6, y + 12,
+                           fill="#66CC66", outline="")
         if t != "input":
             ix, iy = self._port_in(nid)
             src = source_of(self.script, nid)
@@ -2162,6 +2261,11 @@ class NodeGraphUI:
                 if _MODULE.get(t):
                     m.add_command(label="Edit settings",
                                   command=lambda: self.select(nid))
+                m.add_command(label="Execute up to here (cache the result)",
+                              command=lambda: self.execute(nid))
+                if self._cache:
+                    m.add_command(label="Clear the cache",
+                                  command=self.clear_cache)
                 if t == "merge":
                     m.add_command(label="Layer name… (now: "
                                   + str(n.get("layer")) + ")",
@@ -2613,9 +2717,123 @@ class NodeGraphUI:
                     pass
         try:
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
-                       on_node=on_node)
+                       on_node=on_node, cache=self._cache)
         except Exception as ex:
             self.say(str(ex), err=True)
+
+    # ── executing a node caches its result ───────────────────────────
+    def _sig_now(self, nid):
+        inp = the(self.script, "input")
+        work = {}
+        for n in self.script["nodes"]:
+            if n["type"] in SHOT_SPECIFIC and is_upstream(self.script, n["id"], nid):
+                try:
+                    work[n["id"]] = work_stamp(self.work_folder(n))
+                except Exception:
+                    pass
+        return node_signature(self.script, nid, inp.get("path"), work)
+
+    def cache_good(self, nid):
+        try:
+            return bool(cache_hit(self._cache, nid, self._sig_now(nid)))
+        except Exception:
+            return False
+
+    def execute(self, nid=None):
+        """Run the script as far as one node and keep what it wrote:
+        the nodes after it then open on that result, and a later Run
+        does not do the work again. A change to the node, to anything
+        before it, or to the Input makes the cache stale."""
+        nid = nid or self.sel
+        n = node(self.script, nid) if nid else None
+        if n is None or n["type"] in ("input", "output"):
+            return self.say("Click the node to execute first.", err=True)
+        if not self._offer_work_save():
+            return
+        self.stash()
+        self.status.clear()
+        self.log_lines = []
+        self.redraw()
+
+        def on_log(msg):
+            self.log_lines.append(msg)
+            self._block_log_add(msg)
+            self.say(msg.strip().splitlines()[-1][:200],
+                     err=msg.startswith("\u2716"))
+
+        def on_node(i, status):
+            self.status[i] = status
+            self.redraw()
+
+        def on_done(ok, outputs):
+            self._outputs.update(outputs)
+            for c in self._cache.values():
+                if c.get("made") and c["path"] not in self._cache_folders:
+                    self._cache_folders.append(c["path"])
+            self._loaded_preview.clear()
+            self.redraw()
+            if not ok:
+                return
+            self.say(f"\u2713 {_LABEL[n['type']]} is cached \u2014 the nodes "
+                     "after it work from this result until something "
+                     "before it changes.")
+            # The open node may be one that was waiting for these frames.
+            cur = node(self.script, self.sel) if self.sel else None
+            if cur is not None and _MODULE.get(cur["type"]):
+                try:
+                    self._preview(cur, _MODULE[cur["type"]])
+                except Exception:
+                    pass
+        try:
+            run_script(self.app, self.script, on_log=on_log, on_done=on_done,
+                       on_node=on_node, upto=nid, cache=self._cache)
+        except Exception as ex:
+            self.say(str(ex), err=True)
+
+    def clear_cache(self):
+        """Forget every cached result and delete the folders the
+        Execute runs wrote."""
+        keep = [the(self.script, "input").get("path")]
+        gone = remove_made_folders(self._cache_folders, keep=keep)
+        self._cache, self._cache_folders = {}, []
+        self._outputs = {}
+        self._loaded_preview.clear()
+        self.redraw()
+        self.say(f"Cache cleared \u2014 {len(gone)} folder(s) removed.")
+
+    # ── the modules take their input from the node before ────────────
+    def _lock_inputs(self):
+        """A module's own "choose a folder" control has no place in a
+        graph: a node works on what the node before it hands over, and
+        only the Input reads a file. The pickers stop being clickable
+        (they still show what is loaded); Paint's and Lens's load
+        buttons are taken out."""
+        app = self.app
+        for attr in ("el", "ff_pick_lbl", "sam_lbl", "usc_picker_lbl",
+                     "ups_picker_lbl", "det_picker_lbl"):
+            lbl = getattr(app, attr, None)
+            if lbl is None:
+                continue
+            try:
+                for w in (lbl, lbl.master):
+                    w.unbind("<Button-1>")
+                    w.configure(cursor="")
+                if "lick" in str(lbl.cget("text")):
+                    lbl.configure(text="Input: from the node before this one")
+            except Exception:
+                pass
+        try:
+            app.sm_folder_btn.master.pack_forget()
+        except Exception:
+            pass
+        try:
+            for w in app.organic_src_lbl.master.winfo_children():
+                if isinstance(w, tk.Frame) and w.grid_slaves() \
+                        and len(w.grid_slaves()) == 2:
+                    w.pack_forget()
+                    break
+        except Exception:
+            pass
 
 
     # ══ shots: shared storage, ShotGrid, and a shot's own hand work ═══
