@@ -47,9 +47,29 @@ NODE_TYPES = (
     ("detail",    "Detail Studio",      "detail"),
     ("upscale",   "Expansion Studio",   "upscale"),
     ("organic",   "Lens Studio",        "organic"),
+    ("output",    "Output",             None),
 )
 _LABEL = {t: l for t, l, _m in NODE_TYPES}
 _MODULE = {t: m for t, _l, m in NODE_TYPES}
+
+# The Output node: the one place a script's result lands. Every module
+# still writes where it always has while the chain runs (their Run
+# buttons are what a node presses), then Output moves the last node's
+# frames into ONE folder, named for the script's result rather than
+# for whichever module happened to be last, and the folders the run
+# made on the way are removed -- no ADW/EXPAND_v02 beside
+# ADW/Lens_Studio_v01 beside EXR left to pick through.
+OUT_NAME = "StudioToolbox"          # folder StudioToolbox_vNN, files StudioToolbox.####.exr
+FRAME_EXTS = (".exr", ".png", ".tif", ".tiff", ".dpx", ".jpg", ".jpeg")
+
+# A node can hand its INPUT down the line as an EXR layer of the final
+# frames: Lens Studio does by default, so comp has the image from
+# before the lens effects beside the result and can dial the amount.
+# type -> layer name (a second node of the same type gets a number).
+INPUT_LAYER = {"organic": "lens_in", "upscale": "expansion_in",
+               "detail": "detail_in", "upstudio": "upscale_in",
+               "fixframes": "fix_in"}
+INPUT_LAYER_DEFAULT_ON = ("organic",)
 
 COL_MOV = "#D04545"      # red: a movie stream
 COL_EXR = "#E0C040"      # yellow: an image-sequence stream
@@ -71,6 +91,8 @@ def add_node(script, ntype, x=40, y=40, **extra):
     while f"n{i}" in used:
         i += 1
     node = {"id": f"n{i}", "type": ntype, "x": int(x), "y": int(y)}
+    if ntype in INPUT_LAYER_DEFAULT_ON:
+        node["keep_input"] = True
     node.update(extra)
     script["nodes"].append(node)
     return node
@@ -146,6 +168,8 @@ def connect(script, a, b):
         raise ValueError("no such connection")
     if nb["type"] == "input":
         raise ValueError("An Input has no input.")
+    if na["type"] == "output":
+        raise ValueError("An Output is the end of a chain.")
     if is_upstream(script, b, a):
         raise ValueError("That would make a loop.")
     script["edges"] = [e for e in script["edges"] if e[1] != b]   # one input
@@ -237,6 +261,164 @@ def check(script, input_override=None):
     return probs
 
 
+# ── the Output node ──────────────────────────────────────────────────
+
+def upstream_chain(script, nid):
+    """The nodes feeding `nid`, nearest first, back to its Input."""
+    out, cur, seen = [], source_of(script, nid), set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        out.append(cur)
+        cur = source_of(script, cur)
+    return out
+
+
+def input_layers(script, out_id):
+    """[(layer name, node id)] for the nodes up the chain from an
+    Output that hand their input down as a layer, in chain order."""
+    names, counts = [], {}
+    for nid in reversed(upstream_chain(script, out_id)):
+        n = node(script, nid)
+        if not n.get("keep_input") or n["type"] not in INPUT_LAYER:
+            continue
+        base = INPUT_LAYER[n["type"]]
+        counts[base] = counts.get(base, 0) + 1
+        name = base if counts[base] == 1 else \
+            base.replace("_in", f"{counts[base]}_in")
+        names.append((name, nid))
+    return names
+
+
+def frame_files(folder):
+    try:
+        return sorted(f for f in os.listdir(folder)
+                      if os.path.splitext(f)[1].lower() in FRAME_EXTS)
+    except Exception:
+        return []
+
+
+def frame_number(name, index):
+    """The frame number in a file name (the digits before the
+    extension), else its place in the folder."""
+    import re
+    m = re.search(r"(\d+)\.[^.]+$", name)
+    return int(m.group(1)) if m else index + 1
+
+
+def default_output_dir(root_input, name=OUT_NAME):
+    """<shot>/<name>_vNN beside the chain's input, next free version."""
+    p = os.path.abspath(str(root_input))
+    shot = os.path.dirname(p.rstrip(os.sep))
+    v = 1
+    while os.path.exists(os.path.join(shot, f"{name}_v{v:02d}")):
+        v += 1
+    return os.path.join(shot, f"{name}_v{v:02d}")
+
+
+def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
+                   move=True, log=None):
+    """The last node's frames into `out_dir` as <name>.####.<ext>.
+    `layers`: [(layer name, folder)] -- each folder's frames are added
+    to the matching final EXR as <layer>.R/G/B, every channel the final
+    frame already has kept (App._organic_write_layered). A layer whose
+    frames do not line up (count or size) is left out, with a note.
+    Whatever else sits in the final folder (the colourspace note, a
+    Rec.709 preview movie) comes along. Returns out_dir."""
+    import shutil
+    say = log or (lambda m: None)
+    frames = frame_files(final_dir)
+    if not frames:
+        raise RuntimeError(f"no frames in {final_dir}")
+    os.makedirs(out_dir, exist_ok=True)
+    usable = []
+    for lname, folder in layers:
+        lf = frame_files(folder)
+        if os.path.abspath(folder) == os.path.abspath(final_dir):
+            continue                  # the node passed its input through
+        if len(lf) != len(frames):
+            say(f"  layer {lname}: {len(lf)} frame(s) against "
+                f"{len(frames)} \u2014 left out")
+            continue
+        usable.append((lname, folder, lf))
+    dropped = set()
+    for i, f in enumerate(frames):
+        src = os.path.join(final_dir, f)
+        ext = os.path.splitext(f)[1].lower()
+        dst = os.path.join(out_dir, f"{name}.{frame_number(f, i):04d}{ext}")
+        cur = src
+        if ext == ".exr":
+            for lname, folder, lf in usable:
+                if lname in dropped:
+                    continue
+                try:
+                    rgb = app._ff_read_frame(os.path.join(folder, lf[i]))
+                    tmp = dst + f".{lname}.tmp"
+                    app._organic_write_layered(tmp, cur, rgb, half=True,
+                                               layer=lname)
+                    if cur != src:
+                        os.remove(cur)
+                    cur = tmp
+                except Exception as ex:
+                    dropped.add(lname)
+                    say(f"  layer {lname}: {ex} \u2014 left out")
+        if cur != src:
+            os.replace(cur, dst)
+            if move:
+                os.remove(src)
+        elif move:
+            shutil.move(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    for f in os.listdir(final_dir):                 # sidecars, preview movie
+        p = os.path.join(final_dir, f)
+        if os.path.isfile(p) and f not in frames and not f.startswith("."):
+            q = os.path.join(out_dir, f)
+            try:
+                (shutil.move if move else shutil.copy2)(p, q)
+            except Exception:
+                pass
+    kept = [l for l, _f, _x in usable if l not in dropped]
+    say(f"  {len(frames)} frame(s) \u2192 {out_dir}"
+        + (f"  (layers: {', '.join(kept)})" if kept else ""))
+    return out_dir
+
+
+def remove_made_folders(folders, keep=(), since=0.0, log=None):
+    """Delete the folders a run made on its way to the Output. Only a
+    folder born during the run goes (`since`), never one in `keep`
+    (inputs, outputs) or one that holds a kept path; an ADW folder left
+    empty goes too. Returns the folders removed."""
+    import shutil
+    gone = []
+    keep = [os.path.abspath(k) for k in keep if k]
+    for d in dict.fromkeys(os.path.abspath(f) for f in folders if f):
+        if not os.path.isdir(d) or d in keep:
+            continue
+        if any(k == d or k.startswith(d + os.sep) for k in keep):
+            continue
+        try:
+            st = os.stat(d)
+            born = getattr(st, "st_birthtime", None) or st.st_mtime
+        except Exception:
+            continue
+        if born < since - 2:
+            continue                  # it was there before this run
+        try:
+            shutil.rmtree(d)
+            gone.append(d)
+        except Exception as ex:
+            if log:
+                log(f"  could not remove {d}: {ex}")
+            continue
+        parent = os.path.dirname(d)
+        try:
+            if os.path.basename(parent) == "ADW" and not os.listdir(parent):
+                os.rmdir(parent)
+        except Exception:
+            pass
+    return gone
+
+
 def read_script(path):
     with open(path, encoding="utf-8") as fh:
         d = json.load(fh)
@@ -280,7 +462,7 @@ def apply_settings(app, module, settings):
 # ══ running a script ═════════════════════════════════════════════════
 
 def run_script(app, script, input_override=None, on_log=None, on_done=None,
-               on_node=None):
+               on_node=None, output_override=None):
     """Run every node that hangs off an Input, in order(). Asynchronous,
     on the Tk loop. on_node(node_id, status) with status "running",
     "done", "skipped" or "failed"; on_done(ok, {node_id: output path}).
@@ -290,9 +472,11 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     probs = check(script, input_override)
     if probs:
         raise ValueError(" ".join(probs))
+    import time
     st = dict(queue=order(script), outputs={}, on_log=on_log, on_done=on_done,
               on_node=on_node, script=script, override=input_override,
-              input=None, node=None, convert_for=None)
+              out_override=output_override, input=None, node=None,
+              convert_for=None, started=time.time(), made=[], out_err=None)
     app._slow_notice_heard = True
     app._pipeline_active = True
     app._pipeline_state = st
@@ -322,6 +506,8 @@ def _finish(app, ok, err=None):
         app._pipeline_log(f"✖ {err}")
         if st.get("node"):
             _mark(st, st["node"], "failed")
+    if ok:
+        _tidy(app, st)
     app._pipeline_log("✓ Script done." if ok else "✖ Script stopped.")
     app._pipeline_state = None
     app._pipeline_active = False
@@ -330,6 +516,72 @@ def _finish(app, ok, err=None):
             st["on_done"](ok, dict(st["outputs"]))
         except Exception:
             pass
+
+
+def _tidy(app, st):
+    """After a clean run with an Output node: the folders the modules
+    made on the way are removed, unless an Output says to keep them.
+    A failed run keeps everything, to be looked at."""
+    script = st["script"]
+    outs = [n for n in script["nodes"]
+            if n["type"] == "output" and n["id"] in st["outputs"]]
+    if not outs or any(n.get("keep_intermediates") for n in outs):
+        return
+    keep = [st["outputs"][n["id"]] for n in script["nodes"]
+            if n["type"] in ("input", "output") and n["id"] in st["outputs"]]
+    keep += [n.get("path") for n in script["nodes"] if n["type"] == "input"]
+    keep.append(st.get("override"))
+    keep.append(st.get("root_input"))
+    gone = remove_made_folders(st["made"], keep=keep, since=st["started"],
+                               log=app._pipeline_log)
+    if gone:
+        app._pipeline_log(f"  removed {len(gone)} working folder(s)")
+
+
+def _start_output(app, st, n, cur):
+    """The Output node: collect in a thread (it is file copying), with
+    the same busy/result pair a module gives the poller."""
+    import threading
+    script = st["script"]
+    nid = n["id"]
+    name = (n.get("name") or OUT_NAME).strip() or OUT_NAME
+    out_dir = st.get("out_override") or n.get("path") or \
+        default_output_dir(st.get("root_input") or cur, name)
+    if os.path.isfile(cur):
+        raise RuntimeError("a movie arrived \u2014 an Output collects frames; "
+                           "put a module before it")
+    layers = [(lname, st["outputs"].get(source_of(script, lid)))
+              for lname, lid in input_layers(script, nid)]
+    layers = [(l, f) for l, f in layers if f and os.path.isdir(f)]
+    # Frames another branch still needs, or the user's own Input, are
+    # copied; frames only this Output uses are moved.
+    src_id = source_of(script, nid)
+    mine = [os.path.abspath(p) for p in
+            [st.get("root_input"), st.get("override")]
+            + [x.get("path") for x in script["nodes"] if x["type"] == "input"]
+            if p]
+    shared = len(targets_of(script, src_id)) > 1 \
+        or node(script, src_id)["type"] == "input" \
+        or os.path.abspath(cur) in mine \
+        or cur not in st["made"] or bool(n.get("keep_intermediates"))
+    box = {"out": None}
+
+    def work():
+        try:
+            box["out"] = collect_output(app, cur, out_dir, name, layers,
+                                        move=not shared,
+                                        log=app._pipeline_log)
+        except Exception as ex:
+            st["out_err"] = str(ex)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    st["busy"] = t.is_alive
+
+    def result():
+        if st.get("out_err"):
+            raise RuntimeError(st["out_err"])
+        return box["out"]
+    st["result"] = result
 
 
 def _next(app):
@@ -346,6 +598,7 @@ def _next(app):
     if n["type"] == "input":
         p = os.path.abspath(str(st["override"] or n.get("path")))
         st["outputs"][nid] = p
+        st["root_input"] = p
         app._pipeline_log(f"── Input: {p}")
         _mark(st, nid, "done")
         st["queue"].pop(0)
@@ -355,6 +608,14 @@ def _next(app):
     if not cur:
         return _finish(app, False, f"{label}: nothing arrived from the node before it")
     st["input"] = st["outputs"].get(root_of(script, nid)) or cur
+    if n["type"] == "output":
+        app._pipeline_log(f"\u2500\u2500 Output: {os.path.basename(cur)}")
+        _mark(st, nid, "running")
+        try:
+            _start_output(app, st, n, cur)
+        except Exception as ex:
+            return _finish(app, False, f"Output: {ex}")
+        return app.after(200, lambda: _wait(app))
     module = _MODULE[n["type"]]
     # A movie reaching a node that works on frames is converted first,
     # with the MOV -> EXR tab's settings -- the wire should have had a
@@ -405,6 +666,8 @@ def _landed(app, out, skipped=False):
         # That was the implicit conversion; the node itself runs next,
         # on the frames, from the same queue slot.
         st["outputs"][source_of(st["script"], nid)] = out
+        if not skipped:
+            st["made"].append(out)
         st["convert_for"] = "done:" + nid
         n = node(st["script"], nid)
         module = _MODULE[n["type"]]
@@ -418,6 +681,11 @@ def _landed(app, out, skipped=False):
             return _landed(app, skip, skipped=True)
         return app.after(400, lambda: _wait(app))
     st["outputs"][nid] = out
+    came_in = st["outputs"].get(source_of(st["script"], nid))
+    if not skipped and node(st["script"], nid)["type"] != "output" \
+            and (not came_in
+                 or os.path.abspath(out) != os.path.abspath(came_in)):
+        st["made"].append(out)      # a folder this node wrote, not one it passed on
     _mark(st, nid, "skipped" if skipped else "done")
     st["queue"].pop(0)
     app.after(50, lambda: _next(app))
@@ -512,8 +780,10 @@ class NodeGraphUI:
         a = add_node(s, "input", 30, 50)
         b = add_node(s, "fixframes", 30 + NODE_STEP, 50)
         c = add_node(s, "upscale", 30 + 2 * NODE_STEP, 50)
+        d = add_node(s, "output", 30 + 3 * NODE_STEP, 50)
         connect(s, a["id"], b["id"])
         connect(s, b["id"], c["id"])
+        connect(s, c["id"], d["id"])
 
     # ── drawing ──────────────────────────────────────────────────────
     def _ports(self, n):
@@ -562,7 +832,7 @@ class NodeGraphUI:
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
         if nid == self.sel:
             outline = "#C04040" if stt is None else outline
-        fill = "#1E1E1E" if n["type"] != "input" else "#16202A"
+        fill = {"input": "#16202A", "output": "#1F2A16"}.get(n["type"], "#1E1E1E")
         cv.create_rectangle(x, y, x + NODE_W, y + NODE_H, fill=fill,
                             outline=outline, width=2 if (nid == self.sel or stt) else 1,
                             tags=("node", f"n:{nid}"))
@@ -572,11 +842,19 @@ class NodeGraphUI:
             p = n.get("path")
             sub = (os.path.basename(str(p).rstrip(os.sep)) if p
                    else "double-click to choose")
+        elif n["type"] == "output":
+            p = n.get("path")
+            sub = {"running": "collecting\u2026", "done": "done",
+                   "failed": "failed"}.get(stt) or (
+                os.path.basename(str(p).rstrip(os.sep)) if p
+                else (n.get("name") or OUT_NAME) + "_v##")
         else:
             sub = {"running": "running…", "done": "done",
                    "skipped": "nothing to do", "failed": "failed"}.get(stt, "")
             if not sub:
                 sub = "configured" if n.get("settings") else "click to set up"
+            if n.get("keep_input") and n["type"] in INPUT_LAYER:
+                sub += "  +layer"
         if len(sub) > 22:
             sub = sub[:10] + "…" + sub[-10:]
         cv.create_text(x + 10, y + 29, anchor="w", text=sub, font=at.FSM,
@@ -587,9 +865,10 @@ class NodeGraphUI:
             c = self._wire_colour(src) if src else "#333333"
             cv.create_oval(ix - PORT_R, iy - PORT_R, ix + PORT_R, iy + PORT_R,
                            fill=c, outline="#0D0D0D", tags=("in", f"i:{nid}"))
-        cv.create_oval(ox - PORT_R, oy - PORT_R, ox + PORT_R, oy + PORT_R,
-                       fill=self._wire_colour(nid), outline="#0D0D0D",
-                       tags=("out", f"o:{nid}"))
+        if n["type"] != "output":
+            cv.create_oval(ox - PORT_R, oy - PORT_R, ox + PORT_R, oy + PORT_R,
+                           fill=self._wire_colour(nid), outline="#0D0D0D",
+                           tags=("out", f"o:{nid}"))
 
     # ── hit testing ──────────────────────────────────────────────────
     def _at(self, x, y):
@@ -597,7 +876,8 @@ class NodeGraphUI:
         s = self.script
         for n in reversed(s["nodes"]):
             (ix, iy), (ox, oy) = self._ports(n)
-            if abs(x - ox) <= PORT_R + 3 and abs(y - oy) <= PORT_R + 3:
+            if n["type"] != "output" and abs(x - ox) <= PORT_R + 3 \
+                    and abs(y - oy) <= PORT_R + 3:
                 return ("out", n["id"])
             if n["type"] != "input" and abs(x - ix) <= PORT_R + 3 \
                     and abs(y - iy) <= PORT_R + 3:
@@ -664,8 +944,13 @@ class NodeGraphUI:
 
     def _double(self, e):
         hit = self._at(e.x, e.y)
-        if hit and hit[0] == "node" and node(self.script, hit[1])["type"] == "input":
+        if not hit or hit[0] != "node":
+            return
+        t = node(self.script, hit[1])["type"]
+        if t == "input":
             self._input_menu(hit[1], e)
+        elif t == "output":
+            self.choose_output(hit[1])
 
     def _context(self, e):
         hit = self._at(e.x, e.y)
@@ -678,9 +963,35 @@ class NodeGraphUI:
                               command=lambda: self.choose_input(nid, movie=True))
                 m.add_command(label="Choose frame folder…",
                               command=lambda: self.choose_input(nid, movie=False))
+            elif n["type"] == "output":
+                m.add_command(label="Choose output folder\u2026",
+                              command=lambda: self.choose_output(nid))
+                m.add_command(
+                    label="Use the default folder (StudioToolbox_v## by the input)",
+                    command=lambda: self.set_node(nid, path=None))
+                m.add_command(label="Name\u2026 (now: "
+                              + (n.get("name") or OUT_NAME) + ")",
+                              command=lambda: self.name_output(nid))
+                keep = tk.BooleanVar(value=bool(n.get("keep_intermediates")))
+                m.add_checkbutton(
+                    label="Keep each module's own folder too", variable=keep,
+                    command=lambda: self.set_node(
+                        nid, keep_intermediates=keep.get()))
+                m._keep = keep
+                if source_of(self.script, nid):
+                    m.add_command(label="Disconnect input",
+                                  command=lambda: self.disconnect_input(nid))
             else:
                 m.add_command(label="Edit settings",
                               command=lambda: self.select(nid))
+                if n["type"] in INPUT_LAYER:
+                    lay = tk.BooleanVar(value=bool(n.get("keep_input")))
+                    m.add_checkbutton(
+                        label="Keep this node's input as an EXR layer in "
+                              f"the Output ({INPUT_LAYER[n['type']]})",
+                        variable=lay,
+                        command=lambda: self.set_node(nid, keep_input=lay.get()))
+                    m._lay = lay
                 if source_of(self.script, nid):
                     m.add_command(label="Disconnect input",
                                   command=lambda: self.disconnect_input(nid))
@@ -802,6 +1113,35 @@ class NodeGraphUI:
             return
         self.set_input(nid, p)
 
+    def set_node(self, nid, **fields):
+        """Set (or, with None / False, clear) fields of a node."""
+        n = node(self.script, nid)
+        if n is None:
+            return
+        for k, v in fields.items():
+            if v is None or v is False:
+                n.pop(k, None)
+            else:
+                n[k] = v
+        self.redraw()
+
+    def choose_output(self, nid):
+        p = filedialog.askdirectory(
+            title="Folder for the script's output (the frames go straight in)")
+        if p:
+            self.set_node(nid, path=p)
+
+    def name_output(self, nid):
+        from tkinter import simpledialog
+        n = node(self.script, nid)
+        v = simpledialog.askstring(
+            "Output name", "Files are written as NAME.####.exr, in a folder "
+            "NAME_v## unless you chose one:",
+            initialvalue=n.get("name") or OUT_NAME, parent=self.app)
+        if v is not None:
+            v = "".join(c for c in v.strip() if c.isalnum() or c in "_-")
+            self.set_node(nid, name=v or None)
+
     def set_input(self, nid, path):
         n = node(self.script, nid)
         n["path"] = path
@@ -837,8 +1177,12 @@ class NodeGraphUI:
             self._preview(n, module)
             self.say(f"{_LABEL[n['type']]} — its settings are below and "
                      "belong to this node.")
+        elif n["type"] == "output":
+            self.say("Output \u2014 the script's one result folder. "
+                     "Double-click to choose where; right-click for its name "
+                     "and whether the modules' own folders are kept.")
         else:
-            self.say("Input — double-click it to choose a movie or a "
+            self.say("Input \u2014 double-click it to choose a movie or a "
                      "frame folder.")
         self.redraw()
 
@@ -895,6 +1239,7 @@ class NodeGraphUI:
         self.path, self.sel, self.sel_edge = None, None, None
         self.status.clear()
         add_node(self.script, "input", 30, 50)
+        add_node(self.script, "output", 30 + NODE_STEP, 50)
         self.redraw()
 
     def save(self, ask=False):
@@ -978,7 +1323,10 @@ class NodeGraphUI:
             self._outputs = outputs
             self.redraw()
             if ok and outputs:
-                last = [outputs[i] for i in order(self.script) if i in outputs][-1]
+                ids = [i for i in order(self.script) if i in outputs]
+                outs = [i for i in ids
+                        if node(self.script, i)["type"] == "output"]
+                last = outputs[(outs or ids)[-1]]
                 self.say(f"✓ Done — {last}")
                 try:
                     self.app._reveal(last)

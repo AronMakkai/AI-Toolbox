@@ -266,5 +266,173 @@ class TestRun(unittest.TestCase):
             ng.run_script(app, chain("input", "upscale", path=tmp))
 
 
+class OutApp(FakeApp):
+    """FakeApp whose modules write real (stand-in) frame files, plus the
+    two App helpers collect_output uses."""
+    def __init__(self, tmp, frames=3):
+        super().__init__(tmp)
+        self.frames = frames
+        self.layered = []
+
+    def _pipeline_launch(self, key, cur, st):
+        self.launched.append((key, cur, st.get("input")))
+        self.n += 1
+        out = os.path.join(self.tmp, "ADW", f"{key}_v{self.n:02d}")
+
+        def result():
+            os.makedirs(out, exist_ok=True)
+            for i in range(1, self.frames + 1):
+                with open(os.path.join(out, f"{key}.{i:04d}.exr"), "w") as fh:
+                    fh.write(f"{key}:{i}")
+            with open(os.path.join(out, "_adw_colorspace.json"), "w") as fh:
+                fh.write("{}")
+            return out
+        st["busy"] = lambda: False
+        st["result"] = result
+        return None
+
+    def _ff_read_frame(self, path):
+        return open(path).read()
+
+    def _organic_write_layered(self, dst, src, rgb, half=True, layer=None):
+        self.layered.append((os.path.basename(src), layer, rgb))
+        with open(dst, "w") as fh:
+            fh.write(open(src).read() + f"+{layer}[{rgb}]")
+        return dst
+
+    def drain(self):
+        import time
+        for _ in range(200):
+            while self.pending:
+                self.pending.pop(0)()
+            if self._pipeline_state is None:
+                return
+            time.sleep(0.01)           # the Output's collecting thread
+
+
+class TestOutputNode(unittest.TestCase):
+    def _plate(self, tmp, n=3):
+        plate = os.path.join(tmp, "sh010", "plate")
+        os.makedirs(plate)
+        for i in range(1, n + 1):
+            with open(os.path.join(plate, f"plate.{i:04d}.exr"), "w") as fh:
+                fh.write(f"plate:{i}")
+        return plate
+
+    def _run(self, s, app, **kw):
+        done = []
+        ng.run_script(app, s, on_done=lambda ok, o: done.append((ok, o)), **kw)
+        app.drain()
+        return done[0]
+
+    def test_one_output_folder_and_the_modules_folders_are_gone(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        s = chain("input", "upscale", "organic", "output", path=plate)
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app)
+        self.assertTrue(ok, app.logs)
+        final = os.path.join(tmp, "sh010", "StudioToolbox_v01")
+        self.assertEqual(out["n4"], final)
+        self.assertEqual(sorted(os.listdir(final)),
+                         ["StudioToolbox.0001.exr", "StudioToolbox.0002.exr",
+                          "StudioToolbox.0003.exr", "_adw_colorspace.json"])
+        # Nothing else is left beside the plate: no ADW, no per-module folder.
+        self.assertEqual(sorted(os.listdir(os.path.join(tmp, "sh010"))),
+                         ["StudioToolbox_v01", "plate"])
+        self.assertEqual(len(os.listdir(plate)), 3)          # the input is untouched
+
+    def test_lens_hands_its_input_down_as_a_layer(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        s = chain("input", "upscale", "organic", "output", path=plate)
+        self.assertTrue(ng.node(s, "n3").get("keep_input"))  # Lens: on by default
+        self.assertFalse(ng.node(s, "n2").get("keep_input"))
+        self.assertEqual(ng.input_layers(s, "n4"), [("lens_in", "n3")])
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app)
+        self.assertTrue(ok, app.logs)
+        # The layer is what went INTO Lens: the Expansion node's frame.
+        self.assertEqual(app.layered[0], ("organic.0001.exr", "lens_in", "upscale:1"))
+        f = open(os.path.join(out["n4"], "StudioToolbox.0002.exr")).read()
+        self.assertEqual(f, "organic:2+lens_in[upscale:2]")
+        # Switched off, the frames are just moved.
+        s2 = chain("input", "organic", "output", path=plate)
+        ng.node(s2, "n2").pop("keep_input")
+        app2 = OutApp(os.path.join(tmp, "sh010"))
+        ok, out2 = self._run(s2, app2)
+        self.assertEqual(app2.layered, [])
+        self.assertTrue(out2["n3"].endswith("StudioToolbox_v02"))  # next version
+
+    def test_two_lens_nodes_get_numbered_layers(self):
+        s = chain("input", "organic", "detail", "organic", "output")
+        ng.node(s, "n3")["keep_input"] = True
+        self.assertEqual(ng.input_layers(s, "n5"),
+                         [("lens_in", "n2"), ("detail_in", "n3"), ("lens2_in", "n4")])
+
+    def test_a_layer_that_does_not_line_up_is_left_out(self):
+        tmp = tempfile.mkdtemp()
+        a, b, out = (os.path.join(tmp, x) for x in ("a", "b", "out"))
+        for d, n in ((a, 3), (b, 2)):
+            os.makedirs(d)
+            for i in range(1, n + 1):
+                open(os.path.join(d, f"f.{i:04d}.exr"), "w").close()
+        logs = []
+        app = OutApp(tmp)
+        ng.collect_output(app, a, out, layers=[("lens_in", b)], move=False,
+                          log=logs.append)
+        self.assertEqual(app.layered, [])
+        self.assertTrue(any("left out" in m for m in logs))
+        self.assertEqual(len(ng.frame_files(a)), 3)          # move=False: copied
+        self.assertEqual(len(ng.frame_files(out)), 3)
+
+    def test_output_options_folder_name_keep_and_override(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        chosen = os.path.join(tmp, "deliver")
+        s = chain("input", "upscale", "output", path=plate)
+        ng.node(s, "n3").update(path=chosen, name="sh010_final",
+                                keep_intermediates=True)
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app)
+        self.assertEqual(out["n3"], chosen)
+        self.assertIn("sh010_final.0001.exr", os.listdir(chosen))
+        self.assertTrue(os.path.isdir(os.path.join(tmp, "sh010", "ADW", "upscale_v01")))
+        other = os.path.join(tmp, "cli")
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app, output_override=other)
+        self.assertEqual(out["n3"], other)
+
+    def test_an_input_wired_straight_to_output_is_copied_never_moved(self):
+        tmp = tempfile.mkdtemp()
+        plate = self._plate(tmp)
+        s = chain("input", "output", path=plate)
+        app = OutApp(os.path.join(tmp, "sh010"))
+        ok, out = self._run(s, app)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(len(os.listdir(plate)), 3)
+        self.assertEqual(len(ng.frame_files(out["n2"])), 3)
+
+    def test_only_folders_born_in_the_run_are_removed(self):
+        import time
+        tmp = tempfile.mkdtemp()
+        old = os.path.join(tmp, "EXR"); os.makedirs(old)
+        keep = os.path.join(tmp, "plate"); os.makedirs(keep)
+        t0 = time.time() + 30                               # "run started" after them
+        self.assertEqual(ng.remove_made_folders([old, keep], since=t0), [])
+        new = os.path.join(tmp, "ADW", "EXPAND_v01"); os.makedirs(new)
+        gone = ng.remove_made_folders([new, keep], keep=[keep], since=time.time() - 5)
+        self.assertEqual(gone, [new])
+        self.assertFalse(os.path.exists(os.path.join(tmp, "ADW")))   # emptied
+        self.assertTrue(os.path.isdir(keep))
+
+    def test_output_is_the_end_of_a_chain(self):
+        s = chain("input", "upscale", "output")
+        with self.assertRaises(ValueError):
+            ng.connect(s, "n3", "n2")
+        self.assertEqual(ng.frame_number("Lens_Studio.0042.exr", 0), 42)
+        self.assertEqual(ng.frame_number("noframe.exr", 4), 5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
