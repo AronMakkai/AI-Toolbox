@@ -1005,11 +1005,23 @@ def _landed(app, out, skipped=False):
 
 # ══ the strip ════════════════════════════════════════════════════════
 
-NODE_H, PORT_R = 40, 6
-NODE_W_MAX = 150           # a node is this wide, or narrower when crowded
-BLOCK_W = 132              # the Input and Output blocks at either end
+# Nodes are near-square: the name goes on two lines ("Detail" over
+# "Studio") with the state under it, so a node takes little width and
+# more of them fit across the strip before anything has to shrink.
+NODE_H, PORT_R = 62, 6
+NODE_W_MAX = 96            # a node is this wide, or narrower when crowded
+BLOCK_W = 112              # the Input and Output blocks at either end
 ROW_GAP, TOP = 12, 12
 STRIP_MIN_H = 92
+
+# The two lines of a node's name.
+NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
+             "fixframes": ("Fix Missing", "Frames"),
+             "upstudio": ("Upscale", "Studio"),
+             "detail": ("Detail", "Studio"),
+             "upscale": ("Expansion", "Studio"),
+             "organic": ("Lens", "Studio"),
+             "merge": ("EXR", "Merge")}
 
 
 class NodeGraphUI:
@@ -1218,7 +1230,7 @@ class NodeGraphUI:
         mid = max(lay["cols"] - 2, 0)             # columns between the blocks
         left, right = 10 + BLOCK_W + 14, W - 10 - BLOCK_W - 14
         slot = (right - left) / mid if mid else 0
-        nw = int(max(70, min(NODE_W_MAX, slot - 26))) if mid else NODE_W_MAX
+        nw = int(max(62, min(NODE_W_MAX, slot - 22))) if mid else NODE_W_MAX
         geo = {}
         for n in s["nodes"]:
             nid = n["id"]
@@ -1301,17 +1313,22 @@ class NodeGraphUI:
                 "merge": "#2A2416"}.get(t, "#1E1E1E")
         cv.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline,
                             width=2 if (nid == self.sel or stt) else 1)
-        title = _LABEL[t].upper() if block else _LABEL[t]
-        if not block and w < 140:
-            title = {"fixframes": "Fix Frames", "upstudio": "Upscale",
-                     "detail": "Detail", "upscale": "Expansion",
-                     "organic": "Lens", "merge": "Merge",
-                     "exr": "MOV→EXR"}.get(t, title)
-        ty = TOP + 12 if block else y + 12
-        cv.create_text(x + 10, ty, anchor="w", text=title, font=at.FSM,
-                       fill=at.W)
+        if block:
+            ty = TOP + 14
+            cv.create_text(x + 9, ty, anchor="w", text=_LABEL[t].upper(),
+                           font=at.FSM, fill=at.W)
+            sub_y = ty + 16
+        else:
+            l1, l2 = NODE_NAME.get(t, (_LABEL[t], ""))
+            if w < 84 and t == "fixframes":
+                l1 = "Fix"                      # crowded: "Fix" / "Frames"
+            cv.create_text(x + 9, y + 13, anchor="w", text=l1, font=at.FSM,
+                           fill=at.W)
+            cv.create_text(x + 9, y + 28, anchor="w", text=l2, font=at.FSM,
+                           fill=at.W)
+            sub_y = y + 47
         run = {"running": "running…", "done": "done",
-               "skipped": "nothing to do", "failed": "failed"}.get(stt)
+               "skipped": "skipped", "failed": "failed"}.get(stt)
         if t == "input":
             p = n.get("path")
             sub = (os.path.basename(str(p).rstrip(os.sep)) if p
@@ -1321,17 +1338,16 @@ class NodeGraphUI:
             sub = run or (os.path.basename(str(p).rstrip(os.sep)) if p
                           else (n.get("name") or OUT_NAME) + "_v##")
         elif t == "merge":
-            sub = run or (("layer: " if w >= 140 else "")
-                          + str(n.get("layer") or "layer"))
+            sub = run or str(n.get("layer") or "layer")
         else:
-            sub = run or ("configured" if n.get("settings") else "click to set up")
-            if n.get("keep_input") and t in INPUT_LAYER and w >= 120 \
+            sub = run or ("ready" if n.get("settings") else "set up")
+            if run is None and n.get("keep_input") and t in INPUT_LAYER \
                     and nid in self._on_stream:
-                sub += "  +layer"
-        room = max(6, int((w - 14) / 6.4))
+                sub += " +layer"
+        room = max(5, int((w - 14) / 7.4))
         if len(sub) > room:
-            sub = sub[:max(2, room - 5)] + "…" + sub[-4:]
-        cv.create_text(x + 10, ty + 15, anchor="w", text=sub, font=at.FSM,
+            sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
+        cv.create_text(x + 9, sub_y, anchor="w", text=sub, font=at.FSM,
                        fill=at.G)
         if t != "input":
             ix, iy = self._port_in(nid)
