@@ -87,7 +87,7 @@ INPUT_LAYER = {"organic": "lens_in", "upscale": "expansion_in",
 INPUT_LAYER_DEFAULT_ON = ("organic",)
 
 COL_MOV = "#D04545"      # red: a movie stream
-COL_EXR = "#E0C040"      # yellow: an image-sequence stream
+COL_EXR = "#C6A455"      # gold, as the Amazon MGM Studios logo: an image-sequence stream
 COL_UNK = "#666666"      # grey: nothing chosen yet
 
 
