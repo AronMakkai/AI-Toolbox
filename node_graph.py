@@ -1096,7 +1096,8 @@ class NodeGraphUI:
             self.frame, font=at.FSM, bg=BG, fg=G, anchor="w", padx=10,
             text="Click a node to edit its settings on the left.  + Node "
                  "adds after the selected node, + Branch starts a row "
-                 "under it.  Right-click a node for more.")
+                 "under it.  Drag a right dot onto a node or the OUTPUT "
+                 "to rewire.  Right-click for more.")
         self.status_lbl.pack(fill="x", side="bottom")
         tk.Frame(self.frame, bg=BD, height=1).pack(fill="x", side="bottom")
         self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_MIN_H,
@@ -1380,6 +1381,8 @@ class NodeGraphUI:
                 return ("out", nid)
             if n["type"] == "merge" and near(self._port_in(nid, "layer")):
                 return ("layer", nid)
+            if n["type"] != "input" and near(self._port_in(nid)):
+                return ("in", nid)
         for n in s["nodes"]:
             g = self._geo.get(n["id"])
             if g and g[0] <= x <= g[0] + g[2] and g[1] <= y <= g[1] + g[3]:
@@ -1405,7 +1408,7 @@ class NodeGraphUI:
             return self.redraw()
         if hit[0] == "out":
             self._drag = {"what": "wire", "from": hit[1]}
-        elif hit[0] in ("node", "layer"):
+        elif hit[0] in ("node", "layer", "in"):
             self.select(hit[1])
         elif hit[0] == "edge":
             self.sel_edge = list(hit[1])
@@ -1426,13 +1429,28 @@ class NodeGraphUI:
             return
         hit = self._at(e.x, e.y)
         src = d["from"]
-        if hit and hit[0] in ("node", "layer") and hit[1] != src:
+        if hit and hit[0] in ("node", "layer", "in") and hit[1] != src:
+            # Dropped on something: that is where this node's image goes.
+            # Onto the OUTPUT block or any node = its main input (the
+            # wire that was there is replaced). Onto an EXR Merge = its
+            # layer input, unless the drop is on its left dot, or the
+            # layer is taken and the main input is free.
             tgt = node(self.script, hit[1])
-            if tgt["type"] == "merge":
-                self.connect(src, hit[1], port="layer")
-            else:
-                self.say("Drag a branch onto an EXR Merge to bring it back "
-                         "in.  Nodes are added with + Node and + Branch.")
+            port = "in"
+            if tgt["type"] == "merge" and hit[0] != "in":
+                port = "layer"
+                if hit[0] == "node" and layer_source_of(self.script, hit[1]) \
+                        and not source_of(self.script, hit[1]):
+                    port = "in"
+            if tgt["type"] == "input":
+                self.say("The Input has no input.", err=True)
+            elif self.connect(src, hit[1], port=port):
+                what = (f"layer \u201c{tgt.get('layer')}\u201d of the EXR Merge"
+                        if port == "layer" else
+                        "the OUTPUT" if tgt["type"] == "output"
+                        else _LABEL[tgt["type"]])
+                self.say(f"{_LABEL[node(self.script, src)['type']]} now feeds "
+                         f"{what}.")
         elif hit is None and e.y > TOP + NODE_H:
             # Let go in the open, below: a branch from that node.
             self._type_menu(e, lambda t: self.branch(src, t), "Branch: ")
@@ -1654,11 +1672,17 @@ class NodeGraphUI:
         return True
 
     def delete_edge(self, e):
-        if _port(e) != "layer":
-            return self.say("That wire is part of the chain — delete the "
-                            "node instead.", err=True)
-        disconnect(self.script, e[0], e[1], "layer")
+        """Any wire can go. What it fed is left waiting for a new one:
+        drag another node's right dot onto it."""
+        disconnect(self.script, e[0], e[1], _port(e))
         self.sel_edge = None
+        out = the(self.script, "output")
+        if source_of(self.script, out["id"]) is None:
+            self.say("Nothing reaches the OUTPUT now \u2014 drag a node's "
+                     "right dot onto the OUTPUT block.", err=True)
+        else:
+            self.say("Connection removed. Drag from a right dot onto a node "
+                     "(or the OUTPUT) to wire it again.")
         self.redraw()
 
     def delete_node(self, nid):

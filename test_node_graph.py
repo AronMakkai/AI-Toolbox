@@ -164,6 +164,31 @@ class TestScript(unittest.TestCase):
         ng.connect(s, a, OUT)                                # replaces b -> Output
         self.assertEqual(ng.source_of(s, OUT), a)
 
+    def test_a_merge_added_as_a_branch_can_be_wired_into_the_output(self):
+        """What a user built by hand: Fix -> Expansion -> Output, a Lens
+        branch off Fix, and an EXR Merge added as a BRANCH of Expansion
+        (so it dead-ends) with the Lens on its layer. Dragging the
+        Merge onto the Output must put it in the stream."""
+        s, (fix, exp) = chain("fixframes", "upscale")
+        lens = ng.branch_from(s, fix, "organic")
+        m = ng.branch_from(s, exp, "merge")
+        ng.connect(s, lens["id"], m["id"], "layer")
+        self.assertEqual(ng.layout(s)["row"][m["id"]], 1)    # the dead end
+        self.assertEqual(ng.source_of(s, OUT), exp)
+        ng.connect(s, m["id"], OUT)                          # the drag
+        self.assertEqual(ng.source_of(s, OUT), m["id"])
+        lay = ng.layout(s)
+        self.assertEqual(lay["row"][m["id"]], 0)             # on the stream now
+        self.assertEqual(lay["row"][lens["id"]], 1)
+        self.assertEqual(ng.order(s)[-2:], [m["id"], OUT])
+        self.assertEqual(ng.check(s, tempfile.mkdtemp()), [])
+        # ...and the wire into the Output can be taken away again.
+        ng.disconnect(s, m["id"], OUT, "in")
+        self.assertIsNone(ng.source_of(s, OUT))
+        self.assertTrue(any("Nothing reaches the Output" in p
+                            for p in ng.check(s, tempfile.mkdtemp())))
+        ng.layout(s)                                         # still lays out
+
     def test_script_file_roundtrip(self):
         tmp = tempfile.mkdtemp()
         s, (a,) = chain("organic", path="/jobs/sh010/plate")
