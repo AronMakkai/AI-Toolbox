@@ -1516,6 +1516,7 @@ class NodeGraphUI:
         cv.bind("<BackSpace>", lambda e: self.delete_selected())
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
+        self._make_block_tab()
         self._make_holders()
         # Follow the tabs: whatever shows a tab re-docks the strip.
         orig_show = app.show
@@ -1541,6 +1542,188 @@ class NodeGraphUI:
     # ── docking over the viewer column ───────────────────────────────
     CHROME_H = 56            # toolbar + status line around the canvas
     MIN_H, SASH_H = 96, 10
+
+    # ── the Input, Output and EXR Merge have a panel too ─────────────
+    BLOCK_TAB = "ngblock"
+
+    def _make_block_tab(self):
+        """A tab like the modules' own, for the nodes that are not a
+        module: clicking the Input (read), the Output (write) or an EXR
+        Merge shows its settings in the left column, as every other
+        node does. The right side is the script's log."""
+        app, at = self.app, self.at
+        p = app._frame(self.BLOCK_TAB)
+        app.tab_btns[self.BLOCK_TAB] = tk.Label(app)     # show() recolours one per tab
+        lf, rf = app._two_col(p, "", "", lw=440)
+        self.block_body = tk.Frame(lf, bg=at.BG)
+        self.block_body.pack(fill="both", expand=True)
+        self.block_log = app._logw(rf, "Script log")
+        self._block_for = None
+
+    def _block_log_add(self, msg):
+        try:
+            self.app.log(self.block_log, msg,
+                         "err" if msg.startswith("\u2716") else
+                         "ok" if msg.startswith("\u2713") else "hi")
+        except Exception:
+            pass
+
+    def _block_refresh(self):
+        """Rebuild the panel if the Input, Output or a Merge is the
+        open node (its values changed)."""
+        n = node(self.script, self.sel) if self.sel else None
+        if n is not None and n["type"] in ("input", "output", "merge"):
+            self._block_panel(n)
+        elif self._docked == self.BLOCK_TAB:
+            self._block_panel(None)
+
+    def _block_panel(self, n):
+        app, at = self.app, self.at
+        body = self.block_body
+        for w in body.winfo_children():
+            w.destroy()
+        self._block_vars = {}
+
+        def head(title, sub):
+            tk.Label(body, text=title, font=("Futura", 14), bg=at.BG, fg=at.W,
+                     anchor="w").pack(anchor="w", padx=16, pady=(14, 2))
+            tk.Label(body, text=sub, font=at.FSM, bg=at.BG, fg=at.G, anchor="w",
+                     justify="left", wraplength=400).pack(anchor="w", padx=16,
+                                                          pady=(0, 8))
+
+        def line(c, text, fg=None):
+            tk.Label(c, text=text, font=at.FSM, bg=at.S, fg=fg or at.G, anchor="w",
+                     justify="left", wraplength=390).pack(anchor="w", pady=(0, 3))
+
+        def buttons(c, *pairs):
+            row = tk.Frame(c, bg=at.S)
+            row.pack(fill="x", pady=(2, 2))
+            for text, cmd in pairs:
+                app._mkbtn(row, text, cmd).pack(side="left", padx=(0, 4))
+
+        def entry(c, value, apply):
+            v = tk.StringVar(value=value)
+            e = tk.Entry(c, textvariable=v, font=at.FSM, bg=at.S2, fg=at.W,
+                         insertbackground=at.W, relief="flat",
+                         highlightthickness=1, highlightbackground=at.BD)
+            e.pack(fill="x", pady=(2, 4))
+            e.bind("<Return>", lambda _e: apply(v.get()))
+            e.bind("<FocusOut>", lambda _e: apply(v.get(), quiet=True))
+            return v
+
+        def tick(c, text, value, apply):
+            v = tk.BooleanVar(value=bool(value))
+            tk.Checkbutton(c, text=text, variable=v, font=at.FSM, bg=at.S,
+                           fg=at.W, selectcolor=at.BD, activebackground=at.S,
+                           activeforeground=at.W, highlightthickness=0, bd=0,
+                           cursor="hand2", anchor="w", wraplength=380,
+                           justify="left",
+                           command=lambda: apply(v.get())).pack(anchor="w")
+            self._block_vars[text] = v
+            return v
+
+        self._block_for = n["id"] if n else None
+        if n is None:
+            return head("Node graph", "Click a node: its settings show here.")
+        nid, t = n["id"], n["type"]
+        if t == "input":
+            import shot_tracker
+            head("Read \u2014 Input", "What the script reads. The same script "
+                 "runs on any shot: nothing here is saved as part of its steps.")
+            c = app._card(body, "Shot")
+            sh = n.get("shot")
+            if sh:
+                pv = (n.get("publish") or {}).get("version")
+                line(c, shot_tracker.shot_label(sh), at.W)
+                line(c, "A file chosen by hand; the shot is still where the "
+                        "Output and the work files go." if n.get("manual") else
+                        (f"Latest publish: v{int(pv):03d}" if pv else
+                         "Latest publish"))
+            else:
+                line(c, "No shot chosen.")
+            if self.tracker_ready():
+                pairs = [("Choose shot\u2026", self.pick_shot)]
+                if sh:
+                    pairs += [("Read latest publish again",
+                               lambda: self.set_shot(n["shot"])),
+                              ("Forget the shot", lambda: self.set_node(
+                                  nid, shot=None, manual=None, publish=None))]
+                buttons(c, *pairs)
+            else:
+                line(c, "Shots come from shared storage or ShotGrid / Flow: "
+                        "set them up once in Setup.")
+                buttons(c, ("Open Setup", lambda: self.show_tool("setup")))
+            c = app._card(body, "File")
+            p = n.get("path")
+            if p:
+                line(c, str(p), at.W)
+                if os.path.isdir(p):
+                    line(c, f"Frame folder \u2014 {len(frame_files(p))} frame(s). "
+                            "Gold wire.")
+                elif os.path.isfile(p):
+                    line(c, "Movie \u2014 converted by a MOV \u2192 EXR node. "
+                            "Red wire.")
+                else:
+                    line(c, "This path is not there (storage not mounted?).",
+                         "#FF6666")
+            else:
+                line(c, "Nothing chosen yet.")
+            buttons(c, ("Movie\u2026", lambda: self.choose_input(movie=True)),
+                    ("Frame folder\u2026", lambda: self.choose_input(movie=False)))
+        elif t == "output":
+            head("Write \u2014 Output", "The script's one result: the last "
+                 "node's frames, with the layers the nodes handed down.")
+            c = app._card(body, "Folder")
+            shot_out = bool(self.shot() and self.cfg().get("storage"))
+            if n.get("path"):
+                line(c, str(n["path"]), at.W)
+                line(c, "Chosen by hand: the frames go straight in.")
+            elif shot_out:
+                line(c, "The shot's folder on shared storage, next version.",
+                     at.W)
+            else:
+                line(c, f"{n.get('name') or OUT_NAME}_v## beside the input, "
+                        "next version.", at.W)
+            buttons(c, ("Choose folder\u2026", self.choose_output),
+                    ("Use the shot's folder" if shot_out else "Use the default",
+                     lambda: self.set_node(nid, path=None)))
+            c = app._card(body, "File name")
+            line(c, "Files are written NAME.####.exr (Return to apply).")
+
+            def name(v, quiet=False):
+                v = "".join(ch for ch in v.strip() if ch.isalnum() or ch in "_-")
+                if (v or None) != n.get("name") and not (v == OUT_NAME and not n.get("name")):
+                    n.pop("name", None) if not v else n.__setitem__("name", v)
+                    self.redraw()
+                    if not quiet:
+                        self._block_panel(n)
+            entry(c, n.get("name") or OUT_NAME, name)
+            c = app._card(body, "Options")
+            tick(c, "Keep each module's own folder too",
+                 n.get("keep_intermediates"),
+                 lambda on: self.set_node(nid, keep_intermediates=on))
+            tick(c, "Register this output in ShotGrid when done",
+                 n.get("publish"), lambda on: self.set_node(nid, publish=on))
+        else:
+            head("EXR Merge", "The branch wired in from below becomes a named "
+                 "layer of the stream passing through.")
+            c = app._card(body, "Layer name")
+            line(c, "The final EXR carries NAME.R / .G / .B beside the main "
+                    "image (Return to apply).")
+
+            def layer(v, quiet=False):
+                v = clean_layer(v)
+                if v != n.get("layer"):
+                    n["layer"] = v
+                    self.redraw()
+                    if not quiet:
+                        self._block_panel(n)
+            entry(c, str(n.get("layer") or "layer"), layer)
+            src = layer_source_of(self.script, nid)
+            c = app._card(body, "Branch")
+            line(c, (_LABEL[node(self.script, src)["type"]] + " feeds the layer.")
+                 if src else "Nothing is wired to the layer input yet: drag a "
+                             "branch's right dot onto this node's lower dot.")
 
     def _make_holders(self):
         """In every tab, at the top of its right (viewer) pane: a holder
@@ -2130,6 +2313,7 @@ class NodeGraphUI:
         if v is not None:
             n["layer"] = v
             self.redraw()
+            self._block_refresh()
 
     def connect(self, a, b, port="in", quiet=False):
         try:
@@ -2166,6 +2350,7 @@ class NodeGraphUI:
         remove_node(self.script, nid)
         self.status.pop(nid, None)
         self.redraw()
+        self._block_refresh()
 
     def delete_selected(self):
         if self.sel_edge:
@@ -2184,6 +2369,7 @@ class NodeGraphUI:
             else:
                 n[k] = v
         self.redraw()
+        self._block_refresh()
 
     def choose_input(self, movie=True):
         if movie:
@@ -2211,6 +2397,7 @@ class NodeGraphUI:
                      "after the Input.")
         self._loaded_preview.clear()
         self.redraw()
+        self._block_refresh()
 
     def choose_output(self):
         p = filedialog.askdirectory(
@@ -2260,17 +2447,14 @@ class NodeGraphUI:
                 self._load_work(n)
             self.say(f"{_LABEL[n['type']]} \u2014 its settings are on the left "
                      "and belong to this node.")
-        elif n["type"] == "merge":
-            self.say(f"EXR Merge — the branch wired in from below becomes "
-                     f"the layer “{n.get('layer')}” of the stream "
-                     "passing through. Double-click to rename the layer.")
-        elif n["type"] == "output":
-            self.say("Output — the script's one result folder. "
-                     "Double-click to choose where; right-click for its name "
-                     "and whether the modules' own folders are kept.")
         else:
-            self.say("Input — double-click to choose a movie or a "
-                     "frame folder.")
+            self.app.show(self.BLOCK_TAB)
+            self._block_panel(n)
+            self.say({"merge": "EXR Merge \u2014 its layer name is on the left.",
+                      "output": "Output \u2014 where and how the script writes "
+                                "is on the left.",
+                      "input": "Input \u2014 what the script reads is on the "
+                               "left."}[n["type"]])
         self.redraw()
 
     def show_tool(self, key):
@@ -2331,6 +2515,7 @@ class NodeGraphUI:
         self.path, self.sel, self.sel_edge = None, None, None
         self.status.clear()
         self.redraw()
+        self._block_refresh()
 
     def save(self, ask=False):
         if not self._offer_work_save():
@@ -2380,6 +2565,7 @@ class NodeGraphUI:
         self.say(f"Loaded {os.path.basename(path)} — click a node to "
                  "see its settings.")
         self.redraw()
+        self._block_refresh()
         return True
 
     # ── running ──────────────────────────────────────────────────────
@@ -2406,6 +2592,7 @@ class NodeGraphUI:
 
         def on_log(msg):
             self.log_lines.append(msg)
+            self._block_log_add(msg)
             self.say(msg.strip().splitlines()[-1][:200],
                      err=msg.startswith("✖"))
 
@@ -2888,6 +3075,7 @@ class NodeGraphUI:
 
             def on_log(msg):
                 self.log_lines.append(msg)
+                self._block_log_add(msg)
                 self.say(f"[{len(results) + 1}/{len(results) + len(queue) + 1}] "
                          + msg.strip().splitlines()[-1][:160],
                          err=msg.startswith("✖"))

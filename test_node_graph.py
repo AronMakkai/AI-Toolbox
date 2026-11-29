@@ -612,6 +612,10 @@ class TestModelHoldsUnderAnyEdit(unittest.TestCase):
         self.assertTrue(set(ng.SHOT_ONLY) <= set(ng.SHOT_SPECIFIC))
         src = open(ng.__file__, encoding="utf-8").read()
         self.assertNotIn('("SAM 3", "sam"), ("Paint", "smudge")', src)  # no toolbar links
+        # The Input, Output and EXR Merge show a panel on the left as well.
+        for name in ("_make_block_tab", "_block_panel", "_block_refresh"):
+            self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
+        self.assertIn("self.app.show(self.BLOCK_TAB)", src)
         s = ng.new_script("t")
         ng.the(s, "input")["path"] = "/a/shot.mov"
         n = ng.insert_after(s, "n1", "sam")        # a movie is converted first
