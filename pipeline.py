@@ -112,6 +112,7 @@ def cmd_run_script(args):
 
     try:
         node_graph.run_script(app, script, input_override=args.input,
+                              output_override=getattr(args, "output", None),
                               on_log=on_log, on_done=on_done)
     except Exception as ex:
         result["error"] = str(ex)
@@ -180,6 +181,8 @@ def main(argv=None):
     rp = sub.add_parser("run", help="run a preset on an input")
     rp.add_argument("--script", metavar="FILE",
                     help="a Studio Toolbox script (*.stscript) from the node graph")
+    rp.add_argument("--output", metavar="DIR",
+                    help="with --script: the folder its Output node writes to")
     rp.add_argument("--preset", help="preset name or .json path")
     rp.add_argument("--input", help="a movie, or a frame folder (with "
                     "--script: replaces the script's Input)")
