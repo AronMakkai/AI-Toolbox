@@ -57,6 +57,7 @@ NODE_TYPES = (
     ("detail",    "Detail Studio",      "detail"),
     ("upscale",   "Expansion Studio",   "upscale"),
     ("organic",   "Lens Studio",        "organic"),
+    ("smudge",    "Paint Studio",       "smudge"),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -85,6 +86,15 @@ INPUT_LAYER = {"organic": "lens_in", "upscale": "expansion_in",
                "detail": "detail_in", "upstudio": "upscale_in",
                "fixframes": "fix_in"}
 INPUT_LAYER_DEFAULT_ON = ("organic",)
+
+# Hand work that belongs to ONE shot: Paint Studio's strokes, and the
+# markers an artist cleared in Fix Missing Frames. It never goes into
+# the script (a script is procedural, the same for every shot); it is
+# saved as a work file under the shot (shot_tracker.work_file) and
+# picked up again whenever the script runs on that shot. A shot with no
+# work file runs automatically: Fix Missing Frames scans for itself,
+# Paint Studio passes the frames on untouched.
+SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes"}
 
 COL_MOV = "#D04545"      # red: a movie stream
 COL_EXR = "#C6A455"      # gold, as the Amazon MGM Studios logo: an image-sequence stream
@@ -479,7 +489,7 @@ def check(script, input_override=None):
         return ["The script has no Input or no Output."]
     p = input_override or inp.get("path")
     if not p:
-        probs.append("Choose a movie or a frame folder for the Input.")
+        probs.append("Choose a shot, a movie or a frame folder for the Input.")
     elif not os.path.exists(p):
         probs.append(f"Input not found: {p}")
     ordered = order(script)
@@ -697,14 +707,119 @@ def apply_settings(app, module, settings):
 
 # ══ running a script ═════════════════════════════════════════════════
 
+# ── a shot's hand work, on disk ──────────────────────────────────────
+
+def save_ff_work(folder, faults, n_frames=None):
+    """Fix Missing Frames markers as a shot's work file."""
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "markers.json"), "w", encoding="utf-8") as fh:
+        json.dump({"kind": "fixframes", "frames": n_frames,
+                   "faults": [{"kind": f["kind"], "first": int(f["first"]),
+                               "last": int(f["last"])} for f in faults]},
+                  fh, indent=1)
+    return folder
+
+
+def load_ff_work(folder):
+    """The saved markers, or None when the shot has no work file."""
+    try:
+        with open(os.path.join(folder, "markers.json"), encoding="utf-8") as fh:
+            d = json.load(fh)
+        return [dict(f) for f in d.get("faults", [])]
+    except Exception:
+        return None
+
+
+def paint_signature(edits):
+    """A cheap fingerprint of painted frames (App.sm_edits values are
+    numpy arrays painted IN PLACE, so identity says nothing): which
+    frames, and a coarse sum of each image and mask."""
+    out = []
+    for idx, (img, mask) in sorted(edits.items()):
+        if img is None:
+            continue
+        out.append((int(idx), round(float(img[::8, ::8].sum()), 3),
+                    round(float(mask[::8, ::8].sum()), 3) if mask is not None else 0))
+    return tuple(out)
+
+
+def save_paint_work(folder, edits, n_frames=None):
+    """Paint Studio's painted frames (App.sm_edits: frame index ->
+    (float32 RGB image or None, float32 mask or None)) as a shot's work
+    file: one compressed .npz per painted frame, exactly the arrays the
+    tab holds, and an index."""
+    import numpy as np
+    os.makedirs(folder, exist_ok=True)
+    for f in os.listdir(folder):                     # a re-save replaces
+        if f.startswith("frame_"):
+            os.remove(os.path.join(folder, f))
+    saved = []
+    for idx, (img, mask) in sorted(edits.items()):
+        if img is None:
+            continue
+        arrays = {"img": np.asarray(img, np.float32)}
+        if mask is not None:
+            arrays["mask"] = np.asarray(mask, np.float32)
+        np.savez_compressed(os.path.join(folder, f"frame_{int(idx):05d}.npz"),
+                            **arrays)
+        saved.append(int(idx))
+    with open(os.path.join(folder, "paint.json"), "w", encoding="utf-8") as fh:
+        json.dump({"kind": "paint", "frames": n_frames, "painted": saved},
+                  fh, indent=1)
+    return folder
+
+
+def load_paint_work(folder):
+    """{frame index: (image, mask)} from a work file, or None."""
+    import numpy as np
+    try:
+        with open(os.path.join(folder, "paint.json"), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        return None
+    out = {}
+    for idx in d.get("painted", []):
+        p = os.path.join(folder, f"frame_{int(idx):05d}.npz")
+        if not os.path.isfile(p):
+            continue
+        with np.load(p) as z:
+            out[int(idx)] = (z["img"].astype(np.float32),
+                             z["mask"].astype(np.float32) if "mask" in z else None)
+    return out
+
+
+def has_work(folder):
+    return bool(folder) and (
+        os.path.isfile(os.path.join(folder, "markers.json"))
+        or os.path.isfile(os.path.join(folder, "paint.json")))
+
+
 def run_script(app, script, input_override=None, on_log=None, on_done=None,
-               on_node=None, output_override=None):
+               on_node=None, output_override=None, shot=None, cfg=None):
     """Run every node that hangs off an Input, in order(). Asynchronous,
     on the Tk loop. on_node(node_id, status) with status "running",
     "done", "skipped" or "failed"; on_done(ok, {node_id: output path}).
-    Each node's settings are put into its tab before it starts."""
+    Each node's settings are put into its tab before it starts.
+
+    `shot`: the shot this run is for (shot_tracker.shot_context). With
+    one, and no input_override, the Input reads that shot's latest
+    published file; the Output goes to the shot's folder on shared
+    storage; and the shot's work files feed its hand-work nodes. With
+    none, the script's own Input shot (if it has one) is used."""
+    import shot_tracker
     if app._pipeline_state is not None:
         raise RuntimeError("Something is already running.")
+    cfg = cfg or shot_tracker.load_config()
+    inp = the(script, "input")
+    if shot is None and inp is not None and not input_override:
+        shot = inp.get("shot")
+    own = inp is not None and shot is inp.get("shot")
+    if shot and not input_override and not (own and inp.get("manual")
+                                            and inp.get("path")):
+        # The shot's latest publish, looked up now -- not whatever was
+        # latest when the shot was picked. A file chosen by hand for
+        # the script's own shot stands.
+        input_override, _pub = shot_tracker.resolve_input(cfg, shot)
     probs = check(script, input_override)
     if probs:
         raise ValueError(" ".join(probs))
@@ -712,7 +827,8 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     st = dict(queue=order(script), outputs={}, on_log=on_log, on_done=on_done,
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
-              convert_for=None, started=time.time(), made=[], out_err=None)
+              convert_for=None, started=time.time(), made=[], out_err=None,
+              shot=shot, cfg=cfg)
     app._slow_notice_heard = True
     app._pipeline_active = True
     app._pipeline_state = st
@@ -722,7 +838,9 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         except Exception:
             pass
     app._pipeline_log(f"Script '{script.get('name', '?')}': "
-                      f"{len(st['queue'])} node(s)")
+                      f"{len(st['queue'])} node(s)"
+                      + (f" \u2014 shot {shot_tracker.shot_label(shot)}"
+                         if shot else ""))
     app.after(50, lambda: _next(app))
 
 
@@ -781,8 +899,12 @@ def _start_output(app, st, n, cur):
     script = st["script"]
     nid = n["id"]
     name = (n.get("name") or OUT_NAME).strip() or OUT_NAME
-    out_dir = st.get("out_override") or n.get("path") or \
-        default_output_dir(st.get("root_input") or cur, name)
+    import shot_tracker
+    cfg, shot = st.get("cfg") or {}, st.get("shot")
+    out_dir = st.get("out_override") or n.get("path")
+    if not out_dir and shot and cfg.get("storage"):
+        out_dir = shot_tracker.output_dir(cfg, shot)     # the shot's own folder
+    out_dir = out_dir or default_output_dir(st.get("root_input") or cur, name)
     if os.path.isfile(cur):
         raise RuntimeError("a movie arrived \u2014 an Output collects frames; "
                            "put a module before it")
@@ -809,6 +931,22 @@ def _start_output(app, st, n, cur):
                                         log=app._pipeline_log)
         except Exception as ex:
             st["out_err"] = str(ex)
+            return
+        # Registered in ShotGrid when Setup (or this Output) says so.
+        # A failed publish does not fail the render: the frames are
+        # on storage either way, and the log says what happened.
+        if shot and (n.get("publish") or cfg.get("sg_publish")) \
+                and shot_tracker.uses_shotgrid(cfg):
+            try:
+                r = shot_tracker.backend(cfg).publish(
+                    shot, out_dir, name, shot_tracker.output_version(out_dir),
+                    description="Studio Toolbox script "
+                                + str(script.get("name") or ""))
+                if r:
+                    st["published"] = r
+                    app._pipeline_log(f"  published to ShotGrid as {r['code']}")
+            except Exception as ex:
+                app._pipeline_log(f"  ShotGrid publish failed: {ex}")
     t = threading.Thread(target=work, daemon=True)
     t.start()
     st["busy"] = t.is_alive
@@ -887,6 +1025,62 @@ def merge_layer(app, main_dir, layer_dir, out_dir, layer):
     return out_dir
 
 
+def _work_folder(st, n):
+    """Where this node's hand work for the run's shot lives (or None)."""
+    import shot_tracker
+    return shot_tracker.work_file(st.get("cfg") or {}, st.get("shot") or {},
+                                  n["id"], SHOT_SPECIFIC[n["type"]],
+                                  fallback=st.get("root_input"))
+
+
+def _start_hand_work(app, st, n, cur):
+    """A hand-work node on this run's shot. Returns "wait" when it
+    started something to poll, "skip" when the frames pass straight
+    through, or None to let the module run the ordinary way.
+
+    Fix Missing Frames: saved markers replace the scan (the artist
+    already decided what is and is not a fault on this shot).
+    Paint Studio: saved strokes are rendered; with none, nothing is."""
+    folder = _work_folder(st, n)
+    apply_settings(app, _MODULE[n["type"]], n.get("settings"))
+    if n["type"] == "fixframes":
+        faults = load_ff_work(folder) if folder else None
+        if faults is None:
+            return None                        # no work file: scan as usual
+        app._pipeline_log(f"\u2500\u2500 Fix Missing Frames: "
+                          f"{os.path.basename(cur)} \u2014 this shot's saved "
+                          f"markers ({len(faults)})")
+        app._ff_accept(cur)
+        if not app.ff_input:
+            raise RuntimeError("did not accept the input")
+        app.ff_faults = faults
+        res = app._pipeline_ff_after_scan(cur)
+        if res is app._PIPELINE_WAIT_MORE:
+            return "wait"
+        return "skip"
+    if n["type"] == "smudge":
+        edits = load_paint_work(folder) if folder else None
+        if not edits:
+            app._pipeline_log("\u2500\u2500 Paint Studio: no paint saved for "
+                              "this shot \u2014 frames pass through")
+            return "skip"
+        app._pipeline_log(f"\u2500\u2500 Paint Studio: {os.path.basename(cur)} "
+                          f"\u2014 this shot's saved paint ({len(edits)} frame(s))")
+        app._smudge_load_folder(cur)
+        if not app.sm_frames:
+            raise RuntimeError("did not accept the input")
+        app.sm_edits = {i: e for i, e in edits.items()
+                        if i < len(app.sm_frames)}
+        app._smudge_run()
+        if not getattr(app, "_sm_running", False):
+            raise RuntimeError("did not start")
+        root = app._adw_output_root(cur)
+        st["busy"] = lambda: getattr(app, "_sm_running", False)
+        st["result"] = lambda: app._pipeline_newest(root, "ADW-Paint")
+        return "wait"
+    return None
+
+
 def _next(app):
     st = app._pipeline_state
     if st is None:
@@ -928,6 +1122,16 @@ def _next(app):
         except Exception as ex:
             return _finish(app, False, f"EXR Merge: {ex}")
         return app.after(200, lambda: _wait(app))
+    if n["type"] in SHOT_SPECIFIC and os.path.isdir(cur):
+        try:
+            handled = _start_hand_work(app, st, n, cur)
+        except Exception as ex:
+            return _finish(app, False, f"{label}: {ex}")
+        if handled == "wait":
+            _mark(st, nid, "running")
+            return app.after(400, lambda: _wait(app))
+        if handled == "skip":
+            return _landed(app, cur, skipped=True)
     module = _MODULE[n["type"]]
     # A movie reaching a node that works on frames is converted first,
     # with the MOV -> EXR tab's settings -- the wire should have had a
@@ -1021,6 +1225,7 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "detail": ("Detail", "Studio"),
              "upscale": ("Expansion", "Studio"),
              "organic": ("Lens", "Studio"),
+             "smudge": ("Paint", "Studio"),
              "merge": ("EXR", "Merge")}
 
 
@@ -1044,6 +1249,8 @@ class NodeGraphUI:
         self.log_lines = []
         self._drag = None
         self._content_h = STRIP_MIN_H    # height the graph needs
+        self._ff_edited = False          # markers changed by hand in the FF tab
+        self._work_sig = {}              # node id -> signature of saved hand work
         self._docked = None              # tab the strip is placed in
         self._geo = {}                   # node id -> (x, y, w, h)
         self._loaded_preview = {}        # module -> path previewed
@@ -1083,6 +1290,8 @@ class NodeGraphUI:
         link(top, "Save as\u2026", lambda e: self.save(ask=True))
         link(top, "Load", lambda e: self.load())
         link(top, "New", lambda e: self.new())
+        link(top, "Run on shots\u2026", lambda e: self.run_on_shots(),
+             fg="#66CC66")
         link(top, "Log", lambda e: self.show_log())
         self.name_lbl = tk.Label(top, text="", font=at.FM, bg=BG, fg=G,
                                  padx=10)
@@ -1094,10 +1303,10 @@ class NodeGraphUI:
         link(top, "Project ▾", self._project_menu, side="right")
         self.status_lbl = tk.Label(
             self.frame, font=at.FSM, bg=BG, fg=G, anchor="w", padx=10,
-            text="Click a node to edit its settings on the left.  + Node "
+            text="Double-click INPUT to choose a shot.  Click a node to "
+                 "edit its settings on the left.  + Node "
                  "adds after the selected node, + Branch starts a row "
-                 "under it.  Drag a right dot onto a node or the OUTPUT "
-                 "to rewire.  Right-click for more.")
+                 "under it.  Right-click for more.")
         self.status_lbl.pack(fill="x", side="bottom")
         tk.Frame(self.frame, bg=BD, height=1).pack(fill="x", side="bottom")
         self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_MIN_H,
@@ -1122,6 +1331,19 @@ class NodeGraphUI:
             orig_show(key)
             self.dock(key)
         app.show = show
+        # Markers cleared by hand in Fix Missing Frames are shot work.
+        orig_clear = app._ff_clear_markers
+
+        def clear(lo, hi, what=""):
+            n = orig_clear(lo, hi, what)
+            if n:
+                self._ff_edited = True
+            return n
+        app._ff_clear_markers = clear
+        try:
+            self._make_setup_card()
+        except Exception as ex:
+            print(f"shots setup card not added: {ex}")
 
     # ── docking over the viewer column ───────────────────────────────
     CHROME_H = 56            # toolbar + status line around the canvas
@@ -1286,6 +1508,10 @@ class NodeGraphUI:
         # The nodes whose input can ride to the Output as a layer: the
         # ones on the stream that reaches it, not those on a branch.
         self._on_stream = set(upstream_chain(s, out["id"])) if out else set()
+        try:
+            self._shot_out = bool(self.shot() and self.cfg().get("storage"))
+        except Exception:
+            self._shot_out = False
         cv.delete("all")
         for e in s["edges"]:
             if e[0] not in self._geo or e[1] not in self._geo:
@@ -1334,9 +1560,22 @@ class NodeGraphUI:
             p = n.get("path")
             sub = (os.path.basename(str(p).rstrip(os.sep)) if p
                    else "click to choose")
+            sh = n.get("shot")
+            if sh:
+                # A shot is set: the block names it -- shot, task, and
+                # which publish (or "by hand" for a file chosen manually).
+                pv = (n.get("publish") or {}).get("version")
+                lines = [sh.get("task") or "",
+                         "by hand" if n.get("manual") else
+                         (f"publish v{int(pv):03d}" if pv else "latest publish")]
+                sub = sh.get("shot") or sub
+                for k, line in enumerate(x_ for x_ in lines if x_):
+                    cv.create_text(x + 9, sub_y + 15 * (k + 1), anchor="w",
+                                   text=line[:15], font=at.FSM, fill=at.G)
         elif t == "output":
             p = n.get("path")
             sub = run or (os.path.basename(str(p).rstrip(os.sep)) if p
+                          else "shot folder" if self._shot_out
                           else (n.get("name") or OUT_NAME) + "_v##")
         elif t == "merge":
             sub = run or str(n.get("layer") or "layer")
@@ -1462,7 +1701,12 @@ class NodeGraphUI:
             return
         n = node(self.script, hit[1])
         if n["type"] == "input":
-            self._input_menu(e)
+            # With shared storage / ShotGrid set up the Input is a shot;
+            # without, a file chosen by hand.
+            if self.tracker_ready():
+                self.pick_shot()
+            else:
+                self._input_menu(e)
         elif n["type"] == "output":
             self.choose_output()
         elif n["type"] == "merge":
@@ -1486,16 +1730,32 @@ class NodeGraphUI:
             n = node(s, nid)
             t = n["type"]
             if t == "input":
-                m.add_command(label="Choose movie…",
+                m.add_command(label="Choose shot\u2026", command=self.pick_shot)
+                if n.get("shot"):
+                    m.add_command(label="Read the shot's latest publish again",
+                                  command=lambda: self.set_shot(n["shot"]))
+                    m.add_command(label="Forget the shot",
+                                  command=lambda: self.set_node(
+                                      nid, shot=None, manual=None, publish=None))
+                m.add_separator()
+                m.add_command(label="Choose a movie by hand\u2026",
                               command=lambda: self.choose_input(movie=True))
-                m.add_command(label="Choose frame folder…",
+                m.add_command(label="Choose a frame folder by hand\u2026",
                               command=lambda: self.choose_input(movie=False))
             elif t == "output":
-                m.add_command(label="Choose output folder…",
+                m.add_command(label="Choose an output folder by hand\u2026",
                               command=self.choose_output)
                 m.add_command(
-                    label="Use the default folder (StudioToolbox_v## by the input)",
+                    label="Use the shot's folder on shared storage"
+                          if self.shot() and self.cfg().get("storage") else
+                          "Use the default folder (StudioToolbox_v## by the input)",
                     command=lambda: self.set_node(nid, path=None))
+                pub = tk.BooleanVar(value=bool(n.get("publish")))
+                m.add_checkbutton(
+                    label="Register this output in ShotGrid when done",
+                    variable=pub,
+                    command=lambda: self.set_node(nid, publish=pub.get()))
+                m._pub = pub
                 m.add_command(label="Name… (now: "
                               + (n.get("name") or OUT_NAME) + ")",
                               command=self.name_output)
@@ -1579,6 +1839,9 @@ class NodeGraphUI:
         m.add_command(label="Save Project", command=self.app._project_save)
         m.add_command(label="Save Version", command=self.app._project_save_version)
         m.add_command(label="Load Project", command=self.app._project_load)
+        m.add_separator()
+        m.add_command(label="Shots setup (storage & ShotGrid)\u2026",
+                      command=self.open_shots_setup)
         try:
             m.tk_popup(e.x_root, e.y_root + 12)
         finally:
@@ -1724,8 +1987,16 @@ class NodeGraphUI:
         if p:
             self.set_input(p)
 
-    def set_input(self, path):
-        the(self.script, "input")["path"] = path
+    def set_input(self, path, keep_shot=False):
+        """The Input's file. Chosen by hand while a shot is set, the
+        shot stays as the context (Output folder, work files) and the
+        file is marked manual so a run does not swap it for the latest
+        publish."""
+        inp = the(self.script, "input")
+        inp["path"] = path
+        if not keep_shot and inp.get("shot"):
+            inp["manual"] = True
+            inp.pop("publish", None)
         if enforce_converters(self.script):
             self.say("That is a movie — a MOV → EXR node was added "
                      "after the Input.")
@@ -1762,7 +2033,10 @@ class NodeGraphUI:
         n = node(self.script, nid)
         if n is None:
             return
+        if nid != self.sel and not self._offer_work_save():
+            return                           # hand work not dealt with yet
         self.stash()
+        again = nid == self.sel
         self.sel, self.sel_edge = nid, None
         module = _MODULE[n["type"]]
         if module:
@@ -1772,6 +2046,9 @@ class NodeGraphUI:
                 n["settings"] = collect_settings(self.app, module)
             self.app.show(module)
             self._preview(n, module)
+            if n["type"] in SHOT_SPECIFIC and not again:
+                self._ff_edited = False
+                self._load_work(n)
             self.say(f"{_LABEL[n['type']]} \u2014 its settings are on the left "
                      "and belong to this node.")
         elif n["type"] == "merge":
@@ -1788,6 +2065,8 @@ class NodeGraphUI:
         self.redraw()
 
     def show_tool(self, key):
+        if not self._offer_work_save():
+            return
         self.stash()
         self.sel = None
         self.app.show(key)
@@ -1828,7 +2107,8 @@ class NodeGraphUI:
         accept = {"exr": "_e_accept", "fixframes": "_ff_accept",
                   "upstudio": "_ups_accept", "detail": "_det_accept",
                   "upscale": "_usc_accept",
-                  "organic": "_organic_load_folder"}[module]
+                  "organic": "_organic_load_folder",
+                  "smudge": "_smudge_load_folder"}[module]
         try:
             getattr(app, accept)(p)
             self._loaded_preview[module] = p
@@ -1843,6 +2123,8 @@ class NodeGraphUI:
         self.redraw()
 
     def save(self, ask=False):
+        if not self._offer_work_save():
+            return None
         self.stash()
         p = self.path
         if ask or not p:
@@ -1905,6 +2187,8 @@ class NodeGraphUI:
         t.see("end")
 
     def run(self):
+        if not self._offer_work_save():
+            return
         self.stash()
         self.status.clear()
         self.log_lines = []
@@ -1935,6 +2219,645 @@ class NodeGraphUI:
                        on_node=on_node)
         except Exception as ex:
             self.say(str(ex), err=True)
+
+
+    # ══ shots: shared storage, ShotGrid, and a shot's own hand work ═══
+    # A script holds no shot. The Input block is pointed at one (shot +
+    # task -> latest published file), the Output writes to that shot's
+    # folder, and "Run on shots…" plays the same script over a list.
+
+    def cfg(self):
+        import shot_tracker
+        return shot_tracker.load_config()
+
+    def shot(self):
+        """The shot the Input is pointed at, or None."""
+        inp = the(self.script, "input")
+        return inp.get("shot") if inp else None
+
+    def _bg(self, work, done):
+        """Run `work()` off the Tk thread (tracker calls go over the
+        network); `done(result, error)` back on it."""
+        import threading
+        box = {}
+
+        def run():
+            try:
+                box["r"] = work()
+            except Exception as ex:
+                box["e"] = ex
+
+        def poll():
+            if t.is_alive():
+                return self.app.after(80, poll)
+            done(box.get("r"), box.get("e"))
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.app.after(80, poll)
+
+    # ── Setup: shared storage and the tracker ────────────────────────
+    SETUP_FIELDS = (
+        ("Shared storage", None, None),
+        ("Storage folder", "storage",
+         "The mount everything lives under on this Mac, e.g. /Volumes/projects"),
+        ("Output folder", "output_template",
+         "A script's result. Uses {storage} {project} {sequence} {shot} {task} {version}"),
+        ("Work-file folder", "work_template",
+         "Where a shot's hand work (paint, edited markers) is kept"),
+        ("ShotGrid / Flow Production Tracking", None, None),
+        ("Site URL", "sg_url", "https://yourstudio.shotgrid.autodesk.com"),
+        ("Script name", "sg_script", "A script credential from the site's Scripts page ..."),
+        ("Script key", "sg_key", "... and its application key"),
+        ("or user login", "sg_login", "A personal login, if you have no script key"),
+        ("Password", "sg_password", ""),
+        ("Default project", "sg_project", "The project the shot picker opens on"),
+        ("Publish type", "sg_publish_type",
+         "Only read publishes of this type (blank = the latest of any type)"),
+        ("Path on ShotGrid", "map_from",
+         "If ShotGrid records paths under another root (e.g. /mnt/projects) ..."),
+        ("→ on this Mac", "map_to", "... what that root is here (e.g. /Volumes/projects)"),
+    )
+
+    def _make_setup_card(self):
+        """The Setup tab gets a card for shared storage and the tracker,
+        at the top of its column (the column does not scroll, and the
+        fields would not fit under the components): a one-line summary
+        and a button that opens the settings window. The settings live
+        in ~/.ai_toolbox/tracker.json (shot_tracker.CONFIG_PATH), not in
+        a script."""
+        app, at = self.app, self.at
+        comp = app.__dict__.get("_setup_comp_frame")
+        if comp is None:
+            return
+        comp_card = comp.master
+        column = comp_card.master
+        card = tk.Frame(column, bg=at.S, highlightthickness=1,
+                        highlightbackground=at.BD, highlightcolor=at.BD)
+        card.pack(fill="x", padx=16, pady=(4, 0), before=comp_card)
+        tk.Label(card, text="Shots \u2014 shared storage & ShotGrid",
+                 font=at.FSM, bg=at.S, fg=at.G).pack(anchor="w", padx=10,
+                                                     pady=(5, 0))
+        row = tk.Frame(card, bg=at.S)
+        row.pack(fill="x", padx=10, pady=(2, 8))
+        self._setup_summary = tk.Label(row, text="", font=at.FSM, bg=at.S,
+                                       fg=at.W, anchor="w", justify="left",
+                                       wraplength=220)
+        self._setup_summary.pack(side="left", fill="x", expand=True)
+        app._mkbtn(row, "Set up\u2026", self.open_shots_setup).pack(side="right")
+        self._setup_vars, self._setup_win = {}, None
+        self._setup_summary_refresh()
+
+    def _setup_summary_refresh(self):
+        import shot_tracker
+        cfg = shot_tracker.load_config()
+        lbl = self.__dict__.get("_setup_summary")
+        if lbl is None:
+            return
+        if not cfg.get("storage") and not shot_tracker.uses_shotgrid(cfg):
+            lbl.configure(text="Not set up \u2014 inputs are chosen by hand.",
+                          fg="#DDAA44")
+            return
+        lbl.configure(
+            text=("Storage: " + (cfg.get("storage") or "not set") + "\n"
+                  + ("ShotGrid: " + cfg["sg_url"] if shot_tracker.uses_shotgrid(cfg)
+                     else "No ShotGrid \u2014 shots are read from the storage folders")),
+            fg=at_w(self))
+
+    def open_shots_setup(self):
+        """The settings window: shared storage, templates, ShotGrid."""
+        import shot_tracker
+        app, at = self.app, self.at
+        if self._setup_win is not None and self._setup_win.winfo_exists():
+            return self._setup_win.lift()
+        w = tk.Toplevel(app)
+        self._setup_win = w
+        w.title("Shots \u2014 shared storage & ShotGrid")
+        w.configure(bg=at.S)
+        w.geometry("640x800")
+        w.transient(app)
+        c = tk.Frame(w, bg=at.S)
+        c.pack(fill="both", expand=True, padx=16, pady=12)
+        cfg = shot_tracker.load_config()
+        self._setup_vars = {}
+        for label, key, tip in self.SETUP_FIELDS:
+            if key is None:
+                tk.Label(c, text=label, font=at.FM, bg=at.S, fg=at.W,
+                         anchor="w").pack(fill="x", pady=(10, 2))
+                continue
+            row = tk.Frame(c, bg=at.S)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=16,
+                     anchor="w").pack(side="left")
+            v = tk.StringVar(value=str(cfg.get(key) or ""))
+            self._setup_vars[key] = v
+            tk.Entry(row, textvariable=v, font=at.FSM, bg=at.S2, fg=at.W,
+                     insertbackground=at.W, relief="flat",
+                     highlightthickness=1, highlightbackground=at.BD,
+                     show="\u2022" if key in ("sg_key", "sg_password") else ""
+                     ).pack(side="left", fill="x", expand=True)
+            if key == "storage":
+                app._mkbtn(row, "Browse\u2026", lambda v=v: v.set(
+                    filedialog.askdirectory(title="Shared storage folder",
+                                            parent=w) or v.get())
+                    ).pack(side="left", padx=(4, 0))
+            if tip:
+                tk.Label(c, text=tip, font=at.FSM, bg=at.S, fg="#666666",
+                         anchor="w").pack(fill="x", padx=(136, 0))
+        self._setup_publish = tk.BooleanVar(value=bool(cfg.get("sg_publish")))
+        tk.Checkbutton(
+            c, text="Register every script output in ShotGrid (Version + Published File)",
+            variable=self._setup_publish, bg=at.S, fg=at.W, selectcolor=at.BD,
+            activebackground=at.S, activeforeground=at.W, font=at.FSM,
+            highlightthickness=0, bd=0, anchor="w").pack(anchor="w", pady=(8, 2))
+        br = tk.Frame(c, bg=at.S)
+        br.pack(fill="x", pady=(8, 0))
+        app._mkbtn(br, "Save", self.setup_save, bg="#0D1A0D",
+                   fg="#66CC66").pack(side="left", padx=(0, 4))
+        app._mkbtn(br, "Test connection", self.setup_test).pack(
+            side="left", padx=(0, 4))
+        app._mkbtn(br, "Install ShotGrid library", self.setup_install_sg
+                   ).pack(side="left", padx=(0, 4))
+        app._mkbtn(br, "Close", w.destroy).pack(side="left")
+        self._setup_msg = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
+                                   anchor="w", justify="left", wraplength=560)
+        self._setup_msg.pack(fill="x", pady=(8, 0))
+        return w
+
+    def setup_values(self):
+        import shot_tracker
+        cfg = shot_tracker.load_config()
+        for k, v in self._setup_vars.items():
+            cfg[k] = v.get().strip()
+        cfg["sg_publish"] = bool(self._setup_publish.get())
+        for k in ("output_template", "work_template"):
+            cfg[k] = cfg[k] or shot_tracker.DEFAULTS[k]
+        return cfg
+
+    def setup_save(self):
+        import shot_tracker
+        p = shot_tracker.save_config(self.setup_values())
+        self._setup_msg.configure(text=f"Saved to {p}", fg="#66CC66")
+        self._setup_summary_refresh()
+        self.redraw()
+
+    def setup_test(self):
+        import shot_tracker
+        cfg = self.setup_values()
+        shot_tracker.save_config(cfg)
+        self._setup_msg.configure(text="Testing…", fg=self.at.G)
+
+        def done(msg, err):
+            self._setup_msg.configure(
+                text=str(err) if err else "✓ " + msg,
+                fg="#FF6666" if err else "#66CC66")
+        self._bg(lambda: shot_tracker.backend(cfg).test(), done)
+
+    def setup_install_sg(self):
+        import sys
+        import threading
+        app = self.app
+        self._setup_msg.configure(text="Installing shotgun-api3…",
+                                  fg=self.at.G)
+
+        def go():
+            code = app.runcmd([sys.executable, "-m", "pip", "install",
+                               "--upgrade", "shotgun-api3"], app.setup_log)
+            app.after(0, lambda: self._setup_msg.configure(
+                text="ShotGrid library installed ✓" if code == 0
+                else "pip install failed — see the Setup log",
+                fg="#66CC66" if code == 0 else "#FF6666"))
+        threading.Thread(target=go, daemon=True).start()
+
+    # ── choosing the shot ────────────────────────────────────────────
+    def tracker_ready(self):
+        import shot_tracker
+        cfg = self.cfg()
+        return bool(cfg.get("storage")) or shot_tracker.uses_shotgrid(cfg)
+
+    def pick_shot(self, multi=False, on_pick=None, title=None, button=None):
+        """The shot picker: project, shots (filter as you type), task,
+        and what the latest publish is. Single: sets the Input. Multi:
+        hands the chosen shots to `on_pick`."""
+        import shot_tracker
+        if not self.tracker_ready():
+            self.say("Set the shared storage folder (and ShotGrid, if you "
+                     "use it) first.", err=True)
+            return self.open_shots_setup()
+        at, cfg = self.at, self.cfg()
+        be = shot_tracker.backend(cfg)
+        w = tk.Toplevel(self.app)
+        w.title(title or ("Run on shots" if multi else "Choose shot"))
+        w.configure(bg=at.BG)
+        w.geometry("560x560")
+        w.transient(self.app)
+        state = {"shots": [], "shown": []}
+        tk.Label(w, text=f"Source: {be.name}", font=at.FSM, bg=at.BG,
+                 fg=at.G, anchor="w").pack(fill="x", padx=14, pady=(12, 4))
+        row = tk.Frame(w, bg=at.BG)
+        row.pack(fill="x", padx=14)
+        tk.Label(row, text="Project", font=at.FSM, bg=at.BG, fg=at.G,
+                 width=8, anchor="w").pack(side="left")
+        proj = tk.StringVar(value=cfg.get("sg_project") or
+                            (self.shot() or {}).get("project", ""))
+        from tkinter import ttk
+        pcb = ttk.Combobox(row, textvariable=proj, values=[], font=at.FSM,
+                           width=34)
+        pcb.pack(side="left")
+        row = tk.Frame(w, bg=at.BG)
+        row.pack(fill="x", padx=14, pady=(6, 0))
+        tk.Label(row, text="Filter", font=at.FSM, bg=at.BG, fg=at.G,
+                 width=8, anchor="w").pack(side="left")
+        flt = tk.StringVar()
+        tk.Entry(row, textvariable=flt, font=at.FSM, bg=at.S2, fg=at.W,
+                 insertbackground=at.W, relief="flat", highlightthickness=1,
+                 highlightbackground=at.BD).pack(side="left", fill="x",
+                                                expand=True)
+        lb = tk.Listbox(w, height=12, bg=at.S2, fg=at.W, font=at.FM, bd=0,
+                        highlightthickness=1, highlightbackground=at.BD,
+                        selectbackground="#333333", selectforeground=at.W,
+                        activestyle="none", exportselection=False,
+                        selectmode="extended" if multi else "browse")
+        lb.pack(fill="both", expand=True, padx=14, pady=6)
+        row = tk.Frame(w, bg=at.BG)
+        row.pack(fill="x", padx=14)
+        tk.Label(row, text="Task", font=at.FSM, bg=at.BG, fg=at.G,
+                 width=8, anchor="w").pack(side="left")
+        task = tk.StringVar(value=(self.shot() or {}).get("task", ""))
+        tcb = ttk.Combobox(row, textvariable=task, values=[], font=at.FSM,
+                           width=34)                # a task can be typed too
+        tcb.pack(side="left")
+        info = tk.Label(w, text="", font=at.FSM, bg=at.BG, fg=at.G,
+                        anchor="w", justify="left", wraplength=520)
+        info.pack(fill="x", padx=14, pady=(8, 4))
+        br = tk.Frame(w, bg=at.BG)
+        br.pack(fill="x", padx=14, pady=(4, 12))
+
+        def say(text, err=False):
+            info.configure(text=text, fg="#FF6666" if err else at.G)
+
+        def chosen():
+            return [dict(state["shown"][i]) for i in lb.curselection()]
+
+        def show_shots(*_):
+            f = flt.get().strip().lower()
+            state["shown"] = [s for s in state["shots"]
+                              if f in (s["sequence"] + "/" + s["shot"]).lower()]
+            lb.delete(0, "end")
+            for s in state["shown"]:
+                lb.insert("end", (s["sequence"] + " / " if s["sequence"] else "")
+                          + s["shot"])
+
+        def load_shots(*_):
+            name = proj.get().strip()
+            if not name:
+                return
+            say("Loading shots…")
+
+            def done(rows, err):
+                if not w.winfo_exists():
+                    return
+                if err:
+                    return say(str(err), err=True)
+                state["shots"] = rows
+                show_shots()
+                say(f"{len(rows)} shot(s) in {name}.")
+            self._bg(lambda: be.shots(name), done)
+
+        def load_tasks(*_):
+            sel = chosen()
+            if not sel:
+                return
+            ctx = sel[0]
+
+            def done(rows, err):
+                if not w.winfo_exists() or err:
+                    return say(str(err), err=True) if err else None
+                names = [r["name"] for r in rows if r.get("name")]
+                tcb.configure(values=names)
+                if names and task.get() not in names:
+                    task.set(names[0])
+                preview()
+            self._bg(lambda: be.tasks(ctx), done)
+
+        def preview(*_):
+            sel = chosen()
+            if len(sel) != 1:
+                return say(f"{len(sel)} shots selected.") if sel else None
+            ctx = dict(sel[0], task=task.get().strip())
+            say("Looking up the latest publish…")
+
+            def done(pub, err):
+                if not w.winfo_exists():
+                    return
+                if err:
+                    return say(str(err), err=True)
+                if not pub:
+                    return say(f"Nothing is published for "
+                               f"{shot_tracker.shot_label(ctx)}.", err=True)
+                ok = os.path.exists(pub["path"])
+                v = f"v{int(pub['version']):03d}  " if pub.get("version") else ""
+                nm = pub.get("name") or ""
+                if nm.lower() == v.strip().lower():
+                    nm = ""
+                say(f"Latest publish: {v}{nm}\n{pub['path']}"
+                    + ("" if ok else "\nNOT FOUND on this machine — "
+                       "check the mount or the path mapping in Setup."),
+                    err=not ok)
+            self._bg(lambda: be.latest_publish(ctx), done)
+
+        def accept():
+            sel = chosen()
+            if not sel:
+                return say("Select a shot.", err=True)
+            for s in sel:
+                s["task"] = task.get().strip()
+            w.destroy()
+            if on_pick is not None:
+                return on_pick(sel)
+            self.set_shot(sel[0])
+
+        def manual():
+            w.destroy()
+            self._manual_input_menu()
+
+        self.app._mkbtn(br, button or ("Run on these shots" if multi
+                                       else "Load shot"),
+                        accept, bg="#0D1A0D", fg="#66CC66").pack(side="left",
+                                                                 padx=(0, 4))
+        if on_pick is None:
+            self.app._mkbtn(br, "By hand\u2026", manual).pack(
+                side="left", padx=(0, 4))
+        self.app._mkbtn(br, "Cancel", w.destroy).pack(side="left")
+        pcb.bind("<<ComboboxSelected>>", load_shots)
+        pcb.bind("<Return>", load_shots)
+        flt.trace_add("write", show_shots)
+        lb.bind("<<ListboxSelect>>", load_tasks)
+        tcb.bind("<<ComboboxSelected>>", preview)
+        tcb.bind("<Return>", preview)
+
+        def got_projects(rows, err):
+            if not w.winfo_exists():
+                return
+            if err:
+                return say(str(err), err=True)
+            names = [r["name"] for r in rows]
+            pcb.configure(values=names)
+            if not proj.get() and names:
+                proj.set(names[0])
+            load_shots()
+        say("Connecting…")
+        self._bg(be.projects, got_projects)
+        return w
+
+    def set_shot(self, ctx, quiet=False):
+        """Point the Input at a shot: read its latest publish."""
+        import shot_tracker
+        self.say(f"Loading {shot_tracker.shot_label(ctx)}…")
+        cfg = self.cfg()
+
+        def done(res, err):
+            if err:
+                return self.say(str(err), err=True)
+            path, pub = res
+            inp = the(self.script, "input")
+            inp["shot"] = dict(ctx)
+            inp.pop("manual", None)
+            inp["publish"] = {"name": pub.get("name"),
+                              "version": pub.get("version")}
+            self.set_input(path, keep_shot=True)
+            self._work_sig = {}
+            self.say(f"Input: {shot_tracker.shot_label(ctx)} — "
+                     f"{os.path.basename(path)}. The Output goes to this "
+                     "shot's folder.")
+        self._bg(lambda: shot_tracker.resolve_input(cfg, ctx), done)
+
+    def _manual_input_menu(self):
+        """Choose a movie or a folder by hand. The shot (if one is set)
+        stays as the context for the Output and the work files."""
+        m = tk.Menu(self.app, tearoff=0)
+        m.add_command(label="Movie file…",
+                      command=lambda: self.choose_input(movie=True))
+        m.add_command(label="Frame folder…",
+                      command=lambda: self.choose_input(movie=False))
+        try:
+            m.tk_popup(self.app.winfo_pointerx(), self.app.winfo_pointery())
+        finally:
+            m.grab_release()
+
+    # ── the same script over many shots ──────────────────────────────
+    def run_on_shots(self):
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        if not self._offer_work_save():
+            return
+        self.stash()
+        self.pick_shot(multi=True, on_pick=self._run_shots)
+
+    def _run_shots(self, shots):
+        """One shot after another; a shot that fails is noted and the
+        next one starts. The summary goes to the log."""
+        import shot_tracker
+        queue, results = list(shots), []
+        self.log_lines = [f"Running on {len(queue)} shot(s)"]
+
+        def next_shot():
+            if not queue:
+                good = sum(1 for _s, ok, _o in results if ok)
+                self.log_lines.append(f"Finished: {good} of {len(results)} "
+                                      "shot(s) succeeded.")
+                for s, ok, out in results:
+                    self.log_lines.append(
+                        ("  ✓ " if ok else "  ✖ ")
+                        + shot_tracker.shot_label(s) + (f"  → {out}" if out else ""))
+                self.say(f"Finished: {good} of {len(results)} shot(s) "
+                         "succeeded. Log has the list.", err=good < len(results))
+                return self.show_log() if good < len(results) else None
+            ctx = queue.pop(0)
+            self.status.clear()
+            self.redraw()
+
+            def on_log(msg):
+                self.log_lines.append(msg)
+                self.say(f"[{len(results) + 1}/{len(results) + len(queue) + 1}] "
+                         + msg.strip().splitlines()[-1][:160],
+                         err=msg.startswith("✖"))
+
+            def on_node(nid, status):
+                self.status[nid] = status
+                self.redraw()
+
+            def on_done(ok, outputs):
+                out = outputs.get(the(self.script, "output")["id"])
+                results.append((ctx, ok, out))
+                self.app.after(100, next_shot)
+            try:
+                run_script(self.app, self.script, shot=ctx, on_log=on_log,
+                           on_done=on_done, on_node=on_node)
+            except Exception as ex:
+                self.log_lines.append(f"✖ {shot_tracker.shot_label(ctx)}: {ex}")
+                results.append((ctx, False, None))
+                self.app.after(100, next_shot)
+        next_shot()
+
+    # ── hand work belongs to a shot ──────────────────────────────────
+    def _hand_work(self, n):
+        """(what, payload, signature) for the open node's hand work as
+        its tab holds it now, or None when there is none."""
+        app = self.app
+        t = n["type"]
+        if t == "fixframes":
+            if not self._ff_edited:
+                return None
+            faults = [dict(f) for f in app.ff_faults]
+            sig = tuple((f["kind"], f["first"], f["last"]) for f in faults)
+            return ("edited Fix Missing Frames markers", faults, sig)
+        if t == "smudge":
+            edits = dict(getattr(app, "sm_edits", {}) or {})
+            if getattr(app, "sm_img", None) is not None:
+                edits[app.sm_idx] = (app.sm_img, app.sm_mask)
+            edits = {i: e for i, e in edits.items() if e[0] is not None}
+            if not edits:
+                return None
+            return (f"paint on {len(edits)} frame(s)", edits,
+                    paint_signature(edits))
+        return None
+
+    def _offer_work_save(self):
+        """Before leaving a node, saving or running: if the open node
+        has hand work that is not saved under a shot yet, ask where it
+        belongs. Returns False only when the artist cancels."""
+        n = node(self.script, self.sel) if self.sel else None
+        if n is None or n["type"] not in SHOT_SPECIFIC:
+            return True
+        work = self._hand_work(n)
+        if work is None or self._work_sig.get(n["id"]) == work[2]:
+            return True
+        what, payload, sig = work
+        answer = self._ask_work_save(n, what)
+        if answer == "cancel":
+            return False
+        if answer == "discard":
+            self._work_sig[n["id"]] = sig
+            return True
+        ctx = answer if isinstance(answer, dict) else self.shot()
+        self.save_work(n, payload, ctx)
+        self._work_sig[n["id"]] = sig
+        return True
+
+    def _ask_work_save(self, n, what):
+        """The dialog. Returns "save" (under the Input's shot), a shot
+        context (another shot), "discard" or "cancel"."""
+        import shot_tracker
+        at = self.at
+        ctx = self.shot()
+        w = tk.Toplevel(self.app)
+        w.title("Shot-specific work")
+        w.configure(bg=at.BG)
+        w.transient(self.app)
+        w.grab_set()
+        out = {"v": "cancel"}
+        where = shot_tracker.shot_label(ctx) if ctx else None
+        tk.Label(w, text=f"{_LABEL[n['type']]}: {what}", font=at.FM, bg=at.BG,
+                 fg=at.W, anchor="w").pack(fill="x", padx=18, pady=(16, 4))
+        tk.Label(w, text=(
+            "This was done by hand for one shot, so it is not kept in the "
+            "script — the script stays the same for every shot. Save "
+            "it as that shot's work file and it is used whenever the "
+            "script runs on that shot."
+            + (f"\n\nShot: {where}" if where else
+               "\n\nNo shot is chosen for the Input: the work file would be "
+               "saved beside the input files.")),
+            font=at.FSM, bg=at.BG, fg=at.G, justify="left", anchor="w",
+            wraplength=440).pack(fill="x", padx=18, pady=(0, 12))
+        br = tk.Frame(w, bg=at.BG)
+        br.pack(fill="x", padx=18, pady=(0, 16))
+
+        def close(v):
+            out["v"] = v
+            w.destroy()
+
+        def other():
+            # Stop what was being done; the picker saves under the shot
+            # chosen there, after which the artist carries on.
+            w.destroy()
+
+            def picked(sel):
+                work = self._hand_work(n)
+                if work and self.save_work(n, work[1], sel[0]):
+                    self._work_sig[n["id"]] = work[2]
+            self.pick_shot(title="Save the work under which shot?",
+                           button="Save under this shot", on_pick=picked)
+        self.app._mkbtn(br, f"Save under {ctx['shot']}" if ctx else "Save beside the input",
+                        lambda: close("save"), bg="#0D1A0D",
+                        fg="#66CC66").pack(side="left", padx=(0, 4))
+        if self.tracker_ready():
+            self.app._mkbtn(br, "Another shot…", other).pack(
+                side="left", padx=(0, 4))
+        self.app._mkbtn(br, "Don't save", lambda: close("discard")).pack(
+            side="left", padx=(0, 4))
+        self.app._mkbtn(br, "Cancel", lambda: close("cancel")).pack(side="left")
+        self.app.wait_window(w)
+        return out["v"]
+
+    def work_folder(self, n, ctx=None):
+        import shot_tracker
+        inp = the(self.script, "input")
+        return shot_tracker.work_file(self.cfg(), ctx or self.shot() or {},
+                                      n["id"], SHOT_SPECIFIC[n["type"]],
+                                      fallback=inp.get("path"))
+
+    def save_work(self, n, payload, ctx=None):
+        """Write a node's hand work as the shot's work file."""
+        folder = self.work_folder(n, ctx)
+        if not folder:
+            return self.say("Choose a shot or an input first — there is "
+                            "nowhere to save this work.", err=True)
+        try:
+            if n["type"] == "fixframes":
+                save_ff_work(folder, payload, len(getattr(self.app, "ff_names", []) or []))
+            else:
+                save_paint_work(folder, payload,
+                                len(getattr(self.app, "sm_frames", []) or []))
+        except Exception as ex:
+            return self.say(f"Could not save the work file: {ex}", err=True)
+        self.say(f"Saved this shot's work → {folder}")
+        return folder
+
+    def _load_work(self, n):
+        """Opening a hand-work node on a shot that has a work file:
+        show the saved work in the tab, to carry on from."""
+        app = self.app
+        folder = self.work_folder(n)
+        if not has_work(folder):
+            return
+        try:
+            if n["type"] == "fixframes" and getattr(app, "ff_input", None):
+                faults = load_ff_work(folder)
+                if faults is not None:
+                    app.ff_faults = faults
+                    app._ff_list_refresh()
+                    app._ff_redraw()
+                    self._ff_edited = True
+                    self._work_sig[n["id"]] = tuple(
+                        (f["kind"], f["first"], f["last"]) for f in faults)
+            elif n["type"] == "smudge" and getattr(app, "sm_frames", None):
+                edits = load_paint_work(folder) or {}
+                app.sm_edits = {i: e for i, e in edits.items()
+                                if i < len(app.sm_frames)}
+                self._work_sig[n["id"]] = paint_signature(app.sm_edits)
+                try:
+                    app.sm_frame_cb.refresh()
+                    app._smudge_show_frame(getattr(app, "sm_idx", 0))
+                except Exception:
+                    pass
+            self.say(f"{_LABEL[n['type']]} — this shot's saved work is "
+                     "loaded. Changes are saved back when you leave the node.")
+        except Exception as ex:
+            self.say(f"Could not load this shot's work file: {ex}", err=True)
+
+
+def at_w(ui):
+    return ui.at.W
 
 
 def install(app):

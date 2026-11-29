@@ -119,7 +119,7 @@ class TestScript(unittest.TestCase):
     def test_check_names_what_stops_a_run(self):
         tmp = tempfile.mkdtemp()
         s, (a,) = chain("upscale")
-        self.assertTrue(any("Choose a movie" in p for p in ng.check(s)))
+        self.assertTrue(any("Choose a shot" in p for p in ng.check(s)))
         self.assertTrue(any("not found" in p for p in ng.check(s, "/nope/x.mov")))
         self.assertEqual(ng.check(s, tmp), [])
         m = ng.insert_after(s, a, "merge")

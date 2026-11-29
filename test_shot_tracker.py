@@ -1,0 +1,452 @@
+"""Tests for shot_tracker.py and the shot side of node_graph.py
+(the "studio-toolbox-nodes" branch).
+
+    python test_shot_tracker.py
+
+No ShotGrid site is contacted: ShotgunBackend is handed a fake
+connection that answers the way shotgun_api3 does, and FolderBackend
+reads a temporary folder tree.
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import node_graph as ng  # noqa: E402
+import shot_tracker as stk  # noqa: E402
+
+
+def storage(shots=("sh010", "sh020"), versions=(1,)):
+    """A shared-storage tree: SHOWA/sq01/<shot>/plate/v###/plate.####.exr"""
+    root = tempfile.mkdtemp()
+    for sh in shots:
+        for v in versions:
+            d = os.path.join(root, "SHOWA", "sq01", sh, "plate", f"v{v:03d}")
+            os.makedirs(d)
+            for i in (1, 2, 3):
+                with open(os.path.join(d, f"plate.{i:04d}.exr"), "w") as fh:
+                    fh.write(f"{sh}:v{v}:{i}")
+    return root
+
+
+class FakeSG:
+    """shotgun_api3.Shotgun, as far as ShotgunBackend uses it."""
+    def __init__(self, root):
+        self.root = root
+        self.created = []
+        self.queries = []
+
+    def find(self, entity, filters, fields, order=None, limit=0):
+        self.queries.append((entity, filters, limit))
+        if entity == "Project":
+            rows = [{"type": "Project", "id": 7, "name": "SHOWA"}]
+            want = [f[2] for f in filters if f[0] == "name"]
+            return [r for r in rows if not want or r["name"] in want]
+        if entity == "Shot":
+            rows = [{"type": "Shot", "id": 101, "code": "sh010",
+                     "sg_sequence": {"type": "Sequence", "id": 1, "name": "sq01"}},
+                    {"type": "Shot", "id": 102, "code": "sh020",
+                     "sg_sequence": {"type": "Sequence", "id": 1, "name": "sq01"}}]
+            want = [f[2] for f in filters if f[0] == "code"]
+            return [r for r in rows if not want or r["code"] in want]
+        if entity == "Task":
+            rows = [{"type": "Task", "id": 501, "content": "comp"},
+                    {"type": "Task", "id": 502, "content": "plate"}]
+            want = [f[2] for f in filters if f[0] == "content"]
+            return [r for r in rows if not want or r["content"] in want]
+        if entity == "PublishedFile":
+            shot = [f[2] for f in filters if f[0] == "entity"][0]["id"]
+            code = {101: "sh010", 102: "sh020"}[shot]
+            task = [f[2]["id"] for f in filters if f[0] == "task"]
+            if task and task[0] != 502:
+                return []
+            return [{"type": "PublishedFile", "id": 900 + shot,
+                     "code": f"{code}_plate_v002", "version_number": 2,
+                     "path": {"local_path": f"/mnt/projects/SHOWA/sq01/{code}"
+                                            "/plate/v002/plate.%04d.exr"}}]
+        return []
+
+    def create(self, entity, data):
+        row = dict(data, type=entity, id=len(self.created) + 1)
+        self.created.append(row)
+        return row
+
+
+class TestConfigAndTemplates(unittest.TestCase):
+    def test_config_roundtrip_keeps_only_known_keys(self):
+        tmp = os.path.join(tempfile.mkdtemp(), "t.json")
+        cfg = stk.load_config(tmp)
+        self.assertEqual(cfg["storage"], "")
+        cfg.update(storage="/Volumes/projects", sg_url="https://x.shotgrid.autodesk.com",
+                   sg_script="toolbox", sg_key="secret", junk="no")
+        stk.save_config(cfg, tmp)
+        self.assertNotIn("junk", json.load(open(tmp)))
+        self.assertEqual(stk.load_config(tmp)["sg_key"], "secret")
+        self.assertEqual(oct(os.stat(tmp).st_mode & 0o777), "0o600")   # holds a key
+        self.assertTrue(stk.uses_shotgrid(stk.load_config(tmp)))
+        self.assertFalse(stk.uses_shotgrid({"sg_url": "https://x", "sg_script": "a"}))
+        self.assertTrue(stk.uses_shotgrid({"sg_url": "u", "sg_login": "a", "sg_password": "b"}))
+
+    def test_output_and_work_paths_come_from_the_templates(self):
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "comp")
+        out = stk.output_dir(cfg, ctx)
+        self.assertEqual(out, os.path.join(root, "SHOWA/sq01/sh010/comp/studio_toolbox/v001"))
+        os.makedirs(out)
+        self.assertTrue(stk.output_dir(cfg, ctx).endswith("v002"))     # next free
+        self.assertEqual(stk.output_version(out), 1)
+        self.assertEqual(stk.work_file(cfg, ctx, "n3", "fixframes"),
+                         os.path.join(root, "SHOWA/sq01/sh010/studio_toolbox/work/fixframes_n3"))
+        # No shared storage: the work sits beside the input instead.
+        self.assertEqual(stk.work_file(dict(stk.DEFAULTS), {}, "n3", "paint",
+                                       fallback="/jobs/sh010/plate"),
+                         "/jobs/sh010/studio_toolbox_work/paint_n3")
+        self.assertIsNone(stk.work_file(dict(stk.DEFAULTS), {}, "n3", "paint"))
+        # A project without sequences leaves no hole in the path.
+        flat = stk.shot_context("SHOWA", "", "sh010", "comp")
+        self.assertNotIn("//", stk.output_dir(cfg, flat))
+        self.assertEqual(stk.shot_label(ctx), "SHOWA / sq01 / sh010  ·  comp")
+        self.assertEqual(stk.parse_shot("SHOWA/sq01/sh010", "comp"), ctx)
+        with self.assertRaises(ValueError):
+            stk.parse_shot("sh010")
+
+    def test_published_paths_are_mapped_and_made_readable(self):
+        cfg = dict(stk.DEFAULTS, map_from="/mnt/projects", map_to="/Volumes/projects")
+        self.assertEqual(stk.map_path(cfg, "/mnt/projects/a/b.exr"), "/Volumes/projects/a/b.exr")
+        self.assertEqual(stk.map_path(cfg, "/other/a.exr"), "/other/a.exr")
+        self.assertEqual(stk.publish_local_path(cfg, {"local_path": "/mnt/projects/a/p.%04d.exr"}),
+                         "/Volumes/projects/a/p.%04d.exr")
+        self.assertEqual(stk.publish_local_path(cfg, {"url": "file:///x/y%20z/p.mov"}), "/x/y z/p.mov")
+        self.assertEqual(stk.readable_input("/a/plate.%04d.exr"), "/a")
+        self.assertEqual(stk.readable_input("/a/plate.####.exr"), "/a")
+        self.assertEqual(stk.readable_input("/a/plate.1001.exr"), "/a")
+        self.assertEqual(stk.readable_input("/a/shot.mov"), "/a/shot.mov")
+        root = storage(versions=(1, 2, 10))
+        base = os.path.join(root, "SHOWA/sq01/sh010/plate")
+        self.assertEqual(stk.readable_input(base), os.path.join(base, "v010"))
+
+
+class TestFolderBackend(unittest.TestCase):
+    def test_shots_tasks_and_latest_publish_off_the_folders(self):
+        root = storage(versions=(1, 2))
+        cfg = dict(stk.DEFAULTS, storage=root)
+        be = stk.backend(cfg)
+        self.assertIsInstance(be, stk.FolderBackend)
+        self.assertIn("1 project", be.test())
+        self.assertEqual([p["name"] for p in be.projects()], ["SHOWA"])
+        shots = be.shots("SHOWA")
+        self.assertEqual([(s["sequence"], s["shot"]) for s in shots],
+                         [("sq01", "sh010"), ("sq01", "sh020")])
+        ctx = dict(shots[1], task="plate")
+        self.assertEqual([t["name"] for t in be.tasks(ctx)], ["plate"])
+        path, pub = stk.resolve_input(cfg, ctx)
+        self.assertEqual(path, os.path.join(root, "SHOWA/sq01/sh020/plate/v002"))
+        self.assertEqual(pub["version"], 2)
+        with self.assertRaises(stk.TrackerError) as cm:
+            stk.resolve_input(cfg, dict(ctx, task="comp"))
+        self.assertIn("Nothing is published", str(cm.exception))
+        with self.assertRaises(stk.TrackerError):
+            stk.FolderBackend(dict(stk.DEFAULTS)).test()
+
+
+class TestShotgunBackend(unittest.TestCase):
+    def _be(self, root, **cfg):
+        c = dict(stk.DEFAULTS, storage=root, sg_url="https://x", sg_script="s",
+                 sg_key="k", map_from="/mnt/projects", map_to=root, **cfg)
+        sg = FakeSG(root)
+        return stk.backend(c, connection=sg), sg, c
+
+    def test_latest_publish_for_a_shot_and_task_is_what_gets_read(self):
+        root = storage(versions=(1, 2))
+        be, sg, cfg = self._be(root)
+        self.assertIsInstance(be, stk.ShotgunBackend)
+        self.assertEqual([p["name"] for p in be.projects()], ["SHOWA"])
+        shots = be.shots("SHOWA")
+        self.assertEqual([(s["sequence"], s["shot"], s["shot_id"]) for s in shots],
+                         [("sq01", "sh010", 101), ("sq01", "sh020", 102)])
+        ctx = dict(shots[0], task="plate")
+        self.assertEqual([t["name"] for t in be.tasks(ctx)], ["comp", "plate"])
+        path, pub = stk.resolve_input(cfg, ctx, be)
+        # ShotGrid's /mnt/projects/... path, mapped onto this machine,
+        # and the frame pattern turned into the folder to read.
+        self.assertEqual(path, os.path.join(root, "SHOWA/sq01/sh010/plate/v002"))
+        self.assertEqual((pub["version"], pub["name"]), (2, "sh010_plate_v002"))
+        q = [x for x in sg.queries if x[0] == "PublishedFile"][0]
+        self.assertIn(["task", "is", {"type": "Task", "id": 502}], q[1])
+        self.assertEqual(q[2], 1)                                   # only the latest
+        with self.assertRaises(stk.TrackerError):
+            stk.resolve_input(cfg, dict(shots[0], task="comp"), be)  # nothing published
+
+    def test_a_publish_that_is_not_on_this_machine_says_so(self):
+        root = storage()
+        be, _sg, cfg = self._be(root)
+        cfg["map_to"] = "/nowhere"
+        with self.assertRaises(stk.TrackerError) as cm:
+            stk.resolve_input(cfg, stk.shot_context("SHOWA", "sq01", "sh010", "plate"), be)
+        self.assertIn("path mapping in Setup", str(cm.exception))
+
+    def test_publish_creates_a_version_and_a_published_file(self):
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        out = os.path.join(root, "out", "v003")
+        os.makedirs(out)
+        open(os.path.join(out, "StudioToolbox.0001.exr"), "w").close()
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        r = be.publish(ctx, out, "StudioToolbox", 3, "a script")
+        self.assertEqual(r["code"], "sh010_StudioToolbox_v003")
+        ver, pub = sg.created
+        self.assertEqual((ver["type"], pub["type"]), ("Version", "PublishedFile"))
+        self.assertEqual(ver["entity"], {"type": "Shot", "id": 101})
+        self.assertEqual(ver["sg_task"], {"type": "Task", "id": 502})
+        self.assertTrue(ver["sg_path_to_frames"].endswith("v003/StudioToolbox.%04d.exr"))
+        self.assertEqual(pub["version_number"], 3)
+        self.assertEqual(pub["version"], {"type": "Version", "id": ver["id"]})
+
+    def test_a_missing_library_is_explained(self):
+        be = stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x",
+                                     sg_script="s", sg_key="k"))
+        import unittest.mock as um
+        with um.patch.dict(sys.modules, {"shotgun_api3": None}):
+            with self.assertRaises(stk.TrackerError) as cm:
+                be.projects()
+        self.assertIn("pip install shotgun-api3", str(cm.exception))
+
+
+class RunApp:
+    """The App members run_script and the hand-work nodes touch; the
+    modules write stand-in frames."""
+    _PIPELINE_WAIT_MORE = object()
+
+    def __init__(self, tmp):
+        self.tmp, self._pipeline_state, self._pipeline_active = tmp, None, False
+        self.pending, self.logs, self.launched = [], [], []
+        self.ff_input, self.ff_faults, self.fixed = None, [], []
+        self.sm_frames, self.sm_edits, self._sm_running = [], {}, False
+        self.painted = []
+
+    def after(self, _ms, fn=None):
+        self.pending.append(fn)
+
+    def drain(self):
+        import time
+        for _ in range(400):
+            while self.pending:
+                self.pending.pop(0)()
+            if self._pipeline_state is None:
+                return
+            time.sleep(0.01)
+
+    def _pipeline_log(self, m):
+        self.logs.append(m)
+
+    def _project_restore_vars(self, v):
+        pass
+
+    def _pipeline_state_apply(self, k, d):
+        pass
+
+    def _adw_output_root(self, folder):
+        return os.path.join(os.path.dirname(folder), "ADW")
+
+    def _write(self, out, tag, src):
+        os.makedirs(out, exist_ok=True)
+        for f in sorted(os.listdir(src)):
+            if f.endswith(".exr"):
+                with open(os.path.join(out, f), "w") as fh:
+                    fh.write(tag)
+        return out
+
+    def _pipeline_launch(self, key, cur, st):
+        self.launched.append((key, cur))
+        out = os.path.join(self._adw_output_root(cur), f"{key}_v01")
+        st["busy"] = lambda: False
+        st["result"] = lambda: self._write(out, key, cur)
+        return None
+
+    # Fix Missing Frames
+    def _ff_accept(self, p):
+        self.ff_input = p
+
+    def _pipeline_ff_after_scan(self, folder):
+        if not self.ff_faults:
+            return folder
+        self.fixed.append(list(self.ff_faults))
+        out = os.path.join(os.path.dirname(folder), "FF_" + os.path.basename(folder))
+        st = self._pipeline_state
+        st["busy"] = lambda: False
+        st["result"] = lambda: self._write(out, "fixed", folder)
+        return self._PIPELINE_WAIT_MORE
+
+    # Paint Studio
+    def _smudge_load_folder(self, d):
+        self.sm_folder, self.sm_frames, self.sm_edits = d, sorted(os.listdir(d)), {}
+
+    def _smudge_run(self):
+        self.painted.append(sorted(self.sm_edits))
+        self._write(os.path.join(self._adw_output_root(self.sm_folder), "ADW-Paint_v01"),
+                    "painted", self.sm_folder)
+        self._sm_running = True
+        self.pending.append(lambda: setattr(self, "_sm_running", False))
+
+    def _pipeline_newest(self, root, prefix):
+        d = os.path.join(root, prefix + "_v01")
+        return d if os.path.isdir(d) else None
+
+    def _ff_read_frame(self, p):
+        return open(p).read()
+
+    def _organic_write_layered(self, dst, src, rgb, half=True, layer=None):
+        with open(dst, "w") as fh:
+            fh.write(open(src).read() + f"+{layer}")
+        return dst
+
+
+class TestShotsThroughAScript(unittest.TestCase):
+    def _script(self, *types):
+        s = ng.new_script("t")
+        prev, ids = "n1", []
+        for t in types:
+            prev = ng.insert_after(s, prev, t)["id"]
+            ids.append(prev)
+        return s, ids
+
+    def _run(self, s, app, **kw):
+        done = []
+        ng.run_script(app, s, on_done=lambda ok, o: done.append((ok, o)), **kw)
+        app.drain()
+        return done[0]
+
+    def test_a_shot_reads_its_latest_publish_and_writes_to_its_folder(self):
+        root = storage(versions=(1, 2))
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, _ = self._script("upscale")
+        self.assertNotIn("shot", json.dumps(s))                 # the script holds no shot
+        for sh in ("sh010", "sh020"):
+            ctx = stk.shot_context("SHOWA", "sq01", sh, "plate")
+            app = RunApp(root)
+            ok, out = self._run(s, app, shot=ctx, cfg=cfg)
+            self.assertTrue(ok, app.logs)
+            self.assertEqual(app.launched[0][1],
+                             os.path.join(root, "SHOWA/sq01", sh, "plate/v002"))
+            self.assertEqual(out["n2"], os.path.join(
+                root, "SHOWA/sq01", sh, "plate/studio_toolbox/v001"))
+            self.assertEqual(len(ng.frame_files(out["n2"])), 3)
+        # The plates are untouched and no working folder is left behind.
+        self.assertEqual(sorted(os.listdir(os.path.join(root, "SHOWA/sq01/sh010/plate"))),
+                         ["studio_toolbox", "v001", "v002"])
+
+    def test_a_shot_with_nothing_published_is_refused_with_the_reason(self):
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, _ = self._script("upscale")
+        with self.assertRaises(stk.TrackerError):
+            ng.run_script(RunApp(root), s, cfg=cfg,
+                          shot=stk.shot_context("SHOWA", "sq01", "sh010", "comp"))
+
+    def test_a_file_chosen_by_hand_stands_but_the_shot_still_owns_the_output(self):
+        root = storage(versions=(1, 2))
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, _ = self._script("upscale")
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        v1 = os.path.join(root, "SHOWA/sq01/sh010/plate/v001")
+        ng.the(s, "input").update(shot=ctx, path=v1, manual=True)
+        app = RunApp(root)
+        ok, out = self._run(s, app, cfg=cfg)
+        self.assertEqual(app.launched[0][1], v1)                # not swapped for v002
+        self.assertIn("/sh010/plate/studio_toolbox/v001", out["n2"])
+        # Not manual: the latest publish is looked up at run time.
+        ng.the(s, "input").pop("manual")
+        app = RunApp(root)
+        self._run(s, app, cfg=cfg)
+        self.assertTrue(app.launched[0][1].endswith("v002"))
+
+    def test_fix_frames_uses_a_shots_saved_markers_and_scans_the_rest(self):
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, (fix,) = self._script("fixframes")
+        a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        b = stk.shot_context("SHOWA", "sq01", "sh020", "plate")
+        marks = [{"kind": "held", "first": 1, "last": 1}]
+        folder = stk.work_file(cfg, a, fix, "fixframes")
+        ng.save_ff_work(folder, marks, 3)
+        self.assertTrue(ng.has_work(folder))
+        self.assertEqual(ng.load_ff_work(folder), marks)
+        app = RunApp(root)
+        ok, _out = self._run(s, app, shot=a, cfg=cfg)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(app.fixed, [marks])                    # the saved ones, no scan
+        self.assertEqual(app.launched, [])
+        self.assertTrue(any("saved markers" in m for m in app.logs))
+        app = RunApp(root)
+        self._run(s, app, shot=b, cfg=cfg)                      # no work file
+        self.assertEqual([k for k, _c in app.launched], ["fixframes"])   # the module's own scan
+        self.assertEqual(app.fixed, [])
+        # Markers all cleared by hand = "nothing here is a fault": pass through.
+        ng.save_ff_work(folder, [], 3)
+        app = RunApp(root)
+        ok, out = self._run(s, app, shot=a, cfg=cfg)
+        self.assertTrue(ok)
+        self.assertEqual((app.fixed, app.launched), ([], []))
+
+    def test_paint_renders_a_shots_saved_strokes_and_passes_others_through(self):
+        import numpy as np
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, (paint,) = self._script("smudge")
+        a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        b = stk.shot_context("SHOWA", "sq01", "sh020", "plate")
+        img = np.random.default_rng(1).random((4, 6, 3)).astype(np.float32)
+        mask = np.ones((4, 6), np.float32)
+        edits = {1: (img, mask), 2: (None, mask)}
+        folder = stk.work_file(cfg, a, paint, "paint")
+        ng.save_paint_work(folder, edits, 3)
+        back = ng.load_paint_work(folder)
+        self.assertEqual(sorted(back), [1])                     # only painted frames
+        np.testing.assert_array_equal(back[1][0], img)          # exactly, not 8-bit
+        np.testing.assert_array_equal(back[1][1], mask)
+        self.assertEqual(ng.paint_signature(back), ng.paint_signature(edits))
+        img2 = img.copy(); img2[0, 0, 0] += 0.5                 # painted in place
+        self.assertNotEqual(ng.paint_signature({1: (img2, mask)}),
+                            ng.paint_signature(edits))
+        app = RunApp(root)
+        ok, out = self._run(s, app, shot=a, cfg=cfg)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(app.painted, [[1]])
+        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+                         "painted")
+        app = RunApp(root)
+        ok, out = self._run(s, app, shot=b, cfg=cfg)            # nothing saved for sh020
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(app.painted, [])
+        self.assertTrue(any("pass through" in m for m in app.logs))
+        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+                         "sh020:v1:1")                          # the plate, as it was
+        self.assertEqual(ng.SHOT_SPECIFIC, {"smudge": "paint", "fixframes": "fixframes"})
+
+    def test_output_is_registered_in_shotgrid_only_when_asked(self):
+        import unittest.mock as um
+        root = storage(versions=(1, 2))
+        sg = FakeSG(root)
+        cfg = dict(stk.DEFAULTS, storage=root, sg_url="https://x", sg_script="s",
+                   sg_key="k", map_from="/mnt/projects", map_to=root)
+        s, _ = self._script("upscale")
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        real = stk.backend
+        with um.patch.object(stk, "backend", lambda c=None, connection=None: real(c, sg)):
+            app = RunApp(root)
+            ok, _o = self._run(s, app, shot=dict(ctx), cfg=cfg)
+            self.assertTrue(ok, app.logs)
+            self.assertEqual(sg.created, [])                    # off by default
+            app = RunApp(root)
+            ok, out = self._run(s, app, shot=dict(ctx), cfg=dict(cfg, sg_publish=True))
+            self.assertTrue(ok, app.logs)
+        self.assertEqual([c["type"] for c in sg.created], ["Version", "PublishedFile"])
+        self.assertEqual(sg.created[0]["code"], "sh010_StudioToolbox_v002")
+        self.assertTrue(any("published to ShotGrid" in m for m in app.logs))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

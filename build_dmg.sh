@@ -86,6 +86,8 @@ cp "$TOOLBOX" "$APP/Contents/Resources/ai_toolbox.py"
 # The node graph that replaces the tab bar on this branch: ai_toolbox.py
 # picks it up simply by finding it beside itself.
 cp "$DIR/node_graph.py" "$APP/Contents/Resources/node_graph.py"
+# Shots, shared storage and ShotGrid for the node graph.
+cp "$DIR/shot_tracker.py" "$APP/Contents/Resources/shot_tracker.py"
 # The one-time Python setup the launcher offers when it finds no
 # usable Python (and the DMG's "Set Up Python.command" runs).
 cp "$DIR/tools/setup_python.sh" "$APP/Contents/Resources/setup_python.sh"
