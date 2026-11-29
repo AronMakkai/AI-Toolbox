@@ -1007,7 +1007,7 @@ def _landed(app, out, skipped=False):
 
 NODE_H, PORT_R = 40, 6
 NODE_W_MAX = 150           # a node is this wide, or narrower when crowded
-BLOCK_W = 150              # the Input and Output blocks at either end
+BLOCK_W = 132              # the Input and Output blocks at either end
 ROW_GAP, TOP = 12, 12
 STRIP_MIN_H = 92
 
@@ -1031,6 +1031,8 @@ class NodeGraphUI:
         self.status = {}                 # node id -> run status
         self.log_lines = []
         self._drag = None
+        self._content_h = STRIP_MIN_H    # height the graph needs
+        self._docked = None              # tab the strip is placed in
         self._geo = {}                   # node id -> (x, y, w, h)
         self._loaded_preview = {}        # module -> path previewed
         self._outputs = {}               # node id -> last run's output
@@ -1042,11 +1044,16 @@ class NodeGraphUI:
     def _build(self):
         app, at = self.app, self.at
         BG, G, W, BD = at.BG, at.G, at.W, at.BD
+        # The strip is ONE widget, but it does not span the window: it
+        # sits over the viewer column of whichever tab is showing, so
+        # the parameter column keeps the full height of the window.
+        # Every tab's right pane gets a holder (an empty frame of the
+        # strip's height) and a sash under it; the strip is place()d
+        # into the showing tab's holder (dock()). See _make_holders.
         self.frame = tk.Frame(app, bg=BG)
-        self.frame.pack(fill="x", after=app.bar)
         app.bar.pack_forget()
         top = tk.Frame(self.frame, bg=BG)
-        top.pack(fill="x")
+        top.pack(fill="x", side="top")
 
         def link(parent, text, cmd, side="left", fg=G):
             b = tk.Label(parent, text=text, font=at.FSM, bg=BG, fg=fg,
@@ -1060,30 +1067,29 @@ class NodeGraphUI:
         link(top, "+ Branch ▾", self._branch_menu, fg=W)
         self.run_btn = link(top, "▶ Run script", lambda e: self.run(),
                             fg="#66CC66")
-        link(top, "Save script", lambda e: self.save())
-        link(top, "Save as…", lambda e: self.save(ask=True))
-        link(top, "Load script", lambda e: self.load())
+        link(top, "Save", lambda e: self.save())
+        link(top, "Save as\u2026", lambda e: self.save(ask=True))
+        link(top, "Load", lambda e: self.load())
         link(top, "New", lambda e: self.new())
         link(top, "Log", lambda e: self.show_log())
         self.name_lbl = tk.Label(top, text="", font=at.FM, bg=BG, fg=G,
                                  padx=10)
         self.name_lbl.pack(side="left")
         # The modules that are not steps in a chain stay one click away.
-        for text, key in (("SAM 3", "sam"), ("Paint Studio", "smudge"),
-                          ("Setup & Install", "setup")):
+        for text, key in (("SAM 3", "sam"), ("Paint", "smudge"),
+                          ("Setup", "setup")):
             link(top, text, lambda e, k=key: self.show_tool(k), side="right")
         link(top, "Project ▾", self._project_menu, side="right")
-        self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_MIN_H,
-                            highlightthickness=0, bd=0)
-        self.cv.pack(fill="x")
-        tk.Frame(self.frame, bg=BD, height=1).pack(fill="x")
         self.status_lbl = tk.Label(
             self.frame, font=at.FSM, bg=BG, fg=G, anchor="w", padx=10,
-            text="Click a node to edit its settings below.  + Node adds "
-                 "after the selected node, + Branch starts a row under "
-                 "it.  Right-click a node for more.")
-        self.status_lbl.pack(fill="x")
-        tk.Frame(self.frame, bg=BD, height=1).pack(fill="x")
+            text="Click a node to edit its settings on the left.  + Node "
+                 "adds after the selected node, + Branch starts a row "
+                 "under it.  Right-click a node for more.")
+        self.status_lbl.pack(fill="x", side="bottom")
+        tk.Frame(self.frame, bg=BD, height=1).pack(fill="x", side="bottom")
+        self.cv = tk.Canvas(self.frame, bg="#0D0D0D", height=STRIP_MIN_H,
+                            highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True, side="top")
         cv = self.cv
         cv.bind("<Button-1>", self._press)
         cv.bind("<B1-Motion>", self._motion)
@@ -1094,6 +1100,99 @@ class NodeGraphUI:
         cv.bind("<Delete>", lambda e: self.delete_selected())
         cv.bind("<BackSpace>", lambda e: self.delete_selected())
         cv.bind("<Configure>", lambda e: self.redraw())
+        cv.bind("<MouseWheel>", self._wheel)
+        self._make_holders()
+        # Follow the tabs: whatever shows a tab re-docks the strip.
+        orig_show = app.show
+
+        def show(key):
+            orig_show(key)
+            self.dock(key)
+        app.show = show
+
+    # ── docking over the viewer column ───────────────────────────────
+    CHROME_H = 56            # toolbar + status line around the canvas
+    MIN_H, SASH_H = 96, 10
+
+    def _make_holders(self):
+        """In every tab, at the top of its right (viewer) pane: a holder
+        the strip is placed into, and a sash under it to drag -- the
+        same grey bar with a dotted grip the other panels have. A tab
+        whose right pane cannot take them (not laid out with pack) gets
+        them across its top instead."""
+        app = self.app
+        self._holders, self.height, self._manual_h = {}, 0, False
+        for key, tab in app.tabs.items():
+            host, before = tab, None
+            try:
+                pw = [c for c in tab.winfo_children()
+                      if isinstance(c, tk.PanedWindow)][0]
+                rf = app.nametowidget(pw.panes()[1])
+                if not rf.grid_slaves():
+                    host = rf
+            except Exception:
+                pass
+            packed = host.pack_slaves()
+            before = packed[0] if packed else None
+            holder = tk.Frame(host, bg="#0D0D0D", height=self.MIN_H)
+            holder.pack_propagate(False)
+            sash = tk.Frame(host, bg="#1C1C1C", height=self.SASH_H,
+                            cursor="sb_v_double_arrow")
+            sash.pack_propagate(False)
+            grip = tk.Label(sash, text="\u00b7\u00b7\u00b7",
+                            font=("Helvetica Neue", 7), bg="#2A2A2A",
+                            fg="#666666", cursor="sb_v_double_arrow")
+            grip.place(relx=0.5, y=0, anchor="n", width=28, height=self.SASH_H)
+            kw = {"before": before} if before is not None else {}
+            holder.pack(side="top", fill="x", **kw)
+            sash.pack(side="top", fill="x", after=holder)
+            for w in (sash, grip):
+                w.bind("<Button-1>", self._sash_press)
+                w.bind("<B1-Motion>", self._sash_drag)
+                w.bind("<Double-Button-1>", lambda e: self.set_height(None))
+                w.bind("<Enter>", lambda e, g=grip: g.configure(bg="#383838", fg="#AAAAAA"))
+                w.bind("<Leave>", lambda e, g=grip: g.configure(bg="#2A2A2A", fg="#666666"))
+            self._holders[key] = holder
+
+    def dock(self, key=None):
+        """Put the strip over the viewer column of tab `key`."""
+        key = key or self._docked
+        holder = self._holders.get(key)
+        if holder is None:
+            return
+        self._docked = key
+        self.frame.place(in_=holder, x=0, y=0, relwidth=1, relheight=1)
+        self.frame.lift()
+        self.app.after(30, self.redraw)
+
+    def set_height(self, h, manual=True):
+        """The strip's height in every tab. None = fit the graph again
+        (also what a double-click on the sash does). A height set by
+        hand stays until then; otherwise the strip follows the graph."""
+        self._manual_h = manual and h is not None
+        if h is None:
+            h = self._content_h + self.CHROME_H
+        top = max(self.MIN_H, self.app.winfo_height() - 260)
+        h = int(max(self.MIN_H, min(h, top)))
+        if h != self.height:
+            self.height = h
+            for holder in self._holders.values():
+                holder.configure(height=h)
+        return h
+
+    def _sash_press(self, e):
+        self._sash_y0, self._sash_h0 = e.y_root, self.height
+
+    def _sash_drag(self, e):
+        self.set_height(self._sash_h0 + (e.y_root - self._sash_y0))
+        self.redraw()
+
+    def _wheel(self, e):
+        """Scroll the rows when the strip is shorter than the graph."""
+        if self._content_h <= self.cv.winfo_height():
+            return
+        d = e.delta
+        self.cv.yview_scroll(int(-d / 120) or (-1 if d > 0 else 1), "units")
 
     def _default_graph(self):
         s = self.script
@@ -1105,11 +1204,17 @@ class NodeGraphUI:
         """node id -> (x, y, w, h) for the current canvas width."""
         s, cv = self.script, self.cv
         lay = layout(s)
-        W = max(cv.winfo_width(), 700)
+        W = max(cv.winfo_width(), 560)
         rows = lay["rows"]
         H = max(STRIP_MIN_H, TOP + rows * (NODE_H + ROW_GAP) + 8)
-        if int(cv.cget("height")) != H:
-            cv.configure(height=H)
+        self._content_h = H
+        if not self._manual_h:
+            self.set_height(H + self.CHROME_H, manual=False)   # fit the graph, until dragged
+        # Taller than the strip was dragged to: the rows scroll.
+        cv.configure(scrollregion=(0, 0, W, H))
+        if H <= cv.winfo_height():
+            cv.yview_moveto(0)
+            H = max(H, cv.winfo_height())
         mid = max(lay["cols"] - 2, 0)             # columns between the blocks
         left, right = 10 + BLOCK_W + 14, W - 10 - BLOCK_W - 14
         slot = (right - left) / mid if mid else 0
@@ -1197,7 +1302,7 @@ class NodeGraphUI:
         cv.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline,
                             width=2 if (nid == self.sel or stt) else 1)
         title = _LABEL[t].upper() if block else _LABEL[t]
-        if not block and w < 120:
+        if not block and w < 140:
             title = {"fixframes": "Fix Frames", "upstudio": "Upscale",
                      "detail": "Detail", "upscale": "Expansion",
                      "organic": "Lens", "merge": "Merge",
@@ -1216,13 +1321,14 @@ class NodeGraphUI:
             sub = run or (os.path.basename(str(p).rstrip(os.sep)) if p
                           else (n.get("name") or OUT_NAME) + "_v##")
         elif t == "merge":
-            sub = run or ("layer: " + str(n.get("layer") or "layer"))
+            sub = run or (("layer: " if w >= 140 else "")
+                          + str(n.get("layer") or "layer"))
         else:
             sub = run or ("configured" if n.get("settings") else "click to set up")
             if n.get("keep_input") and t in INPUT_LAYER and w >= 120 \
                     and nid in self._on_stream:
                 sub += "  +layer"
-        room = max(6, (w - 16) // 7)
+        room = max(6, int((w - 14) / 6.4))
         if len(sub) > room:
             sub = sub[:max(2, room - 5)] + "…" + sub[-4:]
         cv.create_text(x + 10, ty + 15, anchor="w", text=sub, font=at.FSM,
@@ -1626,8 +1732,8 @@ class NodeGraphUI:
                 n["settings"] = collect_settings(self.app, module)
             self.app.show(module)
             self._preview(n, module)
-            self.say(f"{_LABEL[n['type']]} — its settings are below and "
-                     "belong to this node.")
+            self.say(f"{_LABEL[n['type']]} \u2014 its settings are on the left "
+                     "and belong to this node.")
         elif n["type"] == "merge":
             self.say(f"EXR Merge — the branch wired in from below becomes "
                      f"the layer “{n.get('layer')}” of the stream "
@@ -1645,6 +1751,7 @@ class NodeGraphUI:
         self.stash()
         self.sel = None
         self.app.show(key)
+        self.say("Click a node to go back to its settings.")
         self.redraw()
 
     def _upstream_path(self, nid):
