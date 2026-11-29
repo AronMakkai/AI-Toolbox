@@ -548,5 +548,75 @@ class TestOutputNode(unittest.TestCase):
         self.assertEqual(ng.frame_number("noframe.exr", 4), 5)
 
 
+class TestModelHoldsUnderAnyEdit(unittest.TestCase):
+    """What a random-edit fuzz of the script model turned up."""
+
+    def test_a_deleted_output_wire_stays_deleted_after_save_and_load(self):
+        import tempfile
+        s = ng.new_script("t")
+        a = ng.insert_after(s, "n1", "upscale")
+        out = ng.the(s, "output")["id"]
+        ng.disconnect(s, a["id"], out)
+        p = os.path.join(tempfile.mkdtemp(), "t.stscript")
+        ng.write_script(s, p)
+        back = ng.read_script(p)
+        self.assertIsNone(ng.source_of(back, out))
+        self.assertTrue(ng.check(back, tempfile.gettempdir()))  # and Run says so
+        # A script from before there was an Output still gets one, wired.
+        old = {"kind": s["kind"], "version": 1, "name": "old",
+               "nodes": [{"id": "n1", "type": "input"},
+                         {"id": "n2", "type": "upscale"}], "edges": [["n1", "n2"]]}
+        ng.normalise(old)
+        self.assertEqual(ng.source_of(old, ng.the(old, "output")["id"]), "n2")
+
+    def test_nothing_goes_after_the_output_or_duplicates_the_blocks(self):
+        s = ng.new_script("t")
+        out = ng.the(s, "output")["id"]
+        for fn, args in ((ng.insert_after, (s, out, "upscale")),
+                         (ng.branch_from, (s, out, "upscale")),
+                         (ng.insert_after, (s, "n1", "output")),
+                         (ng.branch_from, (s, "n1", "input")),
+                         (ng.merge_back, (s, out, "x")),
+                         (ng.merge_back, (s, "n1", "x"))):
+            with self.assertRaises(ValueError):
+                fn(*args)
+        self.assertEqual(len(s["nodes"]), 2)
+
+    def test_merge_on_a_cut_off_stream_cannot_make_a_loop(self):
+        s = ng.new_script("t")
+        a = ng.insert_after(s, "n1", "upscale")
+        b = ng.insert_after(s, a["id"], "detail")
+        c = ng.insert_after(s, b["id"], "organic")
+        ng.disconnect(s, "n1", a["id"])            # a -> b -> c is an island now
+        lay = ng.layout(s)["row"]
+        self.assertEqual(len({lay[a["id"]], lay[b["id"]], lay[c["id"]]}), 1)
+        with self.assertRaises(ValueError):
+            ng.merge_back(s, c["id"], "x")
+        for e in s["edges"]:
+            self.assertFalse(ng.is_upstream(s, e[1], e[0]), e)
+
+    def test_an_island_is_laid_out_from_its_first_node(self):
+        # The island's head comes AFTER its tail in the node list.
+        s = ng.new_script("t")
+        tail = ng.add_node(s, "detail")
+        head = ng.add_node(s, "upscale")
+        s["edges"].append([head["id"], tail["id"]])
+        lay = ng.layout(s)
+        self.assertEqual(lay["row"][head["id"]], lay["row"][tail["id"]])
+        self.assertLess(lay["col"][head["id"]], lay["col"][tail["id"]])
+
+    def test_sam3_and_paint_are_nodes_marked_as_one_shots_work(self):
+        self.assertIn("sam", ng.ADDABLE)
+        self.assertEqual(ng._MODULE["sam"], "sam")
+        self.assertEqual(ng.SHOT_ONLY, ("smudge", "sam"))
+        self.assertTrue(set(ng.SHOT_ONLY) <= set(ng.SHOT_SPECIFIC))
+        src = open(ng.__file__, encoding="utf-8").read()
+        self.assertNotIn('("SAM 3", "sam"), ("Paint", "smudge")', src)  # no toolbar links
+        s = ng.new_script("t")
+        ng.the(s, "input")["path"] = "/a/shot.mov"
+        n = ng.insert_after(s, "n1", "sam")        # a movie is converted first
+        self.assertEqual(ng.node(s, ng.source_of(s, n["id"]))["type"], "exr")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

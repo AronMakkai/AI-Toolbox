@@ -226,6 +226,10 @@ class RunApp:
         self.ff_input, self.ff_faults, self.fixed = None, [], []
         self.sm_frames, self.sm_edits, self._sm_running = [], {}, False
         self.painted = []
+        self.sam_frames, self.sam_objects, self.sam_active_obj = [], [], 0
+        self.sam_ran, self._sam_busy = [], False
+        self.sam_text_var = type("V", (), {"v": "", "get": lambda s: s.v,
+                                           "set": lambda s, x: setattr(s, "v", x)})()
 
     def after(self, _ms, fn=None):
         self.pending.append(fn)
@@ -290,6 +294,22 @@ class RunApp:
                     "painted", self.sm_folder)
         self._sm_running = True
         self.pending.append(lambda: setattr(self, "_sm_running", False))
+
+    # SAM 3
+    def _sam_load_folder(self, d):
+        self.sam_folder, self.sam_frames = d, sorted(os.listdir(d))
+
+    def _sam_is_running(self):
+        return self._sam_busy
+
+    def _sam_run(self):
+        self.sam_ran.append((self.sam_text_var.get(),
+                             [(o.get("name"), list(o["points"]), o.get("bbox"))
+                              for o in self.sam_objects]))
+        self._write(os.path.join(self._adw_output_root(self.sam_folder), "SAM_EXR"),
+                    "matte", self.sam_folder)
+        self._sam_busy = True
+        self.pending.append(lambda: setattr(self, "_sam_busy", False))
 
     def _pipeline_newest(self, root, prefix):
         d = os.path.join(root, prefix + "_v01")
@@ -424,7 +444,55 @@ class TestShotsThroughAScript(unittest.TestCase):
         self.assertTrue(any("pass through" in m for m in app.logs))
         self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
                          "sh020:v1:1")                          # the plate, as it was
-        self.assertEqual(ng.SHOT_SPECIFIC, {"smudge": "paint", "fixframes": "fixframes"})
+        self.assertEqual(ng.SHOT_SPECIFIC, {"smudge": "paint", "fixframes": "fixframes",
+                                            "sam": "sam"})
+
+    def test_sam3_runs_a_shots_saved_prompts_and_passes_others_through(self):
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s, (sam,) = self._script("sam")
+        self.assertNotIn("points", json.dumps(s))               # never in the script
+        a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        b = stk.shot_context("SHOWA", "sq01", "sh020", "plate")
+        objs = [{"name": "Car", "points": [(10.0, 20.0, 1), (5.0, 6.0, 0)],
+                 "bbox": (1.0, 2.0, 30.0, 40.0), "text_prompt": "car",
+                 "threshold": 0.4, "_preview_orig": object()},
+                {"name": "Sky", "points": [], "bbox": None, "text_prompt": "sky"}]
+        folder = stk.work_file(cfg, a, sam, "sam")
+        ng.save_sam_work(folder, objs, active=0, frame=2, n_frames=3)
+        self.assertTrue(ng.has_work(folder))
+        back = ng.load_sam_work(folder)
+        self.assertEqual((back["active"], back["frame"]), (0, 2))
+        self.assertEqual(back["objects"][0]["points"], [(10.0, 20.0, 1), (5.0, 6.0, 0)])
+        self.assertEqual(back["objects"][0]["bbox"], (1.0, 2.0, 30.0, 40.0))
+        self.assertNotIn("_preview_orig", back["objects"][0])   # cached images stay out
+        self.assertEqual(ng.sam_signature(back["objects"], 0, 2),
+                         ng.sam_signature(objs, 0, 2))
+        self.assertNotEqual(ng.sam_signature(back["objects"], 0, 1),
+                            ng.sam_signature(objs, 0, 2))
+        app = RunApp(root)
+        ok, out = self._run(s, app, shot=a, cfg=cfg)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(len(app.sam_ran), 1)
+        self.assertEqual(app.sam_ran[0][0], "car")              # the active object's text
+        self.assertEqual(app.sam_ran[0][1][0],
+                         ("Car", [(10.0, 20.0, 1), (5.0, 6.0, 0)], (1.0, 2.0, 30.0, 40.0)))
+        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+                         "matte")
+        app = RunApp(root)                                      # nothing saved for sh020
+        ok, out = self._run(s, app, shot=b, cfg=cfg)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(app.sam_ran, [])
+        self.assertTrue(any("pass through" in m for m in app.logs))
+        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+                         "sh020:v1:1")
+        # A text prompt is the node's own setting: it works on any shot.
+        app = RunApp(root)
+        app.sam_text_var.set("person")
+        ok, out = self._run(s, app, shot=b, cfg=cfg)
+        self.assertTrue(ok, app.logs)
+        self.assertEqual([r[0] for r in app.sam_ran], ["person"])
+        self.assertEqual(ng.SHOT_ONLY, ("smudge", "sam"))
 
     def test_output_is_registered_in_shotgrid_only_when_asked(self):
         import unittest.mock as um

@@ -57,6 +57,7 @@ NODE_TYPES = (
     ("detail",    "Detail Studio",      "detail"),
     ("upscale",   "Expansion Studio",   "upscale"),
     ("organic",   "Lens Studio",        "organic"),
+    ("sam",       "SAM 3",              "sam"),
     ("smudge",    "Paint Studio",       "smudge"),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
@@ -94,7 +95,18 @@ INPUT_LAYER_DEFAULT_ON = ("organic",)
 # picked up again whenever the script runs on that shot. A shot with no
 # work file runs automatically: Fix Missing Frames scans for itself,
 # Paint Studio passes the frames on untouched.
-SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes"}
+SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes", "sam": "sam"}
+# Of those, the ones that are ONLY hand work -- nothing to do on a shot
+# nobody has worked on. They are drawn red, so it is plain on sight
+# that the node is about one shot. (Fix Missing Frames scans by itself
+# and only its hand-cleared markers are per shot, so it is not red.)
+SHOT_ONLY = ("smudge", "sam")
+COL_SHOT = "#E0584F"          # red text / outline of a shot-only node
+COL_SHOT_FILL = "#2A1414"
+SHOT_NOTE = "this shot only"
+# Settings of a module the Batch engine does not know: its tk.Variable
+# prefixes, so the node carries them like any other node's.
+EXTRA_PREFIXES = {"sam": ("sam",)}
 
 COL_MOV = "#D04545"      # red: a movie stream
 COL_EXR = "#C6A455"      # gold, as the Amazon MGM Studios logo: an image-sequence stream
@@ -202,7 +214,8 @@ def remove_node(script, nid):
             # same place in the list: the order of a node's wires is
             # what decides which one stays on its row.
             if _port(e) == "in" and src:
-                edges.extend([src, o[1]] + list(o[2:]) for o in outs)
+                edges.extend([src, o[1]] + list(o[2:]) for o in outs
+                             if o[1] != nid)
             continue
         edges.append(e)
     script["edges"] = edges
@@ -270,6 +283,11 @@ def connect(script, a, b, port="in"):
 def insert_after(script, after_id, ntype, **extra):
     """A new node on the stream right after `after_id`: it takes over
     that node's main-stream target (the next node along its row)."""
+    if node(script, after_id) is None \
+            or node(script, after_id)["type"] == "output":
+        raise ValueError("Nothing can be added after the Output.")
+    if ntype in ("input", "output"):
+        raise ValueError("There is one Input and one Output.")
     nxt = main_target_of(script, after_id)
     n = add_node(script, ntype, **extra)
     if nxt:
@@ -288,6 +306,11 @@ def insert_after(script, after_id, ntype, **extra):
 def branch_from(script, from_id, ntype, **extra):
     """A new node fed by `from_id` beside whatever it already feeds:
     the start of a branch, drawn on a row of its own underneath."""
+    if node(script, from_id) is None \
+            or node(script, from_id)["type"] == "output":
+        raise ValueError("Nothing can branch from the Output.")
+    if ntype in ("input", "output"):
+        raise ValueError("There is one Input and one Output.")
     n = add_node(script, ntype, **extra)
     script["edges"].append([from_id, n["id"]])
     enforce_converters(script)
@@ -298,6 +321,9 @@ def merge_back(script, branch_end, layer="layer"):
     """Bring a branch back: an EXR Merge goes onto the stream the
     branch left -- at the end of that stream, just before whatever it
     reaches last -- with the branch on its layer input."""
+    be = node(script, branch_end)
+    if be is None or be["type"] in ("input", "output"):
+        raise ValueError("That is not a node on a branch.")
     row = layout(script)["row"]
     # The stream the branch left: walk up the branch to where the row changes.
     cur = branch_end
@@ -314,6 +340,10 @@ def merge_back(script, branch_end, layer="layer"):
                 or row[nxt] != row[parent]:
             break
         tail = nxt
+    nxt = main_target_of(script, tail)
+    if nxt and is_upstream(script, nxt, branch_end):
+        # The merge would sit above the very node it takes its layer from.
+        raise ValueError("That node is on the stream itself, not on a branch.")
     m = insert_after(script, tail, "merge", layer=clean_layer(layer))
     script["edges"].append([branch_end, m["id"], "layer"])
     return m
@@ -396,11 +426,16 @@ def layout(script):
                 walk(t, r2)
     if inp:
         walk(inp["id"], 0)
-    for n in script["nodes"]:              # islands: a row each, at the bottom
-        if n["id"] not in row:
+    # Islands (streams cut off from the Input): a row each, at the
+    # bottom, each started from its own first node -- started part-way
+    # along, a stream would be split over two rows.
+    heads = [n["id"] for n in script["nodes"]
+             if source_of(script, n["id"]) is None]
+    for nid in heads + [n["id"] for n in script["nodes"]]:
+        if nid not in row:
             r2 = next_row[0]
             next_row[0] += 1
-            walk(n["id"], r2)
+            walk(nid, r2)
     if out:
         others = [c for i, c in col.items() if i != out["id"]]
         col[out["id"]] = max(others + [0]) + 1
@@ -468,8 +503,10 @@ def normalise(script):
         if n["type"] == "merge":
             n["layer"] = clean_layer(n.get("layer"))
     out = the(script, "output")
-    if source_of(script, out["id"]) is None:
-        # Join the Output to the end of the Input's stream.
+    if source_of(script, out["id"]) is None and script.get("version", 1) < 2:
+        # An older script had no fixed Output: join the new one to the
+        # end of the Input's stream. (A version-2 script whose Output
+        # is unwired was saved that way, and is left that way.)
         tail = the(script, "input")["id"]
         seen = set()
         while main_target_of(script, tail) and tail not in seen:
@@ -689,7 +726,8 @@ def collect_settings(app, module):
     """One module's settings as the tab holds them now -- the same
     {"vars": ..., "state": ...} a Batch preset stores per module."""
     v = {}
-    for pre in app._pipeline_prefixes(module):
+    for pre in tuple(app._pipeline_prefixes(module)) \
+            + EXTRA_PREFIXES.get(module, ()):
         v.update(app._project_collect_vars(pre))
     d = {"vars": v}
     st = app._pipeline_state_collect(module)
@@ -788,10 +826,101 @@ def load_paint_work(folder):
     return out
 
 
+def sam_objects_clean(objects):
+    """SAM 3's objects as plain data: the clicks, box, text prompt and
+    matte settings of each, without the preview images the tab caches
+    on them (keys starting with "_")."""
+    out = []
+    for o in objects or []:
+        d = {k: v for k, v in o.items() if not str(k).startswith("_")}
+        d["points"] = [[float(x), float(y), int(l)] for x, y, l in o.get("points") or []]
+        d["bbox"] = [float(v) for v in o["bbox"]] if o.get("bbox") else None
+        out.append(d)
+    return out
+
+
+def sam_has_prompts(objects):
+    """True when anything was placed or typed for any object."""
+    return any(o.get("points") or o.get("bbox")
+               or str(o.get("text_prompt") or "").strip() for o in objects or [])
+
+
+def sam_signature(objects, active=0, frame=0):
+    return json.dumps([sam_objects_clean(objects), int(active or 0),
+                       int(frame or 0)], sort_keys=True, default=str)
+
+
+def save_sam_work(folder, objects, active=0, frame=0, n_frames=None):
+    """SAM 3's prompts as a shot's work file: every object's include /
+    exclude clicks, box, text prompt and matte settings, and the frame
+    they were placed on (tracking starts there)."""
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "sam.json"), "w", encoding="utf-8") as fh:
+        json.dump({"kind": "sam", "frames": n_frames, "frame": int(frame or 0),
+                   "active": int(active or 0),
+                   "objects": sam_objects_clean(objects)}, fh, indent=1)
+    return folder
+
+
+def load_sam_work(folder):
+    """{"objects", "active", "frame"} from a work file, or None."""
+    try:
+        with open(os.path.join(folder, "sam.json"), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        return None
+    objs = [dict(o) for o in d.get("objects") or []]
+    if not objs:
+        return None
+    for o in objs:
+        o["points"] = [tuple(p) for p in o.get("points") or []]
+        o["bbox"] = tuple(o["bbox"]) if o.get("bbox") else None
+    return {"objects": objs,
+            "active": min(max(0, int(d.get("active") or 0)), len(objs) - 1),
+            "frame": max(0, int(d.get("frame") or 0))}
+
+
+def apply_sam_work(app, work, show=False):
+    """Saved prompts into the SAM 3 tab: the objects, the active one's
+    sliders and text (the tab reads those from its controls when it
+    runs, not from the object), and the frame the prompts belong to."""
+    app.sam_objects = work["objects"]
+    app.sam_active_obj = work["active"]
+    obj = app.sam_objects[app.sam_active_obj]
+    for key, var_name, default in getattr(app, "_SAM_OBJ_VARS", ()):
+        var = getattr(app, var_name, None)
+        if var is not None:
+            try:
+                var.set(obj.get(key, default))
+            except Exception:
+                pass
+    for var_name, key, default in (("sam_text_var", "text_prompt", ""),
+                                   ("sam_track_var", "frame_link", True)):
+        var = getattr(app, var_name, None)
+        if var is not None:
+            var.set(obj.get(key, default))
+    frames = getattr(app, "sam_frames", None) or []
+    cb = getattr(app, "sam_frame_cb", None)
+    idx = min(work.get("frame", 0), max(0, len(frames) - 1))
+    if cb is not None and frames:
+        try:
+            cb.current(idx)
+            if show:
+                app._sam_load_frame(os.path.join(app.sam_folder, frames[idx]))
+        except Exception:
+            pass
+    if show:
+        for fn in ("_sam_rebuild_tabs", "_sam_redraw"):
+            try:
+                getattr(app, fn)()
+            except Exception:
+                pass
+
+
 def has_work(folder):
-    return bool(folder) and (
-        os.path.isfile(os.path.join(folder, "markers.json"))
-        or os.path.isfile(os.path.join(folder, "paint.json")))
+    return bool(folder) and any(
+        os.path.isfile(os.path.join(folder, f))
+        for f in ("markers.json", "paint.json", "sam.json"))
 
 
 def run_script(app, script, input_override=None, on_log=None, on_done=None,
@@ -1078,7 +1207,71 @@ def _start_hand_work(app, st, n, cur):
         st["busy"] = lambda: getattr(app, "_sm_running", False)
         st["result"] = lambda: app._pipeline_newest(root, "ADW-Paint")
         return "wait"
+    if n["type"] == "sam":
+        work = load_sam_work(folder) if folder else None
+        text = ""
+        try:
+            text = app.sam_text_var.get().strip()
+        except Exception:
+            pass
+        if not work and not text:
+            app._pipeline_log("\u2500\u2500 SAM 3: no prompts saved for this "
+                              "shot \u2014 frames pass through")
+            return "skip"
+        app._pipeline_log(
+            f"\u2500\u2500 SAM 3: {os.path.basename(cur)} \u2014 "
+            + (f"this shot's saved prompts ({len(work['objects'])} object(s))"
+               if work else f"the node's text prompt \u201c{text}\u201d"))
+        app._sam_load_folder(cur)
+        if not getattr(app, "sam_frames", None):
+            raise RuntimeError("did not accept the input")
+        if work:
+            apply_sam_work(app, work)
+        else:
+            # No hand work on this shot: one object, found by the text.
+            try:
+                d = dict(getattr(app, "_obj_defaults", {}))
+                app.sam_objects = [dict(d, points=[], bbox=None, name="Object 1",
+                                        color="#CC4444", text_prompt=text)]
+                app.sam_active_obj = 0
+            except Exception:
+                pass
+        import time
+        t0 = time.time() - 2
+        root = app._adw_output_root(cur)
+        app._sam_run()
+        if not sam_is_running(app):
+            raise RuntimeError("did not start")
+
+        def result():
+            # SAM 3 writes ADW/SAM_EXR (not versioned): only frames this
+            # run wrote count.
+            for name in ("SAM_EXR", "SAM_MOV", "SAM"):
+                d = os.path.join(root, name)
+                try:
+                    fresh = [f for f in frame_files(d)
+                             if os.path.getmtime(os.path.join(d, f)) >= t0]
+                except Exception:
+                    fresh = []
+                if fresh:
+                    return d
+            return None
+        st["busy"] = lambda: sam_is_running(app)
+        st["result"] = result
+        return "wait"
     return None
+
+
+def sam_is_running(app):
+    """SAM 3 keeps no running flag: its Run button reads CANCEL RENDER
+    for as long as a run is going."""
+    fn = getattr(app, "_sam_is_running", None)
+    if fn is not None:
+        return bool(fn())
+    try:
+        return "CANCEL" in str(app.sam_btn.cget("text")).upper()
+    except Exception:
+        return False
 
 
 def _next(app):
@@ -1226,6 +1419,7 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "upscale": ("Expansion", "Studio"),
              "organic": ("Lens", "Studio"),
              "smudge": ("Paint", "Studio"),
+             "sam": ("SAM 3", "Masks"),
              "merge": ("EXR", "Merge")}
 
 
@@ -1297,9 +1491,8 @@ class NodeGraphUI:
                                  padx=10)
         self.name_lbl.pack(side="left")
         # The modules that are not steps in a chain stay one click away.
-        for text, key in (("SAM 3", "sam"), ("Paint", "smudge"),
-                          ("Setup", "setup")):
-            link(top, text, lambda e, k=key: self.show_tool(k), side="right")
+        # (SAM 3 and Paint Studio are nodes, added like any other.)
+        link(top, "Setup", lambda e: self.show_tool("setup"), side="right")
         link(top, "Project ▾", self._project_menu, side="right")
         self.status_lbl = tk.Label(
             self.frame, font=at.FSM, bg=BG, fg=G, anchor="w", padx=10,
@@ -1533,11 +1726,16 @@ class NodeGraphUI:
         stt = self.status.get(nid)
         outline = {"running": "#DDAA44", "done": "#4A8A4A",
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
+        shot_only = t in SHOT_ONLY
+        if shot_only and stt is None:
+            outline = "#8A3030"
         if nid == self.sel and stt is None:
-            outline = "#C04040"
+            outline = "#FF6A5E" if shot_only else "#C04040"
         block = t in ("input", "output")
         fill = {"input": "#16202A", "output": "#1F2A16",
-                "merge": "#2A2416"}.get(t, "#1E1E1E")
+                "merge": "#2A2416"}.get(t, COL_SHOT_FILL if shot_only
+                                        else "#1E1E1E")
+        name_fg = COL_SHOT if shot_only else at.W
         cv.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline,
                             width=2 if (nid == self.sel or stt) else 1)
         if block:
@@ -1550,9 +1748,9 @@ class NodeGraphUI:
             if w < 84 and t == "fixframes":
                 l1 = "Fix"                      # crowded: "Fix" / "Frames"
             cv.create_text(x + 9, y + 13, anchor="w", text=l1, font=at.FSM,
-                           fill=at.W)
+                           fill=name_fg)
             cv.create_text(x + 9, y + 28, anchor="w", text=l2, font=at.FSM,
-                           fill=at.W)
+                           fill=name_fg)
             sub_y = y + 47
         run = {"running": "running…", "done": "done",
                "skipped": "skipped", "failed": "failed"}.get(stt)
@@ -1580,7 +1778,8 @@ class NodeGraphUI:
         elif t == "merge":
             sub = run or str(n.get("layer") or "layer")
         else:
-            sub = run or ("ready" if n.get("settings") else "set up")
+            sub = run or (("this shot" if w >= 84 else "shot") if shot_only else
+                          "ready" if n.get("settings") else "set up")
             if run is None and n.get("settings") and n.get("keep_input") \
                     and t in INPUT_LAYER and nid in self._on_stream:
                 sub = "+layer"          # ready, and hands its input on
@@ -1588,7 +1787,7 @@ class NodeGraphUI:
         if len(sub) > room:
             sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
         cv.create_text(x + 9, sub_y, anchor="w", text=sub, font=at.FSM,
-                       fill=at.G)
+                       fill="#B06A64" if (shot_only and not block) else at.G)
         if t != "input":
             ix, iy = self._port_in(nid)
             src = source_of(self.script, nid)
@@ -1712,10 +1911,21 @@ class NodeGraphUI:
         elif n["type"] == "merge":
             self.name_layer(n["id"])
 
+    @staticmethod
+    def _menu_type(menu, t, prefix, command):
+        """One node type in a menu; a shot-only one in red, and saying
+        so (macOS draws its menus in one colour)."""
+        if t in SHOT_ONLY:
+            menu.add_command(label=f"{prefix}{_LABEL[t]}  \u2014  {SHOT_NOTE}",
+                             command=command, foreground=COL_SHOT,
+                             activeforeground="#FF8A80")
+        else:
+            menu.add_command(label=prefix + _LABEL[t], command=command)
+
     def _type_menu(self, e, cmd, prefix="", dy=0):
         m = tk.Menu(self.app, tearoff=0)
         for t in ADDABLE:
-            m.add_command(label=prefix + _LABEL[t], command=lambda t=t: cmd(t))
+            self._menu_type(m, t, prefix, lambda t=t: cmd(t))
         try:
             m.tk_popup(e.x_root, e.y_root + dy)
         finally:
@@ -1784,13 +1994,13 @@ class NodeGraphUI:
             if t != "output":
                 sub = tk.Menu(m, tearoff=0)
                 for a in ADDABLE:
-                    sub.add_command(label=_LABEL[a],
-                                    command=lambda a=a: self.add(a, after=nid))
+                    self._menu_type(sub, a, "",
+                                    lambda a=a: self.add(a, after=nid))
                 m.add_cascade(label="Add after this", menu=sub)
                 sub2 = tk.Menu(m, tearoff=0)
                 for a in ADDABLE:
-                    sub2.add_command(label=_LABEL[a],
-                                     command=lambda a=a: self.branch(nid, a))
+                    self._menu_type(sub2, a, "",
+                                    lambda a=a: self.branch(nid, a))
                 m.add_cascade(label="Branch from here (new row)", menu=sub2)
             if t not in ("input", "output"):
                 if self._is_branch_end(nid):
@@ -1806,8 +2016,7 @@ class NodeGraphUI:
                           command=lambda: self.delete_edge(ed))
         else:
             for a in ADDABLE:
-                m.add_command(label="Add " + _LABEL[a],
-                              command=lambda a=a: self.add(a))
+                self._menu_type(m, a, "Add ", lambda a=a: self.add(a))
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
@@ -2108,7 +2317,8 @@ class NodeGraphUI:
                   "upstudio": "_ups_accept", "detail": "_det_accept",
                   "upscale": "_usc_accept",
                   "organic": "_organic_load_folder",
-                  "smudge": "_smudge_load_folder"}[module]
+                  "smudge": "_smudge_load_folder",
+                  "sam": "_sam_load_folder"}[module]
         try:
             getattr(app, accept)(p)
             self._loaded_preview[module] = p
@@ -2720,6 +2930,29 @@ class NodeGraphUI:
                 return None
             return (f"paint on {len(edits)} frame(s)", edits,
                     paint_signature(edits))
+        if t == "sam":
+            try:
+                app._sam_sync_active_obj()
+                cur = app.sam_objects[app.sam_active_obj]
+                cur["text_prompt"] = app.sam_text_var.get()
+                cur["frame_link"] = app.sam_track_var.get()
+            except Exception:
+                pass
+            objs = getattr(app, "sam_objects", None) or []
+            # A text prompt alone is the node's setting (it works on any
+            # shot); clicks and boxes are this shot's.
+            if not any(o.get("points") or o.get("bbox") for o in objs):
+                return None
+            try:
+                frame = max(0, app.sam_frame_cb.current())
+            except Exception:
+                frame = 0
+            payload = {"objects": sam_objects_clean(objs),
+                       "active": getattr(app, "sam_active_obj", 0),
+                       "frame": frame}
+            n_obj = sum(1 for o in objs if o.get("points") or o.get("bbox"))
+            return (f"SAM 3 prompts for {n_obj} object(s)", payload,
+                    sam_signature(objs, payload["active"], frame))
         return None
 
     def _offer_work_save(self):
@@ -2815,6 +3048,10 @@ class NodeGraphUI:
         try:
             if n["type"] == "fixframes":
                 save_ff_work(folder, payload, len(getattr(self.app, "ff_names", []) or []))
+            elif n["type"] == "sam":
+                save_sam_work(folder, payload["objects"], payload["active"],
+                              payload["frame"],
+                              len(getattr(self.app, "sam_frames", []) or []))
             else:
                 save_paint_work(folder, payload,
                                 len(getattr(self.app, "sm_frames", []) or []))
@@ -2829,6 +3066,14 @@ class NodeGraphUI:
         app = self.app
         folder = self.work_folder(n)
         if not has_work(folder):
+            if n["type"] == "sam" and getattr(app, "sam_objects", None):
+                # Another shot's clicks must not ride along onto this one.
+                for o in app.sam_objects:
+                    o["points"], o["bbox"] = [], None
+                try:
+                    app._sam_redraw()
+                except Exception:
+                    pass
             return
         try:
             if n["type"] == "fixframes" and getattr(app, "ff_input", None):
@@ -2850,7 +3095,13 @@ class NodeGraphUI:
                     app._smudge_show_frame(getattr(app, "sm_idx", 0))
                 except Exception:
                     pass
-            self.say(f"{_LABEL[n['type']]} — this shot's saved work is "
+            elif n["type"] == "sam" and getattr(app, "sam_frames", None):
+                work = load_sam_work(folder)
+                if work:
+                    apply_sam_work(app, work, show=True)
+                    self._work_sig[n["id"]] = sam_signature(
+                        work["objects"], work["active"], work["frame"])
+            self.say(f"{_LABEL[n['type']]} \u2014 this shot's saved work is "
                      "loaded. Changes are saved back when you leave the node.")
         except Exception as ex:
             self.say(f"Could not load this shot's work file: {ex}", err=True)
