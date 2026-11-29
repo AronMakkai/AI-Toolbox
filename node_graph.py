@@ -1046,22 +1046,48 @@ class NodeGraphUI:
         self.status_lbl.configure(text=text, fg="#FF6666" if err else self.at.G)
 
     def add(self, ntype, x=None, y=None):
-        """A new node: where asked, else to the right of the last one,
-        and wired to the selected node when that makes a chain."""
+        """A new node. Dropped where asked (right-click on the canvas),
+        it is left unwired. From "+ Node" it joins the chain: it goes
+        in just before the Output -- taking the Output's place, which
+        moves one slot right -- wired after the selected node, or after
+        whatever fed the Output."""
         s = self.script
-        if x is None:
-            x = max([n["x"] for n in s["nodes"]] or [30 - NODE_STEP]) + NODE_STEP
-            y = 50
-        else:
-            x, y = x - NODE_W // 2, y - NODE_H // 2
-        n = add_node(s, ntype, max(4, x),
-                     max(4, min(STRIP_H - NODE_H - 4, y)))
-        if ntype != "input" and self.sel and node(s, self.sel) \
-                and not targets_of(s, self.sel):
-            try:
-                self.connect(self.sel, n["id"], quiet=True)
-            except Exception:
-                pass
+        if x is not None:
+            n = add_node(s, ntype, max(4, x - NODE_W // 2),
+                         max(4, min(STRIP_H - NODE_H - 4, y - NODE_H // 2)))
+            self.redraw()
+            return n
+        outs = [o for o in s["nodes"] if o["type"] == "output"]
+        out = max(outs, key=lambda o: o["x"]) if outs else None
+        if ntype in ("input", "output") or out is None:
+            nx = max([m["x"] for m in s["nodes"]] or [30 - NODE_STEP]) + NODE_STEP
+            ny = 50 if ntype != "input" or not s["nodes"] else \
+                min(STRIP_H - NODE_H - 4, max(m["y"] for m in s["nodes"]) + NODE_H + 12)
+            if ntype == "input" and s["nodes"]:
+                nx = 30
+            n = add_node(s, ntype, nx, ny)
+            self.redraw()
+            return n
+        src = source_of(s, out["id"])
+        sel = node(s, self.sel) if self.sel else None
+        if sel and sel["type"] != "output" and \
+                not [t for t in targets_of(s, sel["id"]) if t != out["id"]]:
+            src = sel["id"]
+        if src is None:
+            ins = [m for m in s["nodes"] if m["type"] == "input"]
+            src = ins[0]["id"] if len(ins) == 1 else None
+        n = add_node(s, ntype, out["x"], out["y"])
+        out["x"] += NODE_STEP
+        try:
+            # Output first: a MOV -> EXR dropped in by the second wire
+            # then pushes the new node AND the Output along together.
+            feeds_out = source_of(s, out["id"])
+            if feeds_out is None or feeds_out == src:
+                connect(s, n["id"], out["id"])
+            if src:
+                connect(s, src, n["id"])
+        except ValueError:
+            pass
         self.redraw()
         return n
 
