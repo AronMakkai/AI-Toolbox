@@ -1198,10 +1198,11 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     import shot_tracker
     if app._pipeline_state is not None:
         raise RuntimeError("Something is already running.")
-    cfg = cfg or shot_tracker.load_config()
     inp = the(script, "input")
     if shot is None and inp is not None and not input_override:
         shot = inp.get("shot")
+    # (the show's own shared settings, when the shot names its show)
+    cfg = cfg or shot_tracker.load_config(project=(shot or {}).get("project"))
     own = inp is not None and shot is inp.get("shot")
     if shot and not input_override and not (own and inp.get("manual")
                                             and inp.get("path")):
@@ -3223,7 +3224,8 @@ class NodeGraphUI:
 
     def cfg(self):
         import shot_tracker
-        return shot_tracker.load_config()
+        return shot_tracker.load_config(
+            project=(self.shot() or {}).get("project"))
 
     def shot(self):
         """The shot the Input is pointed at, or None."""
@@ -3255,6 +3257,8 @@ class NodeGraphUI:
         ("Shared storage", None, None),
         ("Storage folder", "storage",
          "The mount everything lives under on this Mac, e.g. /Volumes/projects"),
+        ("Show settings", "show_settings",
+         "A show's shared settings folder. Uses {storage} {project}"),
         ("Output folder", "output_template",
          "A script's result. Uses {storage} {project} {sequence} {shot} {task} {version}"),
         ("Work-file folder", "work_template",
@@ -3323,6 +3327,7 @@ class NodeGraphUI:
     # changed there, until the Amazon MGM logo at the top of the window
     # has been clicked UNLOCK_CLICKS times (for this session).
     LOCKED_FIELDS = ("sg_key",)
+    _setup_imported = {}
     UNLOCK_CLICKS = 10
     _sg_unlocked = False
 
@@ -3356,18 +3361,27 @@ class NodeGraphUI:
         import time
         now = time.time()
         # ten clicks in a row: a pause of more than 2 s starts over
-        if self._unlock_clicks and now - self._unlock_clicks[-1] > 2.0:
+        if self._unlock_clicks and now - self._unlock_clicks[-1] > 3.0:
             self._unlock_clicks = []
         self._unlock_clicks.append(now)
         if len(self._unlock_clicks) < self.UNLOCK_CLICKS or self._sg_unlocked:
             return
         self._sg_unlocked = True
         self._unlock_clicks = []
-        self.say("ShotGrid key unlocked for this session \u2014 it is in "
-                 "Setup \u2192 Shots settings.")
+        self.say("ShotGrid key unlocked for this session.")
+        # Straight to it: the settings window, with the key's row in it.
         if self._setup_win is not None and self._setup_win.winfo_exists():
             self._setup_win.destroy()
-            self.open_shots_setup()
+        w = self.open_shots_setup()
+        try:
+            w.lift()
+            w.focus_force()
+            self._setup_entries["sg_key"].focus_set()
+            self._setup_msg.configure(
+                text="The Script key can be edited now (until the app is "
+                     "closed). Save to keep a change.", fg="#DDAA44")
+        except Exception:
+            pass
 
     def open_shots_setup(self):
         """The settings window: shared storage, templates, ShotGrid."""
@@ -3379,12 +3393,13 @@ class NodeGraphUI:
         self._setup_win = w
         w.title("Shots \u2014 shared storage & ShotGrid")
         w.configure(bg=at.S)
-        w.geometry("640x800")
+        w.geometry("720x880")
         w.transient(app)
         c = tk.Frame(w, bg=at.S)
         c.pack(fill="both", expand=True, padx=16, pady=12)
         cfg = shot_tracker.load_config()
-        self._setup_vars = {}
+        self._setup_vars, self._setup_entries = {}, {}
+        self._setup_imported = {}
         for label, key, tip in self.SETUP_FIELDS:
             if key is None:
                 tk.Label(c, text=label, font=at.FM, bg=at.S, fg=at.W,
@@ -3398,11 +3413,12 @@ class NodeGraphUI:
                      anchor="w").pack(side="left")
             v = tk.StringVar(value=str(cfg.get(key) or ""))
             self._setup_vars[key] = v
-            tk.Entry(row, textvariable=v, font=at.FSM, bg=at.S2, fg=at.W,
-                     insertbackground=at.W, relief="flat",
-                     highlightthickness=1, highlightbackground=at.BD,
-                     show="\u2022" if key in ("sg_key", "sg_password") else ""
-                     ).pack(side="left", fill="x", expand=True)
+            ent = tk.Entry(row, textvariable=v, font=at.FSM, bg=at.S2, fg=at.W,
+                           insertbackground=at.W, relief="flat",
+                           highlightthickness=1, highlightbackground=at.BD,
+                           show="\u2022" if key in ("sg_key", "sg_password") else "")
+            ent.pack(side="left", fill="x", expand=True)
+            self._setup_entries[key] = ent
             if key == "storage":
                 app._mkbtn(row, "Browse\u2026", lambda v=v: v.set(
                     filedialog.askdirectory(title="Shared storage folder",
@@ -3426,14 +3442,115 @@ class NodeGraphUI:
         app._mkbtn(br, "Install library", self.setup_install_sg
                    ).pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Close", w.destroy).pack(side="left")
+        br2 = tk.Frame(c, bg=at.S)
+        br2.pack(fill="x", pady=(6, 0))
+        app._mkbtn(br2, "Import\u2026", self.setup_import).pack(
+            side="left", padx=(0, 4))
+        app._mkbtn(br2, "Export\u2026", self.setup_export).pack(
+            side="left", padx=(0, 4))
+        app._mkbtn(br2, "Save for the show",
+                   self.setup_export_show).pack(side="left")
+        self._setup_show = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
+                                    anchor="w", justify="left", wraplength=680)
+        self._setup_show.pack(fill="x", pady=(8, 0))
         self._setup_msg = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
-                                   anchor="w", justify="left", wraplength=560)
-        self._setup_msg.pack(fill="x", pady=(8, 0))
+                                   anchor="w", justify="left", wraplength=680)
+        self._setup_msg.pack(fill="x", pady=(4, 0))
+        self._setup_show_refresh()
         return w
+
+    # ── shared settings: the show's file, import, export ─────────────
+    def _setup_show_refresh(self):
+        import shot_tracker
+        try:
+            cfg = self.setup_values()
+            p = shot_tracker.show_settings_file(cfg)
+            if not p:
+                text, fg = ("Show settings: set the Storage folder and the "
+                            "Default project to share settings per show."), self.at.G
+            elif os.path.isfile(p):
+                text, fg = (f"Show settings in use: {p}"), "#66CC66"
+            else:
+                text, fg = (f"Show settings: none yet at {p}"), self.at.G
+            self._setup_show.configure(text=text, fg=fg)
+        except Exception:
+            pass
+
+    def setup_import(self, path=None):
+        """Fill the window from a settings file (not saved until Save)."""
+        import shot_tracker
+        from tkinter import filedialog
+        cfg = self.setup_values()
+        show = shot_tracker.show_settings_file(cfg)
+        path = path or filedialog.askopenfilename(
+            title="Import Studio Toolbox settings", parent=self._setup_win,
+            initialdir=os.path.dirname(show) if show and os.path.isdir(
+                os.path.dirname(show)) else None,
+            filetypes=[("Settings", "*.json"), ("All files", "*")])
+        if not path:
+            return
+        try:
+            d = shot_tracker.read_settings(path)
+        except Exception as ex:
+            return self._setup_msg.configure(
+                text=f"Could not read {os.path.basename(path)}: {ex}",
+                fg="#FF6666")
+        n = 0
+        for k, v in d.items():
+            if k == "sg_publish":
+                self._setup_publish.set(bool(v))
+                n += 1
+            elif k in self._setup_vars:
+                self._setup_vars[k].set(str(v or ""))
+                n += 1
+            elif k in self.LOCKED_FIELDS and v:
+                self._setup_imported[k] = v       # kept out of sight
+                n += 1
+        self._setup_msg.configure(
+            text=f"Imported {n} setting(s) from {path} \u2014 Save to keep them.",
+            fg="#DDAA44")
+        self._setup_show_refresh()
+
+    def setup_export(self, path=None):
+        """The settings as shown, as a file to hand to someone else."""
+        import shot_tracker
+        from tkinter import filedialog
+        cfg = self.setup_values()
+        path = path or filedialog.asksaveasfilename(
+            title="Export Studio Toolbox settings", parent=self._setup_win,
+            defaultextension=".json", initialfile=shot_tracker.SHOW_FILE,
+            filetypes=[("Settings", "*.json")])
+        if not path:
+            return
+        try:
+            shot_tracker.export_settings(cfg, path, secrets=self._sg_unlocked)
+        except Exception as ex:
+            return self._setup_msg.configure(text=f"Could not export: {ex}",
+                                             fg="#FF6666")
+        self._setup_msg.configure(
+            text=f"Exported to {path}"
+                 + (" \u2014 with the ShotGrid key." if self._sg_unlocked and
+                    cfg.get("sg_key") else " \u2014 without the ShotGrid key."),
+            fg="#66CC66")
+        self._setup_show_refresh()
+        return path
+
+    def setup_export_show(self):
+        """Write the show's shared file, where every artist's app reads
+        it by default."""
+        import shot_tracker
+        p = shot_tracker.show_settings_file(self.setup_values())
+        if not p:
+            return self._setup_msg.configure(
+                text="Set the Storage folder and the Default project first: "
+                     "they say where the show's Settings folder is.",
+                fg="#FF6666")
+        return self.setup_export(p)
 
     def setup_values(self):
         import shot_tracker
         cfg = shot_tracker.load_config()
+        cfg.update(self._setup_imported)
         for k, v in self._setup_vars.items():
             cfg[k] = v.get().strip()
         cfg["sg_publish"] = bool(self._setup_publish.get())

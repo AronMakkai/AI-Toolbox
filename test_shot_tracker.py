@@ -552,12 +552,15 @@ class TestStudioKey(unittest.TestCase):
             UNLOCK_CLICKS, _sg_unlocked, _unlock_clicks, _setup_win = 10, False, [], None
             said = []
             def say(self, m, **k): self.said.append(m)
+            opened = 0
+            def open_shots_setup(self): type(self).opened += 1   # the pop-up
         u = U()
         for _ in range(9):
             ng.NodeGraphUI._logo_click(u)
         self.assertFalse(u._sg_unlocked)
         ng.NodeGraphUI._logo_click(u)
         self.assertTrue(u._sg_unlocked)
+        self.assertEqual(U.opened, 1)                            # straight to the window
         u2 = U(); u2._unlock_clicks = []
         import time
         for i in range(12):                                      # slow clicks never add up
@@ -565,6 +568,84 @@ class TestStudioKey(unittest.TestCase):
                 u2._unlock_clicks[-1] = time.time() - 3
             ng.NodeGraphUI._logo_click(u2)
         self.assertFalse(u2._sg_unlocked)
+
+
+class TestShowSettings(unittest.TestCase):
+    """A show keeps the settings its artists share in <show>/Settings."""
+
+    def _env(self):
+        tmp = tempfile.mkdtemp()
+        storage = os.path.join(tmp, "projects")
+        os.makedirs(os.path.join(storage, "SHOWA"))
+        user = os.path.join(tmp, "user.json")
+        with open(user, "w") as fh:
+            json.dump({"storage": storage, "sg_project": "SHOWA"}, fh)
+        return tmp, storage, user
+
+    def test_the_shows_file_is_the_default_and_the_users_own_wins(self):
+        tmp, storage, user = self._env()
+        cfg = stk.load_config(user, site={})
+        show = stk.show_settings_file(cfg)
+        self.assertEqual(show, os.path.join(storage, "SHOWA", "Settings",
+                                            stk.SHOW_FILE))
+        self.assertEqual(cfg["output_template"], stk.DEFAULTS["output_template"])
+        # A supervisor sets the show up and exports it to the show's folder.
+        sup = dict(cfg, sg_url="https://studio.example", sg_script="toolbox",
+                   sg_key="K", sg_login="me", sg_password="pw",
+                   output_template="{storage}/{project}/{shot}/out/v{version:03d}",
+                   sg_publish=True)
+        stk.export_settings(sup, show, secrets=False)
+        d = json.load(open(show))
+        self.assertEqual(d["kind"], stk.SETTINGS_KIND)
+        for k in ("sg_key", "sg_login", "sg_password"):
+            self.assertNotIn(k, d["settings"])                   # nobody's secrets
+        # Every artist's app now reads it, with nothing set by hand.
+        cfg = stk.load_config(user, site={})
+        self.assertEqual(cfg["sg_url"], "https://studio.example")
+        self.assertEqual(cfg["output_template"],
+                         "{storage}/{project}/{shot}/out/v{version:03d}")
+        self.assertTrue(cfg["sg_publish"])
+        self.assertEqual(cfg["storage"], storage)                # this Mac's own
+        # Saving on the artist's Mac does not freeze the show's values...
+        stk.save_config(cfg, user, site={})
+        self.assertEqual(json.load(open(user))["sg_url"], "")
+        sup["sg_url"] = "https://new.example"
+        stk.export_settings(sup, show)
+        self.assertEqual(stk.load_config(user, site={})["sg_url"], "https://new.example")
+        # ...but what the artist sets on purpose wins on that Mac.
+        cfg = stk.load_config(user, site={})
+        cfg["sg_publish_type"] = "Plate"
+        cfg["sg_url"] = "https://mine.example"
+        stk.save_config(cfg, user, site={})
+        got = stk.load_config(user, site={})
+        self.assertEqual((got["sg_url"], got["sg_publish_type"]),
+                         ("https://mine.example", "Plate"))
+        # Another show has its own (none here): back to the defaults.
+        other = stk.load_config(user, site={}, project="SHOWB")
+        self.assertEqual(other["output_template"], stk.DEFAULTS["output_template"])
+
+    def test_export_with_the_key_only_when_unlocked_and_import_reads_both_shapes(self):
+        tmp, storage, user = self._env()
+        cfg = dict(stk.load_config(user, site={}), sg_key="K", sg_url="u")
+        p = stk.export_settings(cfg, os.path.join(tmp, "x", "s.json"), secrets=True)
+        self.assertEqual(stk.read_settings(p)["sg_key"], "K")
+        self.assertEqual(stk.read_settings(p)["storage"], storage)
+        flat = os.path.join(tmp, "flat.json")                    # a bare dict works too
+        with open(flat, "w") as fh:
+            json.dump({"sg_url": "v", "nonsense": 1}, fh)
+        self.assertEqual(stk.read_settings(flat), {"sg_url": "v"})
+        with open(flat, "w") as fh:
+            json.dump({"nonsense": 1}, fh)
+        with self.assertRaises(ValueError):
+            stk.read_settings(flat)
+        # A show file cannot move a machine's storage or carry a login.
+        show = stk.show_settings_file(cfg)
+        os.makedirs(os.path.dirname(show))
+        with open(show, "w") as fh:
+            json.dump({"storage": "/elsewhere", "sg_login": "x", "sg_url": "s"}, fh)
+        got = stk.load_config(user, site={})
+        self.assertEqual((got["storage"], got["sg_login"], got["sg_url"]),
+                         (storage, "", "s"))
 
 
 if __name__ == "__main__":

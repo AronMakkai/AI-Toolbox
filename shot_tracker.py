@@ -33,6 +33,8 @@ CONFIG_PATH = os.path.expanduser("~/.ai_toolbox/tracker.json")
 DEFAULTS = {
     # Shared storage
     "storage": "",                # the mount everything lives under on THIS machine
+    "show_settings":              # where a show keeps the settings its artists share
+        "{storage}/{project}/Settings",
     "map_from": "",               # a path prefix as ShotGrid records it ...
     "map_to": "",                 # ... and what it is on this machine
     "output_template":
@@ -78,29 +80,127 @@ def load_site(path=None):
         return {}
 
 
-def load_config(path=None, site=None):
-    cfg = dict(DEFAULTS)
-    site = load_site() if site is None else site
-    cfg.update(site)
+# A show's shared settings: one file in the show's Settings folder on
+# shared storage. Every artist's app reads it by default, so the
+# templates, the ShotGrid site and the path mapping are set once per
+# show. What is this machine's or this person's own never comes from it.
+SHOW_FILE = "studio_toolbox_settings.json"
+LOCAL_ONLY = ("storage", "show_settings", "sg_login", "sg_password")
+SETTINGS_KIND = "studio-toolbox-settings"
+
+
+def show_settings_file(cfg, project=None):
+    """The show's settings file for `project` (default: the default
+    project), or None when storage or the project is not known."""
+    project = project or cfg.get("sg_project")
+    storage = cfg.get("storage")
+    if not (project and storage):
+        return None
+    folder = cfg.get("show_settings") or DEFAULTS["show_settings"]
+    folder = folder.replace("{storage}", str(storage).rstrip("/\\")) \
+                   .replace("{project}", str(project))
+    return os.path.join(folder, SHOW_FILE)
+
+
+def read_settings(path):
+    """A settings file (exported, or a show's) as {key: value} of the
+    keys this app knows. Raises ValueError for a file that is not one."""
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict):
+        raise ValueError("not a settings file")
+    d = d.get("settings") if isinstance(d.get("settings"), dict) else d
+    out = {k: v for k, v in d.items() if k in DEFAULTS}
+    if not out:
+        raise ValueError("no Studio Toolbox settings in this file")
+    return out
+
+
+def export_settings(cfg, path, secrets=False):
+    """The settings as a file to share: everything but this machine's
+    and this person's own (a personal login never; the ShotGrid script
+    key only when `secrets`)."""
+    import time
+    out = {k: cfg.get(k, v) for k, v in DEFAULTS.items()
+           if k not in ("sg_login", "sg_password")}
+    if not secrets:
+        out.pop("sg_key", None)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"kind": SETTINGS_KIND, "version": 1,
+                   "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+                   "settings": out}, fh, indent=1)
+    return path
+
+
+def load_show(cfg, project=None):
+    """The show's shared settings, {} when there is no file."""
+    p = show_settings_file(cfg, project)
+    if not p:
+        return {}
+    try:
+        return {k: v for k, v in read_settings(p).items()
+                if k not in LOCAL_ONLY}
+    except Exception:
+        return {}
+
+
+def _read_local(path=None):
     try:
         with open(path or CONFIG_PATH, encoding="utf-8") as fh:
             d = json.load(fh)
-        if isinstance(d, dict):
-            cfg.update({k: v for k, v in d.items() if k in DEFAULTS
-                        and not (k in site and v in ("", None))})
+        return {k: v for k, v in d.items() if k in DEFAULTS} \
+            if isinstance(d, dict) else {}
     except Exception:
-        pass
+        return {}
+
+
+def _local_counts(k, v, site, show):
+    """Does this value in the user's own file override what is shared?
+    Blank does not, and neither does a value that is only the built-in
+    default written out by an earlier save."""
+    if v in ("", None):
+        return not (k in site or k in show or DEFAULTS.get(k))
+    if k in show and v == DEFAULTS.get(k):
+        return False
+    return True
+
+
+def load_config(path=None, site=None, project=None, show=None):
+    """The settings in force: built-in defaults, then the studio's file
+    beside the app, then the show's shared file, then what this user
+    set on this machine."""
+    site = load_site() if site is None else site
+    local = _read_local(path)
+    cfg = dict(DEFAULTS)
+    cfg.update(site)
+    if show is None:
+        first = dict(cfg)
+        first.update({k: v for k, v in local.items() if v not in ("", None)})
+        show = load_show(first, project)
+    cfg.update(show)
+    cfg.update({k: v for k, v in local.items()
+                if _local_counts(k, v, site, show)})
     return cfg
 
 
-def save_config(cfg, path=None, site=None):
+def save_config(cfg, path=None, site=None, show=None):
+    """This user's own file. A value that only repeats the show's is
+    left blank, so a later change to the show's file still reaches this
+    machine; a studio or show secret is never copied in."""
     path = path or CONFIG_PATH
     site = load_site() if site is None else site
+    show = load_show(cfg) if show is None else show
     os.makedirs(os.path.dirname(path), exist_ok=True)
     out = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}
     for k in SECRET_KEYS:
-        if site.get(k) and out.get(k) == site[k]:
+        if (site.get(k) and out.get(k) == site[k]) \
+                or (show.get(k) and out.get(k) == show[k]):
             out[k] = ""               # the studio's key stays in one place
+    for k, v in show.items():
+        # (not the project: it is what says which show's file to read)
+        if isinstance(v, str) and out.get(k) == v and k != "sg_project":
+            out[k] = ""
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=1)
     try:
