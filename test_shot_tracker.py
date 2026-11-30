@@ -648,5 +648,47 @@ class TestShowSettings(unittest.TestCase):
                          (storage, "", "s"))
 
 
+class TestShotMode(unittest.TestCase):
+    """Without Shot Mode nothing that belongs to one shot is used."""
+
+    def test_a_run_with_shot_mode_off_leaves_the_shots_hand_work_alone(self):
+        root = storage()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        s = ng.new_script("t")
+        sam = ng.insert_after(s, "n1", "sam")["id"]
+        pnt = ng.insert_after(s, sam, "smudge")["id"]
+        ng.save_sam_work(stk.work_file(cfg, a, sam, "sam"),
+                         [{"name": "Car", "points": [(1.0, 2.0, 1)], "bbox": None}])
+        import numpy as np
+        ng.save_paint_work(stk.work_file(cfg, a, pnt, "paint"),
+                           {0: np.ones((2, 2, 3), np.float32)})
+        done = {}
+
+        def run(app):
+            ng.run_script(app, s, shot=a, cfg=cfg,
+                          on_done=lambda ok, out: done.update(ok=ok, out=out))
+            app.drain()
+            return done["ok"]
+        app = RunApp(root)
+        app._ng_shot_mode = False                 # the window, Shot Mode off
+        self.assertTrue(run(app), app.logs)
+        self.assertEqual((app.sam_ran, app.painted), ([], []))
+        app = RunApp(root)
+        app._ng_shot_mode = True
+        self.assertTrue(run(app), app.logs)
+        self.assertEqual((len(app.sam_ran), len(app.painted)), (1, 1))
+        app = RunApp(root)                        # pipeline.py --shot: no window
+        self.assertTrue(run(app), app.logs)
+        self.assertEqual(len(app.sam_ran), 1)
+
+    def test_shot_mode_is_off_by_default_and_hides_paint(self):
+        self.assertFalse(ng.NodeGraphUI.shot_mode)
+        self.assertEqual(ng.NodeGraphUI.HIDDEN_WITHOUT_SHOT, ("smudge",))
+        for name in ("_make_shot_tile", "toggle_shot_mode", "_shot_widgets",
+                     "_shot_script_dir", "_shot_locked"):
+            self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

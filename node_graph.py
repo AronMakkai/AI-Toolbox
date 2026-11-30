@@ -1443,6 +1443,8 @@ def _start_hand_work(app, st, n, cur):
     already decided what is and is not a fault on this shot).
     Paint Studio: saved strokes are rendered; with none, nothing is."""
     folder = _work_folder(st, n)
+    if not getattr(app, "_ng_shot_mode", True):
+        folder = None        # Shot Mode off (the window): no shot's hand work
     apply_settings(app, _MODULE[n["type"]], n.get("settings"))
     if n["type"] == "fixframes":
         faults = load_ff_work(folder) if folder else None
@@ -1824,11 +1826,13 @@ class NodeGraphUI:
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
         self._bind_unlock()
+        self._make_shot_tile()
         self._make_block_tab()
         self._make_holders()
         self._lock_inputs()
         self._hide_colour_rows()
         self._drop_empty_input_cards()
+        self._shot_widgets()
         # Follow the tabs: whatever shows a tab re-docks the strip.
         orig_show = app.show
 
@@ -1840,6 +1844,10 @@ class NodeGraphUI:
         orig_clear = app._ff_clear_markers
 
         def clear(lo, hi, what=""):
+            if not self.shot_mode:
+                self.say("Clearing markers is work on one shot: turn on "
+                         "Shot Mode (top right) first.", err=True)
+                return 0
             n = orig_clear(lo, hi, what)
             if n:
                 self._ff_edited = True
@@ -1969,10 +1977,11 @@ class NodeGraphUI:
             if self.tracker_ready():
                 pairs = [("Choose shot\u2026", self.pick_shot)]
                 if sh:
-                    pairs += [("Read latest publish again",
-                               lambda: self.set_shot(n["shot"])),
-                              ("Forget the shot", lambda: self.set_node(
-                                  nid, shot=None, manual=None, publish=None))]
+                    pairs += [("Re-read publish",
+                               lambda: self.set_shot(n["shot"]))]
+                if sh and not self.shot_mode:
+                    pairs += [("Forget the shot", lambda: self.set_node(
+                        nid, shot=None, manual=None, publish=None))]
                 buttons(c, *pairs)
             else:
                 line(c, "Shots come from shared storage or ShotGrid / Flow: "
@@ -1993,8 +2002,12 @@ class NodeGraphUI:
                          "#FF6666")
             else:
                 line(c, "Nothing chosen yet.")
-            buttons(c, ("Movie\u2026", lambda: self.choose_input(movie=True)),
-                    ("Frame folder\u2026", lambda: self.choose_input(movie=False)))
+            if self.shot_mode and sh:
+                line(c, "Shot Mode: the input is this shot's latest publish.")
+            else:
+                buttons(c, ("Movie\u2026", lambda: self.choose_input(movie=True)),
+                        ("Frame folder\u2026",
+                         lambda: self.choose_input(movie=False)))
             c = app._card(body, "Colour")
             choose(c, "Input colour", list(app.CS_IN_CHOICES),
                    n.get("colour") or app.CS_AUTO,
@@ -2027,9 +2040,12 @@ class NodeGraphUI:
             else:
                 line(c, f"{n.get('name') or OUT_NAME}_v## beside the input, "
                         "next version.", at.W)
-            buttons(c, ("Choose folder\u2026", self.choose_output),
-                    ("Use the shot's folder" if shot_out else "Use the default",
-                     lambda: self.set_node(nid, path=None)))
+            if self.shot_mode and shot_out:
+                line(c, "Shot Mode: the output is this shot's.")
+            else:
+                buttons(c, ("Choose folder\u2026", self.choose_output),
+                        ("Use the shot's folder" if shot_out else "Use the default",
+                         lambda: self.set_node(nid, path=None)))
             c = app._card(body, "File name")
             line(c, "Files are written NAME.####.exr (Return to apply).")
 
@@ -2237,6 +2253,7 @@ class NodeGraphUI:
     # ── drawing ──────────────────────────────────────────────────────
     def redraw(self):
         cv, s = self.cv, self.script
+        self._shot_tile_draw()
         self._place()
         out = the(s, "output")
         # The nodes whose input can ride to the Output as a layer: the
@@ -2269,7 +2286,9 @@ class NodeGraphUI:
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
         cached = (not block_type(t)) and nid in self._cache \
             and self.cache_good(nid)
-        shot_only = t in SHOT_ONLY
+        shot_only = t in SHOT_ONLY and (self.shot_mode
+                                        or t in self.HIDDEN_WITHOUT_SHOT)
+        asleep = t in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode
         if shot_only and stt is None:
             outline = "#8A3030"
         if nid == self.sel and stt is None:
@@ -2323,7 +2342,8 @@ class NodeGraphUI:
         elif t == "merge":
             sub = run or str(n.get("layer") or "layer")
         else:
-            sub = run or (("this shot" if w >= 84 else "shot") if shot_only else
+            sub = run or ("Shot Mode" if asleep else
+                          ("this shot" if w >= 84 else "shot") if shot_only else
                           "ready" if n.get("settings") else "set up")
             if run is None and n.get("settings") and n.get("keep_input") \
                     and t in INPUT_LAYER and nid in self._on_stream:
@@ -2460,11 +2480,13 @@ class NodeGraphUI:
         elif n["type"] == "merge":
             self.name_layer(n["id"])
 
-    @staticmethod
-    def _menu_type(menu, t, prefix, command):
+    def _menu_type(self, menu, t, prefix, command):
         """One node type in a menu; a shot-only one in red, and saying
-        so (macOS draws its menus in one colour)."""
-        if t in SHOT_ONLY:
+        so (macOS draws its menus in one colour). Without Shot Mode a
+        node that is only hand work is not offered."""
+        if t in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode:
+            return
+        if t in SHOT_ONLY and self.shot_mode:
             menu.add_command(label=f"{prefix}{_LABEL[t]}  \u2014  {SHOT_NOTE}",
                              command=command, foreground=COL_SHOT,
                              activeforeground="#FF8A80")
@@ -2620,10 +2642,19 @@ class NodeGraphUI:
         s = self.script
         return not targets_of(s, nid) and layout(s)["row"].get(nid, 0) > 0
 
+    def _shot_only_ok(self, ntype):
+        if ntype in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode:
+            self.say(f"{_LABEL[ntype]} is work on one shot: turn on Shot Mode "
+                     "(top right) first.", err=True)
+            return False
+        return True
+
     def add(self, ntype, after=None):
         """A new node on the stream: after `after`, else after the
         selected node, else at the end of the top row, just before the
         Output."""
+        if not self._shot_only_ok(ntype):
+            return None
         s = self.script
         if after is None and self.sel and node(s, self.sel) \
                 and node(s, self.sel)["type"] != "output":
@@ -2641,6 +2672,8 @@ class NodeGraphUI:
 
     def branch(self, from_id, ntype):
         """A new node on a row of its own, fed by `from_id`."""
+        if not self._shot_only_ok(ntype):
+            return None
         n = branch_from(self.script, from_id, ntype)
         self.say(f"Branch from {_LABEL[node(self.script, from_id)['type']]}. "
                  "When the branch is built, right-click its last node → "
@@ -2742,7 +2775,16 @@ class NodeGraphUI:
         self.redraw()
         self._block_refresh()
 
+    def _shot_locked(self, what):
+        if self.shot_mode and self.shot():
+            self.say(f"Shot Mode: the {what} is the shot's. Turn Shot Mode "
+                     "off to choose a file by hand.", err=True)
+            return True
+        return False
+
     def choose_input(self, movie=True):
+        if self._shot_locked("input"):
+            return
         if movie:
             p = filedialog.askopenfilename(
                 title="Movie for the Input",
@@ -2771,6 +2813,8 @@ class NodeGraphUI:
         self._block_refresh()
 
     def choose_output(self):
+        if self._shot_locked("output") and self.cfg().get("storage"):
+            return
         p = filedialog.askdirectory(
             title="Folder for the script's output (the frames go straight in)")
         if p:
@@ -2800,6 +2844,10 @@ class NodeGraphUI:
         n = node(self.script, nid)
         if n is None:
             return
+        if n["type"] in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode:
+            return self.say(f"{_LABEL[n['type']]} is work on one shot: turn on "
+                            "Shot Mode (top right) to open it. Without it the "
+                            "node passes its frames through.", err=True)
         if nid != self.sel and not self._offer_work_save():
             return                           # hand work not dealt with yet
         self.stash()
@@ -2889,16 +2937,40 @@ class NodeGraphUI:
         self.redraw()
         self._block_refresh()
 
+    def _shot_script_dir(self):
+        """Shot Mode: the folder the shot's own script is saved in (its
+        work folder), else None."""
+        if not self.shot_mode:
+            return None
+        import shot_tracker
+        try:
+            return shot_tracker.work_dir(self.cfg(), self.shot(),
+                                         the(self.script, "input").get("path"))
+        except Exception:
+            return None
+
     def save(self, ask=False):
         if not self._offer_work_save():
             return None
         self.stash()
         p = self.path
+        shot_dir = self._shot_script_dir()
+        if shot_dir and not ask and (not p or os.path.dirname(p) != shot_dir):
+            # Shot Mode: the script being worked on is the shot's own.
+            name = self.script.get("name") or "untitled"
+            if name == "untitled" and self.shot():
+                name = self.shot()["shot"]
+            try:
+                os.makedirs(shot_dir, exist_ok=True)
+                p = os.path.join(shot_dir, name + SCRIPT_EXT)
+            except Exception:
+                p = self.path
         if ask or not p:
             os.makedirs(SCRIPT_DIR, exist_ok=True)
             p = filedialog.asksaveasfilename(
                 title="Save the Studio Toolbox script",
-                initialdir=os.path.dirname(self.path) if self.path else SCRIPT_DIR,
+                initialdir=shot_dir if shot_dir and os.path.isdir(shot_dir)
+                else os.path.dirname(self.path) if self.path else SCRIPT_DIR,
                 initialfile=(self.script.get("name") or "untitled") + SCRIPT_EXT,
                 defaultextension=SCRIPT_EXT,
                 filetypes=[("Studio Toolbox script", "*" + SCRIPT_EXT),
@@ -3334,6 +3406,208 @@ class NodeGraphUI:
                   + ("ShotGrid: " + cfg["sg_url"] if shot_tracker.uses_shotgrid(cfg)
                      else "No ShotGrid \u2014 shots are read from the storage folders")),
             fg=at_w(self))
+
+    # ── Shot Mode ────────────────────────────────────────────────────
+    # Off (the default): the script is procedural -- it is built to run
+    # on any shot, so everything that is work on ONE shot is out of
+    # reach: no Paint Studio node, no clicks or boxes in SAM 3 (its text
+    # prompt works on any shot), no clearing of Fix Missing Frames
+    # markers; no hand work is loaded, saved or used by a run.
+    # On: the artist is working on one shot, which must be chosen
+    # first. Hand work is saved to that shot without asking, the script
+    # is saved in the shot's work folder, and the Input and Output are
+    # that shot's and nothing else's.
+    shot_mode = False
+    HIDDEN_WITHOUT_SHOT = ("smudge",)
+
+    def _make_shot_tile(self):
+        """The Shot Mode switch, in the window's top bar: a small tile
+        like the model tiles -- a hand gun, "Shot Mode", lit when on."""
+        at = self.at
+        self.app._ng_shot_mode = False
+        logo = self._find_logo()
+        try:
+            header = logo.master.master
+        except Exception:
+            header = None
+        if header is None:
+            return
+        tile = tk.Frame(header, bg=at.S, highlightthickness=1,
+                        highlightbackground=at.BD, cursor="hand2")
+        tile.pack(side="right", padx=(0, 10), pady=6)
+        cv = tk.Canvas(tile, width=34, height=24, bg=at.S, highlightthickness=0,
+                       cursor="hand2")
+        cv.pack(side="left", padx=(8, 4), pady=4)
+        col = tk.Frame(tile, bg=at.S)
+        col.pack(side="left", padx=(0, 10))
+        name = tk.Label(col, text="Shot Mode", font=at.FSM, bg=at.S, fg=at.W,
+                        cursor="hand2", anchor="w")
+        name.pack(anchor="w")
+        state = tk.Label(col, text="off", font=at.FSM, bg=at.S, fg=at.G,
+                         cursor="hand2", anchor="w")
+        state.pack(anchor="w")
+        self._shot_tile = (tile, cv, col, name, state)
+        for w in (tile, cv, col, name, state):
+            w.bind("<Button-1>", lambda _e: self.toggle_shot_mode())
+        self._shot_tile_draw()
+
+    def _shot_tile_draw(self):
+        tile = getattr(self, "_shot_tile", None)
+        if not tile:
+            return
+        at = self.at
+        frame, cv, col, name, state = tile
+        on = self.shot_mode
+        bg = "#2A2110" if on else at.S
+        fg = "#E0A030" if on else "#8A8A8A"
+        frame.configure(bg=bg, highlightbackground="#E0A030" if on else at.BD)
+        for w in (cv, col, name, state):
+            w.configure(bg=bg)
+        name.configure(fg="#E0A030" if on else at.W)
+        text = "off"
+        if on:
+            sh = self.shot()
+            text = sh["shot"] if sh else "this input"
+        state.configure(text=text, fg="#E0A030" if on else at.G)
+        cv.delete("all")
+        # a hand gun, pointing left
+        cv.create_rectangle(3, 6, 27, 11, fill=fg, outline="")       # slide
+        cv.create_rectangle(1, 7, 4, 10, fill=fg, outline="")        # muzzle
+        cv.create_polygon(19, 11, 28, 11, 31, 22, 23, 22, fill=fg,
+                          outline="")                               # grip
+        cv.create_arc(12, 8, 22, 18, start=180, extent=180, style="arc",
+                      outline=fg, width=1)                           # guard
+        cv.create_line(18, 11, 17, 15, fill=fg, width=1)             # trigger
+        cv.create_rectangle(24, 4, 27, 6, fill=fg, outline="")       # sight
+
+    def toggle_shot_mode(self, on=None):
+        on = (not self.shot_mode) if on is None else bool(on)
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        if not on:
+            if not self._offer_work_save():       # the shot's work is kept
+                return
+            return self._set_shot_mode(False)
+        inp = the(self.script, "input")
+        if self.shot():
+            return self._set_shot_mode(True)
+        if self.tracker_ready():
+            # A shot has to be chosen before going on.
+            def picked(sel):
+                self.set_shot(sel[0])
+                self._set_shot_mode(True)
+            self.say("Shot Mode: choose the shot to work on.")
+            return self.pick_shot(on_pick=picked, title="Shot Mode \u2014 "
+                                  "which shot are you working on?",
+                                  button="Work on this shot")
+        if inp.get("path"):
+            self._set_shot_mode(True)
+            return self.say("Shot Mode is on for this input \u2014 its work "
+                            "is saved beside the input files. Set the Shows "
+                            "folder in Setup to choose shots by name.")
+        self.say("Shot Mode needs a shot: set the Shows folder in Setup, or "
+                 "choose an input first.", err=True)
+
+    def _set_shot_mode(self, on):
+        self.shot_mode = bool(on)
+        self.app._ng_shot_mode = self.shot_mode
+        if on:
+            out = the(self.script, "output")
+            if out.get("path") and self.shot() and self.cfg().get("storage"):
+                out.pop("path", None)          # the output is the shot's
+        self._shot_widgets()
+        self._shot_tile_draw()
+        self._loaded_preview.clear()
+        self.redraw()
+        self._block_refresh()
+        n = node(self.script, self.sel) if self.sel else None
+        if on and n is not None and n["type"] in SHOT_SPECIFIC:
+            self._load_work(n)
+        if not on and n is not None and n["type"] in self.HIDDEN_WITHOUT_SHOT:
+            self.sel = None
+            self.app.show(self.BLOCK_TAB)
+            self._block_panel(None)
+            self.redraw()
+        sh = self.shot()
+        if on:
+            import shot_tracker
+            self.say("Shot Mode on \u2014 "
+                     + (shot_tracker.shot_label(sh) if sh else "this input")
+                     + ". Paint, SAM 3 clicks and marker edits are saved to "
+                       "this shot.")
+        else:
+            self.say("Shot Mode off \u2014 the script runs on any shot; work "
+                     "that belongs to one shot is put away.")
+
+    def _shot_widgets(self):
+        """Show or hide the controls that are work on one shot."""
+        app, on = self.app, self.shot_mode
+
+        def vis(w, show):
+            try:
+                if show and not w.winfo_manager():
+                    w.pack(**self._shot_packs[w])
+                elif not show and w.winfo_manager() == "pack":
+                    self._shot_packs[w] = {k: v for k, v in w.pack_info().items()
+                                           if k != "in"}
+                    w.pack_forget()
+            except Exception:
+                pass
+        if not hasattr(self, "_shot_packs"):
+            self._shot_packs = {}
+            ws = []
+            # SAM 3: Include / Exclude / Box / Clear (the clicks)
+            for a in ("sam_inc_btn", "sam_exc_btn", "sam_box_btn"):
+                w = getattr(app, a, None)
+                if w is not None:
+                    ws.append(w)
+            try:
+                sibs = app.sam_box_btn.master.winfo_children()
+                ws.append(sibs[sibs.index(app.sam_box_btn) + 1])     # Clear
+            except Exception:
+                pass
+            # Fix Missing Frames: the two "clear marker" buttons (they
+            # sit in the timeline bar, which is not inside the tab)
+            roots = [app.tabs.get("fixframes"),
+                     (getattr(app, "_tl_frames", None) or {}).get("fixframes")]
+            stack = [r for r in roots if r is not None]
+            while stack:
+                w = stack.pop()
+                try:
+                    kids = w.winfo_children()
+                except Exception:
+                    continue
+                for c in kids:
+                    try:
+                        if isinstance(c, tk.Label) and c.cget("text") in (
+                                "Clear all in range", "Clear selected frame"):
+                            ws.append(c.master)       # the button is a frame
+                            continue
+                    except Exception:
+                        pass
+                    stack.append(c)
+            self._shot_ws = ws
+            # SAM 3's viewer: a click places a point -- only in Shot Mode.
+            cvs = getattr(app, "sam_canvas", None)
+            if cvs is not None:
+                def guard(fn):
+                    def run(e):
+                        if self.shot_mode:
+                            return fn(e)
+                        self.say("Clicks and boxes are work on one shot: "
+                                 "turn on Shot Mode (top right). The text "
+                                 "prompt works on any shot.", err=True)
+                        return "break"
+                    return run
+                for ev, fn in (("<Button-1>", app._sam_canvas_click),
+                               ("<B1-Motion>", app._sam_canvas_drag),
+                               ("<ButtonRelease-1>", app._sam_canvas_release)):
+                    quiet = ev != "<Button-1>"
+                    g = guard(fn)
+                    cvs.bind(ev, (lambda e, fn=fn: fn(e) if self.shot_mode
+                                  else "break") if quiet else g)
+        for w in self._shot_ws:
+            vis(w, on)
 
     # ── the ShotGrid key is not for everyone ─────────────────────────
     # The Script key is not shown in the settings window, and cannot be
@@ -3857,6 +4131,10 @@ class NodeGraphUI:
     def run_on_shots(self):
         if self.app._pipeline_state is not None:
             return self.say("Wait for the run to finish.", err=True)
+        if self.shot_mode:
+            return self.say("Shot Mode is on: this is one shot's work. Turn "
+                            "it off to run the script on many shots.",
+                            err=True)
         if not self._offer_work_save():
             return
         self.stash()
@@ -3960,13 +4238,14 @@ class NodeGraphUI:
         has hand work that is not saved under a shot yet, ask where it
         belongs. Returns False only when the artist cancels."""
         n = node(self.script, self.sel) if self.sel else None
-        if n is None or n["type"] not in SHOT_SPECIFIC:
+        if n is None or n["type"] not in SHOT_SPECIFIC or not self.shot_mode:
             return True
         work = self._hand_work(n)
         if work is None or self._work_sig.get(n["id"]) == work[2]:
             return True
         what, payload, sig = work
-        answer = self._ask_work_save(n, what)
+        # Shot Mode: the shot is known -- the work goes to it, no question.
+        answer = "save" if self.shot_mode else self._ask_work_save(n, what)
         if answer == "cancel":
             return False
         if answer == "discard":
@@ -4064,6 +4343,8 @@ class NodeGraphUI:
         """Opening a hand-work node on a shot that has a work file:
         show the saved work in the tab, to carry on from."""
         app = self.app
+        if not self.shot_mode:
+            return
         folder = self.work_folder(n)
         if not has_work(folder):
             if n["type"] == "sam" and getattr(app, "sam_objects", None):
