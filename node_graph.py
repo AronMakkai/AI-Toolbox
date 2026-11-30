@@ -1822,6 +1822,7 @@ class NodeGraphUI:
         cv.bind("<BackSpace>", lambda e: self.delete_selected())
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
+        self._bind_unlock()
         self._make_block_tab()
         self._make_holders()
         self._lock_inputs()
@@ -3317,6 +3318,57 @@ class NodeGraphUI:
                      else "No ShotGrid \u2014 shots are read from the storage folders")),
             fg=at_w(self))
 
+    # ── the ShotGrid key is not for everyone ─────────────────────────
+    # The Script key is not shown in the settings window, and cannot be
+    # changed there, until the Amazon MGM logo at the top of the window
+    # has been clicked UNLOCK_CLICKS times (for this session).
+    LOCKED_FIELDS = ("sg_key",)
+    UNLOCK_CLICKS = 10
+    _sg_unlocked = False
+
+    def _find_logo(self):
+        app = self.app
+        photo = str(getattr(app, "_amgm_photo", "") or "")
+
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Label):
+                    try:
+                        if (photo and str(c.cget("image")) == photo) \
+                                or c.cget("text") == "Amazon MGM Studios":
+                            return c
+                    except Exception:
+                        pass
+                r = walk(c)
+                if r is not None:
+                    return r
+            return None
+        return walk(app)
+
+    def _bind_unlock(self):
+        logo = self._find_logo()
+        self._unlock_clicks = []
+        if logo is not None:
+            logo.bind("<Button-1>", self._logo_click, add="+")
+        return logo
+
+    def _logo_click(self, _e=None):
+        import time
+        now = time.time()
+        # ten clicks in a row: a pause of more than 2 s starts over
+        if self._unlock_clicks and now - self._unlock_clicks[-1] > 2.0:
+            self._unlock_clicks = []
+        self._unlock_clicks.append(now)
+        if len(self._unlock_clicks) < self.UNLOCK_CLICKS or self._sg_unlocked:
+            return
+        self._sg_unlocked = True
+        self._unlock_clicks = []
+        self.say("ShotGrid key unlocked for this session \u2014 it is in "
+                 "Setup \u2192 Shots settings.")
+        if self._setup_win is not None and self._setup_win.winfo_exists():
+            self._setup_win.destroy()
+            self.open_shots_setup()
+
     def open_shots_setup(self):
         """The settings window: shared storage, templates, ShotGrid."""
         import shot_tracker
@@ -3338,6 +3390,8 @@ class NodeGraphUI:
                 tk.Label(c, text=label, font=at.FM, bg=at.S, fg=at.W,
                          anchor="w").pack(fill="x", pady=(10, 2))
                 continue
+            if key in self.LOCKED_FIELDS and not self._sg_unlocked:
+                continue          # not shown, not editable, kept as saved
             row = tk.Frame(c, bg=at.S)
             row.pack(fill="x", pady=1)
             tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=16,

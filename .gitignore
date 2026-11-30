@@ -5,3 +5,4 @@ ADW/
 build/
 dist/
 *.dmg
+tracker_site.json

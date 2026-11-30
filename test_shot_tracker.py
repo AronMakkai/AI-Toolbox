@@ -516,5 +516,56 @@ class TestShotsThroughAScript(unittest.TestCase):
         self.assertTrue(any("published to ShotGrid" in m for m in app.logs))
 
 
+class TestStudioKey(unittest.TestCase):
+    """The ShotGrid key ships beside the app, not in git, and is not
+    for the artist to see."""
+
+    def test_site_file_supplies_the_key_and_it_stays_out_of_the_users_file(self):
+        tmp = tempfile.mkdtemp()
+        site_p, user_p = os.path.join(tmp, "tracker_site.json"), os.path.join(tmp, "u.json")
+        with open(site_p, "w") as fh:
+            json.dump({"sg_key": "STUDIO", "sg_script": "toolbox", "junk": 1}, fh)
+        site = stk.load_site(site_p)
+        self.assertEqual(site, {"sg_key": "STUDIO", "sg_script": "toolbox"})
+        cfg = stk.load_config(user_p, site=site)                 # no user file yet
+        self.assertEqual((cfg["sg_key"], cfg["sg_script"]), ("STUDIO", "toolbox"))
+        cfg["storage"] = "/Volumes/projects"
+        stk.save_config(cfg, user_p, site=site)
+        saved = json.load(open(user_p))
+        self.assertEqual(saved["sg_key"], "")                    # not copied about
+        self.assertEqual(saved["storage"], "/Volumes/projects")
+        self.assertEqual(stk.load_config(user_p, site=site)["sg_key"], "STUDIO")
+        # A key typed in on purpose (unlocked) wins, and is kept.
+        cfg["sg_key"] = "OWN"
+        stk.save_config(cfg, user_p, site=site)
+        self.assertEqual(stk.load_config(user_p, site=site)["sg_key"], "OWN")
+        self.assertEqual(stk.load_site(os.path.join(tmp, "none.json")), {})
+
+    def test_key_field_is_locked_behind_the_logo_and_never_in_git(self):
+        self.assertEqual(ng.NodeGraphUI.LOCKED_FIELDS, ("sg_key",))
+        self.assertEqual(ng.NodeGraphUI.UNLOCK_CLICKS, 10)
+        self.assertFalse(ng.NodeGraphUI._sg_unlocked)
+        here = os.path.dirname(os.path.abspath(stk.__file__))
+        self.assertIn("tracker_site.json", open(os.path.join(here, ".gitignore")).read())
+
+        class U:                                                 # ten clicks, no long pause
+            UNLOCK_CLICKS, _sg_unlocked, _unlock_clicks, _setup_win = 10, False, [], None
+            said = []
+            def say(self, m, **k): self.said.append(m)
+        u = U()
+        for _ in range(9):
+            ng.NodeGraphUI._logo_click(u)
+        self.assertFalse(u._sg_unlocked)
+        ng.NodeGraphUI._logo_click(u)
+        self.assertTrue(u._sg_unlocked)
+        u2 = U(); u2._unlock_clicks = []
+        import time
+        for i in range(12):                                      # slow clicks never add up
+            if u2._unlock_clicks:
+                u2._unlock_clicks[-1] = time.time() - 3
+            ng.NodeGraphUI._logo_click(u2)
+        self.assertFalse(u2._sg_unlocked)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

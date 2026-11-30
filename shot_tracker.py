@@ -58,23 +58,51 @@ FRAME_EXTS = (".exr", ".png", ".tif", ".tiff", ".dpx", ".jpg", ".jpeg")
 
 # ── configuration ────────────────────────────────────────────────────
 
-def load_config(path=None):
+# A studio's own values, shipped beside the app and never in git (see
+# .gitignore): tracker_site.json, the same keys as DEFAULTS. It is how
+# an API key reaches every artist's install without anyone typing it,
+# or seeing it -- a value the user's own file leaves blank comes from
+# here, and a value that only repeats it is not written to their file.
+SITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "tracker_site.json")
+SECRET_KEYS = ("sg_key", "sg_password")
+
+
+def load_site(path=None):
+    try:
+        with open(path or SITE_PATH, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return {k: v for k, v in d.items() if k in DEFAULTS} \
+            if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_config(path=None, site=None):
     cfg = dict(DEFAULTS)
+    site = load_site() if site is None else site
+    cfg.update(site)
     try:
         with open(path or CONFIG_PATH, encoding="utf-8") as fh:
             d = json.load(fh)
         if isinstance(d, dict):
-            cfg.update({k: v for k, v in d.items() if k in DEFAULTS})
+            cfg.update({k: v for k, v in d.items() if k in DEFAULTS
+                        and not (k in site and v in ("", None))})
     except Exception:
         pass
     return cfg
 
 
-def save_config(cfg, path=None):
+def save_config(cfg, path=None, site=None):
     path = path or CONFIG_PATH
+    site = load_site() if site is None else site
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    out = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}
+    for k in SECRET_KEYS:
+        if site.get(k) and out.get(k) == site[k]:
+            out[k] = ""               # the studio's key stays in one place
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({k: cfg.get(k, v) for k, v in DEFAULTS.items()}, fh, indent=1)
+        json.dump(out, fh, indent=1)
     try:
         os.chmod(path, 0o600)         # it holds an API key
     except Exception:

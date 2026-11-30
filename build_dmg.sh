@@ -88,6 +88,12 @@ cp "$TOOLBOX" "$APP/Contents/Resources/ai_toolbox.py"
 cp "$DIR/node_graph.py" "$APP/Contents/Resources/node_graph.py"
 # Shots, shared storage and ShotGrid for the node graph.
 cp "$DIR/shot_tracker.py" "$APP/Contents/Resources/shot_tracker.py"
+# The studio's own tracker values (ShotGrid key ...): not in git; goes
+# into the app when the file is here beside this script.
+if [ -f "$DIR/tracker_site.json" ]; then
+  cp "$DIR/tracker_site.json" "$APP/Contents/Resources/tracker_site.json"
+  chmod 600 "$APP/Contents/Resources/tracker_site.json"
+fi
 # The one-time Python setup the launcher offers when it finds no
 # usable Python (and the DMG's "Set Up Python.command" runs).
 cp "$DIR/tools/setup_python.sh" "$APP/Contents/Resources/setup_python.sh"
