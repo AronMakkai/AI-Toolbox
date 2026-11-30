@@ -3731,8 +3731,28 @@ class NodeGraphUI:
 
         def done(res, err):
             lists = res if res and not err else ([], [], [])
+            # Empty lists say why, where the show's name would be.
+            why = None
             if err:
-                self.say(str(err), err=True)
+                why = str(err)
+            elif not self.tracker_ready():
+                why = "Set the Shows folder in Setup"
+            elif not show:
+                why = "Set the Show in Setup"
+            elif not lists[0]:
+                if shot_tracker.uses_shotgrid(cfg):
+                    why = (f"ShotGrid has no shots with a sequence in "
+                           f"project \u201c{show}\u201d")
+                else:
+                    base = os.path.join(str(cfg.get("storage")), show)
+                    why = (f"No sequence folders in {base}"
+                           if os.path.isdir(base) else f"Not found: {base}")
+            self._ctx_why = why
+            self._ctx_show_lbl.configure(
+                text=(why if why else show)[:70],
+                fg="#FF6666" if why else "#C6A455")
+            if why:
+                self.say("Sequence / Beat / Shot: " + why, err=True)
             for (key, _l), vals in zip(self.CTX_LEVELS, lists):
                 cb = self._ctx_boxes[key]
                 cb.configure(values=[shot_tracker.UNSET] + list(vals))
