@@ -3253,28 +3253,41 @@ class NodeGraphUI:
         self.app.after(80, poll)
 
     # ── Setup: shared storage and the tracker ────────────────────────
+    # (label, setting, what it is in plain words, advanced?)
     SETUP_FIELDS = (
-        ("Shared storage", None, None),
-        ("Storage folder", "storage",
-         "The mount everything lives under on this Mac, e.g. /Volumes/projects"),
-        ("Show settings", "show_settings",
-         "A show's shared settings folder. Uses {storage} {project}"),
-        ("Output folder", "output_template",
-         "A script's result. Uses {storage} {project} {sequence} {shot} {task} {version}"),
-        ("Work-file folder", "work_template",
-         "Where a shot's hand work (paint, edited markers) is kept"),
-        ("ShotGrid / Flow Production Tracking", None, None),
-        ("Site URL", "sg_url", "https://yourstudio.shotgrid.autodesk.com"),
-        ("Script name", "sg_script", "A script credential from the site's Scripts page ..."),
-        ("Script key", "sg_key", "... and its application key"),
-        ("or user login", "sg_login", "A personal login, if you have no script key"),
-        ("Password", "sg_password", ""),
-        ("Default project", "sg_project", "The project the shot picker opens on"),
+        ("1.  Where your shows are", None, None, False),
+        ("Shows folder", "storage",
+         "The folder on this Mac that holds every show.  Example: /Volumes/projects",
+         False),
+        ("Show", "sg_project",
+         "The show you work on: its folder name in there, and its project "
+         "name in ShotGrid.  Example: SHOWA", False),
+        ("2.  ShotGrid  (leave empty to work from the folders only)", None, None, False),
+        ("Site address", "sg_url",
+         "The web address you open ShotGrid at.  "
+         "Example: https://yourstudio.shotgrid.autodesk.com", False),
+        ("Script name", "sg_script",
+         "The name of the API script your ShotGrid admin made for this tool "
+         "(ShotGrid: Admin \u2192 Scripts)", False),
+        ("Script key", "sg_key", "That script's key", False),
+        ("Folders", None, None, True),
+        ("Results go to", "output_template",
+         "Words in { } are filled in per shot: {storage} {project} "
+         "{sequence} {shot} {task} {version}", True),
+        ("Hand work goes to", "work_template",
+         "Where a shot's paint, SAM 3 clicks and edited markers are kept", True),
+        ("Show settings in", "show_settings",
+         "The folder a show keeps its shared settings file in", True),
+        ("ShotGrid extras", None, None, True),
+        ("Your own login", "sg_login",
+         "Only if you have no script: your ShotGrid login ...", True),
+        ("Password", "sg_password", "... and password", True),
         ("Publish type", "sg_publish_type",
-         "Only read publishes of this type (blank = the latest of any type)"),
-        ("Path on ShotGrid", "map_from",
-         "If ShotGrid records paths under another root (e.g. /mnt/projects) ..."),
-        ("→ on this Mac", "map_to", "... what that root is here (e.g. /Volumes/projects)"),
+         "Read only publishes of this type.  Empty = the newest of any type", True),
+        ("ShotGrid path", "map_from",
+         "Only if ShotGrid stores paths that start differently than on this "
+         "Mac.  Example: /mnt/projects ...", True),
+        ("is on this Mac", "map_to", "... is here:  /Volumes/projects", True),
     )
 
     def _make_setup_card(self):
@@ -3391,23 +3404,53 @@ class NodeGraphUI:
             return self._setup_win.lift()
         w = tk.Toplevel(app)
         self._setup_win = w
-        w.title("Shots \u2014 shared storage & ShotGrid")
+        w.title("Shots \u2014 where they are, and ShotGrid")
         w.configure(bg=at.S)
-        w.geometry("720x880")
+        w.geometry("720x640")
         w.transient(app)
         c = tk.Frame(w, bg=at.S)
         c.pack(fill="both", expand=True, padx=16, pady=12)
         cfg = shot_tracker.load_config()
         self._setup_vars, self._setup_entries = {}, {}
         self._setup_imported = {}
-        for label, key, tip in self.SETUP_FIELDS:
+        tk.Label(c, text=(
+            "Two things to fill in: where your shows are, and \u2014 if you "
+            "use it \u2014 your ShotGrid site. Then choose a shot on the Input "
+            "node: the app reads that shot's latest publish and writes the "
+            "result back into the shot's folder."),
+            font=at.FSM, bg=at.S, fg=at.G, anchor="w", justify="left",
+            wraplength=680).pack(fill="x")
+        basic = tk.Frame(c, bg=at.S)
+        basic.pack(fill="x")
+        foot = tk.Frame(c, bg=at.S)      # the buttons stay in reach
+        foot.pack(fill="x")
+        more = tk.Label(c, text="\u25b8 More settings", font=at.FSM, bg=at.S,
+                        fg="#C6A455", cursor="hand2", anchor="w")
+        more.pack(fill="x", pady=(10, 0))
+        adv = tk.Frame(c, bg=at.S)
+        self._setup_adv = adv
+
+        def toggle(_e=None, show=None):
+            show = (not adv.winfo_manager()) if show is None else show
+            if show:
+                adv.pack(fill="x", after=more)
+                more.configure(text="\u25be More settings")
+                w.geometry(f"720x{min(1040, w.winfo_screenheight() - 90)}")
+            else:
+                adv.pack_forget()
+                more.configure(text="\u25b8 More settings")
+                w.geometry("720x640")
+        more.bind("<Button-1>", toggle)
+        self._setup_more = toggle
+        for label, key, tip, advanced in self.SETUP_FIELDS:
+            c_ = adv if advanced else basic
             if key is None:
-                tk.Label(c, text=label, font=at.FM, bg=at.S, fg=at.W,
+                tk.Label(c_, text=label, font=at.FM, bg=at.S, fg=at.W,
                          anchor="w").pack(fill="x", pady=(10, 2))
                 continue
             if key in self.LOCKED_FIELDS and not self._sg_unlocked:
                 continue          # not shown, not editable, kept as saved
-            row = tk.Frame(c, bg=at.S)
+            row = tk.Frame(c_, bg=at.S)
             row.pack(fill="x", pady=1)
             tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=16,
                      anchor="w").pack(side="left")
@@ -3421,28 +3464,29 @@ class NodeGraphUI:
             self._setup_entries[key] = ent
             if key == "storage":
                 app._mkbtn(row, "Browse\u2026", lambda v=v: v.set(
-                    filedialog.askdirectory(title="Shared storage folder",
+                    filedialog.askdirectory(title="The folder that holds your shows",
                                             parent=w) or v.get())
                     ).pack(side="left", padx=(4, 0))
             if tip:
-                tk.Label(c, text=tip, font=at.FSM, bg=at.S, fg="#666666",
-                         anchor="w").pack(fill="x", padx=(136, 0))
+                tk.Label(c_, text=tip, font=at.FSM, bg=at.S, fg="#777777",
+                         anchor="w", justify="left", wraplength=540
+                         ).pack(fill="x", padx=(136, 0))
         self._setup_publish = tk.BooleanVar(value=bool(cfg.get("sg_publish")))
         tk.Checkbutton(
-            c, text="Register every script output in ShotGrid (Version + Published File)",
+            adv, text="Also add every result to ShotGrid as a new Version",
             variable=self._setup_publish, bg=at.S, fg=at.W, selectcolor=at.BD,
             activebackground=at.S, activeforeground=at.W, font=at.FSM,
             highlightthickness=0, bd=0, anchor="w").pack(anchor="w", pady=(8, 2))
-        br = tk.Frame(c, bg=at.S)
+        br = tk.Frame(foot, bg=at.S)
         br.pack(fill="x", pady=(8, 0))
         app._mkbtn(br, "Save", self.setup_save, bg="#0D1A0D",
                    fg="#66CC66").pack(side="left", padx=(0, 4))
-        app._mkbtn(br, "Test connection", self.setup_test).pack(
+        app._mkbtn(br, "Test", self.setup_test).pack(
             side="left", padx=(0, 4))
-        app._mkbtn(br, "Install library", self.setup_install_sg
+        app._mkbtn(br, "Install add-on", self.setup_install_sg
                    ).pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Close", w.destroy).pack(side="left")
-        br2 = tk.Frame(c, bg=at.S)
+        br2 = tk.Frame(foot, bg=at.S)
         br2.pack(fill="x", pady=(6, 0))
         app._mkbtn(br2, "Import\u2026", self.setup_import).pack(
             side="left", padx=(0, 4))
@@ -3450,10 +3494,10 @@ class NodeGraphUI:
             side="left", padx=(0, 4))
         app._mkbtn(br2, "Save for the show",
                    self.setup_export_show).pack(side="left")
-        self._setup_show = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
+        self._setup_show = tk.Label(foot, text="", font=at.FSM, bg=at.S, fg=at.G,
                                     anchor="w", justify="left", wraplength=680)
         self._setup_show.pack(fill="x", pady=(8, 0))
-        self._setup_msg = tk.Label(c, text="", font=at.FSM, bg=at.S, fg=at.G,
+        self._setup_msg = tk.Label(foot, text="", font=at.FSM, bg=at.S, fg=at.G,
                                    anchor="w", justify="left", wraplength=680)
         self._setup_msg.pack(fill="x", pady=(4, 0))
         self._setup_show_refresh()
