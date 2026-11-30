@@ -690,5 +690,107 @@ class TestShotMode(unittest.TestCase):
             self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
 
 
+class TestContextLevels(unittest.TestCase):
+    """Show / Sequence / Beat / Shot: work follows the deepest level set."""
+
+    def _tree(self):
+        root = tempfile.mkdtemp()
+        def pub(*parts):
+            d = os.path.join(root, *parts, "plate", "v001")
+            os.makedirs(d)
+            open(os.path.join(d, "p.0001.exr"), "w").write("/".join(parts))
+        pub("SHOWA", "sq01", "b01", "sh010")
+        pub("SHOWA", "sq01", "b01", "sh020")
+        pub("SHOWA", "sq01", "b02", "sh030")
+        pub("SHOWA", "sq01")                       # a sequence-level publish
+        pub("SHOWA", "sq02", "sh100")              # a shot with no beat
+        os.makedirs(os.path.join(root, "SHOWA", "Settings"))
+        os.makedirs(os.path.join(root, "SHOWA", "sq01", "studio_toolbox", "work"))
+        return root
+
+    def test_the_folders_say_what_is_a_sequence_a_beat_and_a_shot(self):
+        root = self._tree()
+        be = stk.FolderBackend(dict(stk.DEFAULTS, storage=root))
+        self.assertEqual(be.sequences("SHOWA"), ["sq01", "sq02"])  # not Settings
+        self.assertEqual(be.beats("SHOWA", "sq01"), ["b01", "b02"])  # not plate
+        self.assertEqual(be.shots_in("SHOWA", "sq01"), [])
+        self.assertEqual(be.shots_in("SHOWA", "sq01", "b01"), ["sh010", "sh020"])
+        self.assertEqual(be.beats("SHOWA", "sq02"), [])
+        self.assertEqual(be.shots_in("SHOWA", "sq02"), ["sh100"])
+        self.assertEqual([stk.context_text(c) for c in be.shots("SHOWA")],
+                         ["SHOWA/sq01/b01/sh010", "SHOWA/sq01/b01/sh020",
+                          "SHOWA/sq01/b02/sh030", "SHOWA/sq02/-/sh100"])
+
+    def test_read_work_and_output_follow_the_deepest_level(self):
+        root = self._tree()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        for text, level, name, rel in (
+                ("SHOWA", "project", "SHOWA", "SHOWA"),
+                ("SHOWA/sq01", "sequence", "sq01", "SHOWA/sq01"),
+                ("SHOWA/sq01/b01", "beat", "b01", "SHOWA/sq01/b01"),
+                ("SHOWA/sq01/b01/sh020", "shot", "sh020", "SHOWA/sq01/b01/sh020"),
+                ("SHOWA/sq02/-/sh100", "shot", "sh100", "SHOWA/sq02/sh100")):
+            ctx = stk.parse_context(text, "plate")
+            self.assertEqual((stk.context_level(ctx), stk.context_name(ctx)),
+                             (level, name))
+            self.assertEqual(stk.context_text(ctx), text)
+            base = os.path.join(root, *rel.split("/"))
+            self.assertEqual(stk.output_dir(cfg, ctx),
+                             os.path.join(base, "plate", "studio_toolbox", "v001"))
+            self.assertEqual(stk.work_dir(cfg, ctx),
+                             os.path.join(base, "studio_toolbox", "work"))
+        path, pub = stk.resolve_input(cfg, stk.parse_context("SHOWA/sq01", "plate"))
+        self.assertEqual(open(os.path.join(path, "p.0001.exr")).read(), "SHOWA/sq01")
+        path, pub = stk.resolve_input(cfg, stk.parse_context("SHOWA/sq01/b02/sh030", "plate"))
+        self.assertEqual(open(os.path.join(path, "p.0001.exr")).read(),
+                         "SHOWA/sq01/b02/sh030")
+        with self.assertRaises(stk.TrackerError):                # nothing at beat level
+            stk.resolve_input(cfg, stk.parse_context("SHOWA/sq01/b01", "plate"))
+        for bad in ("", "-", "A/B/C/D/E"):
+            with self.assertRaises(ValueError):
+                stk.parse_context(bad)
+
+    def test_a_launcher_sets_the_context_and_old_templates_do_not_stick(self):
+        old = os.environ.get(stk.ENV_CONTEXT)
+        try:
+            os.environ[stk.ENV_CONTEXT] = "SHOWA/sq01/b02/sh030"
+            ctx = stk.env_context("plate")
+            self.assertEqual((ctx["beat"], ctx["shot"], ctx["task"]),
+                             ("b02", "sh030", "plate"))
+            os.environ[stk.ENV_CONTEXT] = "///"
+            self.assertIsNone(stk.env_context())
+            os.environ.pop(stk.ENV_CONTEXT)
+            self.assertIsNone(stk.env_context())
+        finally:
+            if old is not None:
+                os.environ[stk.ENV_CONTEXT] = old
+        tmp = tempfile.mkdtemp()
+        user = os.path.join(tmp, "u.json")
+        with open(user, "w") as fh:                               # saved before levels
+            json.dump(dict(stk.OLD_DEFAULTS, storage="/x"), fh)
+        cfg = stk.load_config(user, site={})
+        self.assertEqual(cfg["output_template"], stk.DEFAULTS["output_template"])
+        self.assertIn("{context}", cfg["work_template"])
+        self.assertEqual(cfg["task"], "plate")
+        for name in ("_make_context_bar", "set_context", "context", "_ctx_changed"):
+            self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
+
+    def test_a_script_runs_at_sequence_level(self):
+        root = self._tree()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        s = ng.new_script("t")
+        ng.insert_after(s, "n1", "upscale")
+        ctx = stk.parse_context("SHOWA/sq01", "plate")
+        app = RunApp(root)
+        done = []
+        ng.run_script(app, s, shot=ctx, cfg=cfg,
+                      on_done=lambda ok, o: done.append((ok, o)))
+        app.drain()
+        ok, out = done[0]
+        self.assertTrue(ok, app.logs)
+        self.assertEqual(out["n2"], os.path.join(root, "SHOWA", "sq01", "plate",
+                                                 "studio_toolbox", "v001"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -919,6 +919,7 @@ def _start_input(app, st, n, p):
     while os.path.exists(f"{root}_v{v:02d}"):
         v += 1
     out_dir = f"{root}_v{v:02d}"
+    st["work_copy"] = out_dir
     box = {"out": None}
 
     def work():
@@ -1255,6 +1256,15 @@ def _finish(app, ok, err=None):
             _mark(st, st["node"], "failed")
     if ok:
         _tidy(app, st)
+    elif st.get("work_copy") and not st.get("upto"):
+        # A run that stopped leaves the modules' folders to look at, but
+        # not the working copy of the input: it is only a conversion.
+        try:
+            import shutil
+            shutil.rmtree(st["work_copy"], ignore_errors=True)
+            os.rmdir(os.path.dirname(st["work_copy"]))    # ADW, if empty
+        except Exception:
+            pass
     app._pipeline_log("✓ Script done." if ok else "✖ Script stopped.")
     app._pipeline_state = None
     app._pipeline_active = False
@@ -1827,6 +1837,7 @@ class NodeGraphUI:
         cv.bind("<MouseWheel>", self._wheel)
         self._bind_unlock()
         self._make_shot_tile()
+        self._make_context_bar()
         self._make_block_tab()
         self._make_holders()
         self._lock_inputs()
@@ -2330,7 +2341,8 @@ class NodeGraphUI:
                 lines = [sh.get("task") or "",
                          "by hand" if n.get("manual") else
                          (f"publish v{int(pv):03d}" if pv else "latest publish")]
-                sub = sh.get("shot") or sub
+                import shot_tracker
+                sub = shot_tracker.context_name(sh) or sub
                 for k, line in enumerate(x_ for x_ in lines if x_):
                     cv.create_text(x + 9, sub_y + 15 * (k + 1), anchor="w",
                                    text=line[:15], font=at.FSM, fill=at.G)
@@ -2776,7 +2788,7 @@ class NodeGraphUI:
         self._block_refresh()
 
     def _shot_locked(self, what):
-        if self.shot_mode and self.shot():
+        if self.shot_mode and (self.shot() or {}).get("shot"):
             self.say(f"Shot Mode: the {what} is the shot's. Turn Shot Mode "
                      "off to choose a file by hand.", err=True)
             return True
@@ -2936,11 +2948,17 @@ class NodeGraphUI:
         self.status.clear()
         self.redraw()
         self._block_refresh()
+        try:
+            self._ctx_apply(read=False)     # a new script, the same context
+        except Exception:
+            pass
 
     def _shot_script_dir(self):
-        """Shot Mode: the folder the shot's own script is saved in (its
-        work folder), else None."""
-        if not self.shot_mode:
+        """The folder the script is saved in: the work folder of the
+        context (show, sequence, beat or shot), or in Shot Mode with no
+        storage set up, beside the input. None: nowhere in particular."""
+        if not self.shot_mode and not (self.shot()
+                                       and self.cfg().get("storage")):
             return None
         import shot_tracker
         try:
@@ -2959,7 +2977,8 @@ class NodeGraphUI:
             # Shot Mode: the script being worked on is the shot's own.
             name = self.script.get("name") or "untitled"
             if name == "untitled" and self.shot():
-                name = self.shot()["shot"]
+                import shot_tracker
+                name = shot_tracker.context_name(self.shot()) or name
             try:
                 os.makedirs(shot_dir, exist_ok=True)
                 p = os.path.join(shot_dir, name + SCRIPT_EXT)
@@ -3006,10 +3025,17 @@ class NodeGraphUI:
         self.path, self.sel, self.sel_edge = path, None, None
         self.status.clear()
         self._loaded_preview.clear()
-        self.say(f"Loaded {os.path.basename(path)} — click a node to "
+        self.say(f"Loaded {os.path.basename(path)} \u2014 click a node to "
                  "see its settings.")
         self.redraw()
         self._block_refresh()
+        try:
+            if self.shot():
+                self._ctx_sync()            # the script's own context
+            else:
+                self._ctx_apply(read=False)
+        except Exception:
+            pass
         return True
 
     # ── running ──────────────────────────────────────────────────────
@@ -3350,6 +3376,9 @@ class NodeGraphUI:
          "Where a shot's paint, SAM 3 clicks and edited markers are kept", True),
         ("Show settings in", "show_settings",
          "The folder a show keeps its shared settings file in", True),
+        ("Task to read", "task",
+         "The task whose newest publish the Input reads at the chosen "
+         "level.  Example: plate", True),
         ("ShotGrid extras", None, None, True),
         ("Your own login", "sg_login",
          "Only if you have no script: your ShotGrid login ...", True),
@@ -3467,7 +3496,7 @@ class NodeGraphUI:
         text = "off"
         if on:
             sh = self.shot()
-            text = sh["shot"] if sh else "this input"
+            text = (sh.get("shot") if sh else "") or "this input"
         state.configure(text=text, fg="#E0A030" if on else at.G)
         cv.delete("all")
         # a hand gun, pointing left
@@ -3489,17 +3518,17 @@ class NodeGraphUI:
                 return
             return self._set_shot_mode(False)
         inp = the(self.script, "input")
-        if self.shot():
+        if (self.shot() or {}).get("shot"):
             return self._set_shot_mode(True)
         if self.tracker_ready():
             # A shot has to be chosen before going on.
-            def picked(sel):
-                self.set_shot(sel[0])
-                self._set_shot_mode(True)
-            self.say("Shot Mode: choose the shot to work on.")
-            return self.pick_shot(on_pick=picked, title="Shot Mode \u2014 "
-                                  "which shot are you working on?",
-                                  button="Work on this shot")
+            for cb in getattr(self, "_ctx_boxes", {}).values():
+                try:
+                    cb.focus_set()
+                except Exception:
+                    pass
+            return self.say("Shot Mode needs a shot: choose one in the Shot "
+                            "drop-down (top right) first.", err=True)
         if inp.get("path"):
             self._set_shot_mode(True)
             return self.say("Shot Mode is on for this input \u2014 its work "
@@ -3608,6 +3637,192 @@ class NodeGraphUI:
                                   else "break") if quiet else g)
         for w in self._shot_ws:
             vis(w, on)
+
+    # ── the context: Sequence / Beat / Shot ──────────────────────────
+    # Three drop-downs left of the Shot Mode tile, each "-" until one
+    # is chosen. The deepest level chosen is the context everything
+    # follows: what the Input reads (that level's latest publish), where
+    # Save puts the script and where the Output writes. Nothing chosen
+    # is the show itself. A launcher sets it from outside with the
+    # environment variable STUDIO_TOOLBOX_CONTEXT=SHOW/SEQ/BEAT/SHOT
+    # ("-" for a level not set); it is the variable the multi-shot
+    # workflow turns on.
+    CTX_LEVELS = (("sequence", "Sequence"), ("beat", "Beat"), ("shot", "Shot"))
+
+    def _make_context_bar(self):
+        from tkinter import ttk
+        import shot_tracker
+        at = self.at
+        self._ctx_vars, self._ctx_boxes = {}, {}
+        self._ctx_project = None          # a launcher's show, else Setup's
+        logo = self._find_logo()
+        try:
+            header = logo.master.master
+        except Exception:
+            return
+        bar = tk.Frame(header, bg=at.BG)
+        bar.pack(side="right", padx=(0, 10))
+        self._ctx_show_lbl = tk.Label(bar, text="", font=at.FSM, bg=at.BG,
+                                      fg="#C6A455")
+        self._ctx_show_lbl.pack(side="left", padx=(0, 8))
+        for key, label in self.CTX_LEVELS:
+            col = tk.Frame(bar, bg=at.BG)
+            col.pack(side="left", padx=(0, 6))
+            tk.Label(col, text=label, font=at.FSM, bg=at.BG, fg=at.G,
+                     anchor="w").pack(anchor="w")
+            v = tk.StringVar(value=shot_tracker.UNSET)
+            cb = ttk.Combobox(col, textvariable=v, values=[shot_tracker.UNSET],
+                              state="readonly", font=at.FSM, width=11)
+            cb.pack()
+            cb.bind("<<ComboboxSelected>>",
+                    lambda _e, k=key: self._ctx_changed(k))
+            self._ctx_vars[key], self._ctx_boxes[key] = v, cb
+        self._ctx_last = None
+        self.app.after(700, self._ctx_start)
+
+    def _ctx_show(self):
+        return self._ctx_project or self.cfg().get("sg_project") or ""
+
+    def _ctx_start(self):
+        """At launch: the context a launcher set, else the show."""
+        import shot_tracker
+        ctx = shot_tracker.env_context()
+        if ctx:
+            self._ctx_project = ctx["project"]
+            return self.set_context(ctx)
+        self._ctx_fill()
+        self._ctx_apply(read=False)
+
+    def _ctx_get(self, key):
+        import shot_tracker
+        v = self._ctx_vars[key].get()
+        return "" if v == shot_tracker.UNSET else v
+
+    def context(self):
+        """The context the drop-downs say, or None (no show known)."""
+        import shot_tracker
+        show = self._ctx_show()
+        if not show or not getattr(self, "_ctx_vars", None):
+            return None
+        return shot_tracker.shot_context(
+            show, self._ctx_get("sequence"), self._ctx_get("shot"),
+            self.cfg().get("task") or "", beat=self._ctx_get("beat"))
+
+    def _ctx_fill(self, then=None):
+        """Fill the three lists for what is chosen above each (off the
+        Tk thread: ShotGrid is a network call)."""
+        import shot_tracker
+        if not getattr(self, "_ctx_vars", None):
+            return
+        show = self._ctx_show()
+        self._ctx_show_lbl.configure(text=show)
+        seq, beat = self._ctx_get("sequence"), self._ctx_get("beat")
+        cfg = self.cfg()
+        ready = bool(show) and self.tracker_ready()
+
+        def work():
+            if not ready:
+                return [], [], []
+            be = shot_tracker.backend(cfg)
+            seqs = be.sequences(show)
+            beats = be.beats(show, seq) if seq else []
+            shots = be.shots_in(show, seq, beat) if seq else []
+            return seqs, beats, shots
+
+        def done(res, err):
+            lists = res if res and not err else ([], [], [])
+            if err:
+                self.say(str(err), err=True)
+            for (key, _l), vals in zip(self.CTX_LEVELS, lists):
+                cb = self._ctx_boxes[key]
+                cb.configure(values=[shot_tracker.UNSET] + list(vals))
+                if self._ctx_get(key) and self._ctx_get(key) not in vals:
+                    # keep a launcher's value even if the list lacks it
+                    cb.configure(values=[shot_tracker.UNSET] + list(vals)
+                                 + [self._ctx_get(key)])
+            if then:
+                then()
+        self._bg(work, done)
+
+    def _ctx_changed(self, key):
+        """A drop-down was used: everything below it starts over."""
+        import shot_tracker
+        if self.app._pipeline_state is not None or not self._offer_work_save():
+            return self._ctx_sync()               # put the boxes back
+        order = [k for k, _l in self.CTX_LEVELS]
+        for k in order[order.index(key) + 1:]:
+            self._ctx_vars[k].set(shot_tracker.UNSET)
+        if not self._ctx_show():
+            self.say("Set the Show in Setup first (Setup \u2192 Shots).",
+                     err=True)
+            return self._ctx_sync()
+        self._ctx_fill(then=self._ctx_apply)
+
+    def _ctx_apply(self, read=True):
+        ctx = self.context()
+        if ctx is None or not self.cfg().get("storage"):
+            return
+        self.set_context(ctx, read=read, sync=False)
+
+    def _ctx_sync(self):
+        """The drop-downs as the script's Input has it."""
+        import shot_tracker
+        if not getattr(self, "_ctx_vars", None):
+            return
+        ctx = self.shot() or {}
+        if ctx.get("project") and ctx["project"] != self._ctx_show():
+            self._ctx_project = ctx["project"]
+        for key, _l in self.CTX_LEVELS:
+            self._ctx_vars[key].set(ctx.get(key) or shot_tracker.UNSET)
+        self._ctx_fill()
+
+    def set_context(self, ctx, read=True, sync=True):
+        """Work in this context (show, sequence, beat or shot level):
+        the Input reads its latest publish, Save and the Output go to
+        it. With nothing published there the Input keeps its file."""
+        import shot_tracker
+        ctx = dict(ctx)
+        ctx["task"] = ctx.get("task") or self.cfg().get("task") or ""
+        inp = the(self.script, "input")
+        had = inp.get("shot")
+        inp["shot"] = ctx
+        if sync:
+            self._ctx_sync()
+        if self.shot_mode and not ctx.get("shot"):
+            self._set_shot_mode(False)            # no shot, no shot work
+        self._work_sig = {}
+        self._loaded_preview.clear()
+        self.redraw()
+        self._block_refresh()
+        where = shot_tracker.shot_label(ctx)
+        if not read:
+            if had is None and inp.get("path"):
+                inp["manual"] = True
+            return
+        cfg = self.cfg()
+
+        def done(res, err):
+            if the(self.script, "input").get("shot") is not ctx:
+                return                            # changed again meanwhile
+            if err:
+                if inp.get("path"):
+                    inp["manual"] = True          # keep the file there is
+                inp.pop("publish", None)
+                self.redraw()
+                self._block_refresh()
+                return self.say(
+                    f"{where}: nothing published to read"
+                    + (f" for task \u201c{ctx['task']}\u201d" if ctx["task"] else "")
+                    + ". The script is saved here and the Output goes here; "
+                      "choose the input file on the Input node.")
+            path, pub = res
+            inp.pop("manual", None)
+            inp["publish"] = {"name": pub.get("name"),
+                              "version": pub.get("version")}
+            self.set_input(path, keep_shot=True)
+            self.say(f"{where} \u2014 reading {os.path.basename(path)}. Save "
+                     "and the Output go here too.")
+        self._bg(lambda: shot_tracker.resolve_input(cfg, ctx), done)
 
     # ── the ShotGrid key is not for everyone ─────────────────────────
     # The Script key is not shown in the settings window, and cannot be
@@ -3880,6 +4095,10 @@ class NodeGraphUI:
         import shot_tracker
         p = shot_tracker.save_config(self.setup_values())
         self._setup_msg.configure(text=f"Saved to {p}", fg="#66CC66")
+        try:
+            self._ctx_fill(then=lambda: self._ctx_apply(read=False))
+        except Exception:
+            pass
         self._setup_summary_refresh()
         self.redraw()
 
@@ -4109,7 +4328,8 @@ class NodeGraphUI:
                               "version": pub.get("version")}
             self.set_input(path, keep_shot=True)
             self._work_sig = {}
-            self.say(f"Input: {shot_tracker.shot_label(ctx)} — "
+            self._ctx_sync()
+            self.say(f"Input: {shot_tracker.shot_label(ctx)} \u2014 "
                      f"{os.path.basename(path)}. The Output goes to this "
                      "shot's folder.")
         self._bg(lambda: shot_tracker.resolve_input(cfg, ctx), done)
@@ -4299,7 +4519,8 @@ class NodeGraphUI:
                     self._work_sig[n["id"]] = work[2]
             self.pick_shot(title="Save the work under which shot?",
                            button="Save under this shot", on_pick=picked)
-        self.app._mkbtn(br, f"Save under {ctx['shot']}" if ctx else "Save beside the input",
+        self.app._mkbtn(br, f"Save under {shot_tracker.context_name(ctx)}"
+                        if ctx else "Save beside the input",
                         lambda: close("save"), bg="#0D1A0D",
                         fg="#66CC66").pack(side="left", padx=(0, 4))
         if self.tracker_ready():

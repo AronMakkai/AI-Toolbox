@@ -37,12 +37,15 @@ DEFAULTS = {
         "{storage}/{project}/Settings",
     "map_from": "",               # a path prefix as ShotGrid records it ...
     "map_to": "",                 # ... and what it is on this machine
+    # {context} is the show, down to whatever level is chosen:
+    # SHOW, SHOW/SEQ, SHOW/SEQ/BEAT or SHOW/SEQ/BEAT/SHOT.
     "output_template":
-        "{storage}/{project}/{sequence}/{shot}/{task}/studio_toolbox/v{version:03d}",
+        "{storage}/{context}/{task}/studio_toolbox/v{version:03d}",
     "work_template":
-        "{storage}/{project}/{sequence}/{shot}/studio_toolbox/work",
+        "{storage}/{context}/studio_toolbox/work",
     "plate_template":             # FolderBackend: where a task's publishes are
-        "{storage}/{project}/{sequence}/{shot}/{task}",
+        "{storage}/{context}/{task}",
+    "task": "plate",              # the task whose latest publish is read
     # ShotGrid / Flow Production Tracking
     "sg_url": "",                 # https://yourstudio.shotgrid.autodesk.com
     "sg_script": "",              # script name ...
@@ -53,6 +56,18 @@ DEFAULTS = {
     "sg_publish_type": "",        # only publishes of this type (blank = any)
     "sg_publish": False,          # register outputs in ShotGrid
 }
+
+# The templates of before there were levels: a settings file that still
+# holds one of these has not set a template, it only wrote the default.
+OLD_DEFAULTS = {
+    "output_template":
+        "{storage}/{project}/{sequence}/{shot}/{task}/studio_toolbox/v{version:03d}",
+    "work_template": "{storage}/{project}/{sequence}/{shot}/studio_toolbox/work",
+    "plate_template": "{storage}/{project}/{sequence}/{shot}/{task}",
+}
+LEVELS = ("project", "sequence", "beat", "shot")
+ENV_CONTEXT = "STUDIO_TOOLBOX_CONTEXT"    # SHOW/SEQUENCE/BEAT/SHOT, set by a launcher
+UNSET = "-"
 
 MOVIE_EXTS = (".mov", ".mp4", ".mxf", ".avi", ".mkv", ".m4v", ".webm")
 FRAME_EXTS = (".exr", ".png", ".tif", ".tiff", ".dpx", ".jpg", ".jpeg")
@@ -161,6 +176,8 @@ def _local_counts(k, v, site, show):
     default written out by an earlier save."""
     if v in ("", None):
         return not (k in site or k in show or DEFAULTS.get(k))
+    if OLD_DEFAULTS.get(k) == v:
+        return False
     if k in show and v == DEFAULTS.get(k):
         return False
     return True
@@ -219,19 +236,76 @@ def uses_shotgrid(cfg):
 
 # ── a shot, as the rest of the app carries it ────────────────────────
 
-def shot_context(project, sequence, shot, task="", **ids):
-    """{"project", "sequence", "shot", "task"} names, plus whatever ids
-    the backend needs to find them again (project_id, shot_id, task_id)."""
+def shot_context(project, sequence="", shot="", task="", beat="", **ids):
+    """The context work is done in: a show, and optionally a sequence,
+    a beat and a shot in it -- {"project", "sequence", "beat", "shot",
+    "task"} names (unset levels ""), plus whatever ids the backend
+    needs to find them again (project_id, shot_id, task_id). What is
+    read, where the script is saved and where the output goes all
+    follow the deepest level that is set."""
     d = {"project": str(project or ""), "sequence": str(sequence or ""),
-         "shot": str(shot or ""), "task": str(task or "")}
+         "beat": str(beat or ""), "shot": str(shot or ""),
+         "task": str(task or "")}
     d.update({k: v for k, v in ids.items() if v is not None})
     return d
+
+
+def context_level(ctx):
+    """"shot", "beat", "sequence" or "project": the deepest level set."""
+    for k in reversed(LEVELS):
+        if (ctx or {}).get(k):
+            return k
+    return None
+
+
+def context_name(ctx):
+    """The name of the deepest level set (a shot's code, else the
+    beat's, the sequence's, the show's)."""
+    k = context_level(ctx)
+    return ctx[k] if k else ""
+
+
+def context_parts(ctx):
+    return [_safe(ctx.get(k)) for k in LEVELS if (ctx or {}).get(k)]
+
+
+def context_text(ctx):
+    """SHOW/SEQUENCE/BEAT/SHOT with "-" for a level that is not set --
+    what a launcher passes (see parse_context)."""
+    vals = [(ctx or {}).get(k) or UNSET for k in LEVELS]
+    while len(vals) > 1 and vals[-1] == UNSET:
+        vals.pop()
+    return "/".join(vals)
+
+
+def parse_context(text, task=""):
+    """"SHOW", "SHOW/SEQ", "SHOW/SEQ/BEAT" or "SHOW/SEQ/BEAT/SHOT" as a
+    context; "-" (or nothing) leaves a level unset, so a shot straight
+    under a sequence is SHOW/SEQ/-/SHOT."""
+    parts = [p.strip() for p in str(text or "").strip().strip("/").split("/")]
+    parts = ["" if p in (UNSET, "") else p for p in parts]
+    if not parts or not parts[0] or len(parts) > 4:
+        raise ValueError("a context is written SHOW/SEQUENCE/BEAT/SHOT "
+                         "(use - for a level that is not set)")
+    parts += [""] * (4 - len(parts))
+    return shot_context(parts[0], parts[1], parts[3], task, beat=parts[2])
+
+
+def env_context(task=""):
+    """The context a launcher set in the environment, or None."""
+    text = os.environ.get(ENV_CONTEXT, "").strip()
+    if not text:
+        return None
+    try:
+        return parse_context(text, task)
+    except ValueError:
+        return None
 
 
 def shot_label(ctx):
     if not ctx:
         return ""
-    parts = [ctx.get("project"), ctx.get("sequence"), ctx.get("shot")]
+    parts = [ctx.get(k) for k in LEVELS]
     s = " / ".join(p for p in parts if p)
     return s + (f"  ·  {ctx['task']}" if ctx.get("task") else "")
 
@@ -258,7 +332,9 @@ def fill(template, cfg, ctx, **extra):
     vals = {"storage": str(cfg.get("storage") or "").rstrip("/"),
             "project": _safe(ctx.get("project")),
             "sequence": _safe(ctx.get("sequence")),
+            "beat": _safe(ctx.get("beat")),
             "shot": _safe(ctx.get("shot")),
+            "context": "/".join(context_parts(ctx)),
             "task": _safe(ctx.get("task")) or "main",
             "version": 1}
     vals.update(extra)
@@ -288,7 +364,7 @@ def output_version(path):
 def work_dir(cfg, ctx, fallback=None):
     """Where a shot's hand work is kept. With no shared storage set, it
     sits beside the shot's input (`fallback`, a path) instead."""
-    if cfg.get("storage") and ctx and ctx.get("shot"):
+    if cfg.get("storage") and ctx and ctx.get("project"):
         return fill(cfg.get("work_template") or DEFAULTS["work_template"],
                     cfg, ctx)
     if fallback:
@@ -387,18 +463,64 @@ class FolderBackend:
     def projects(self):
         return [{"name": d, "id": None} for d in self._dirs(self.root)]
 
+    # What is a level and what is a task's folder is read off the
+    # folders themselves: a task folder holds versions (v001 ...) or
+    # the frames / movie; a beat holds shots; a shot holds task folders.
+    RESERVED = ("studio_toolbox", "settings", "adw")
+
+    def _is_task(self, path):
+        try:
+            names = os.listdir(path)
+        except Exception:
+            return False
+        for f in names:
+            if re.match(r"^v\d+$", f, re.I):
+                return True
+            if os.path.splitext(f)[1].lower() in FRAME_EXTS + MOVIE_EXTS:
+                return True
+        return False
+
+    def _levels(self, path):
+        """The folders in `path` that are a level down (not a task's
+        folder, not the app's own)."""
+        return [d for d in self._dirs(path)
+                if d.lower() not in self.RESERVED
+                and not self._is_task(os.path.join(path, d))]
+
+    def sequences(self, project):
+        return self._levels(os.path.join(self.root, project))
+
+    def beats(self, project, sequence):
+        """The beats of a sequence: its folders that hold shots."""
+        base = os.path.join(self.root, project, sequence)
+        return [d for d in self._levels(base)
+                if self._levels(os.path.join(base, d))]
+
+    def shots_in(self, project, sequence, beat=""):
+        """The shots of a beat -- or, with no beat, the shots that sit
+        straight under the sequence."""
+        base = os.path.join(self.root, project, sequence)
+        if beat:
+            return self._levels(os.path.join(base, beat))
+        return [d for d in self._levels(base)
+                if not self._levels(os.path.join(base, d))]
+
     def shots(self, project):
         out = []
-        base = os.path.join(self.root, project)
-        for seq in self._dirs(base):
-            for sh in self._dirs(os.path.join(base, seq)):
+        for seq in self.sequences(project):
+            for sh in self.shots_in(project, seq):
                 out.append(shot_context(project, seq, sh))
+            for beat in self.beats(project, seq):
+                for sh in self.shots_in(project, seq, beat):
+                    out.append(shot_context(project, seq, sh, beat=beat))
         return out
 
     def tasks(self, ctx):
-        base = os.path.join(self.root, ctx["project"], ctx["sequence"], ctx["shot"])
+        base = os.path.join(self.root, *[ctx.get(k) for k in LEVELS
+                                         if ctx.get(k)])
         return [{"name": d, "id": None} for d in self._dirs(base)
-                if d != "studio_toolbox"]
+                if d.lower() not in self.RESERVED
+                and self._is_task(os.path.join(base, d))]
 
     def latest_publish(self, ctx):
         tpl = self.cfg.get("plate_template") or DEFAULTS["plate_template"]
@@ -487,6 +609,22 @@ class ShotgunBackend:
                              r.get("code"), shot_id=r["id"],
                              project_id=proj["id"]) for r in rows]
 
+    # Sequences and their shots come from ShotGrid. A beat is not a
+    # stock ShotGrid level, so beats -- and anything read at show,
+    # sequence or beat level -- come from the folders on storage.
+    def sequences(self, project):
+        return sorted({s["sequence"] for s in self.shots(project)
+                       if s["sequence"]})
+
+    def beats(self, project, sequence):
+        return FolderBackend(self.cfg).beats(project, sequence)
+
+    def shots_in(self, project, sequence, beat=""):
+        if beat:
+            return FolderBackend(self.cfg).shots_in(project, sequence, beat)
+        return [s["shot"] for s in self.shots(project)
+                if s["sequence"] == sequence]
+
     def _shot_entity(self, ctx):
         if ctx.get("shot_id"):
             return {"type": "Shot", "id": ctx["shot_id"]}
@@ -520,6 +658,8 @@ class ShotgunBackend:
     def latest_publish(self, ctx):
         """The newest Published File on the shot's task (highest version,
         then most recent), or None."""
+        if not ctx.get("shot"):          # show / sequence / beat level
+            return FolderBackend(self.cfg).latest_publish(ctx)
         filters = [["entity", "is", self._shot_entity(ctx)]]
         task = self._task_entity(ctx)
         if task:
@@ -546,6 +686,8 @@ class ShotgunBackend:
     def publish(self, ctx, folder, name, version, description=""):
         """Register a finished output: a Version for review and a
         Published File other tools can pick up. Returns their ids."""
+        if not ctx.get("shot"):
+            return None                   # only a shot's output is registered
         shot = self._shot_entity(ctx)
         task = self._task_entity(ctx)
         proj = {"type": "Project", "id": ctx["project_id"]}
