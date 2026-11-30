@@ -10,6 +10,7 @@ ticked modules in order, each one's output folder feeding the next,
 exactly as the tabs would. A movie is converted by MOV -> EXR first.
 
     python pipeline.py run --script chain.stscript [--input shot.mov]
+    python pipeline.py run --script chain.stscript --context SHOW/SEQ/BEAT/SHOT
     python pipeline.py list
     python pipeline.py show --preset NAME-or-file.json
     python pipeline.py run --preset NAME-or-file.json --input shot.mov
@@ -88,7 +89,17 @@ def cmd_run_script(args):
     except Exception as ex:
         sys.exit(f"could not read script {args.script!r}: {ex}")
     shot = None
-    if getattr(args, "shot", None):
+    if getattr(args, "context", None):
+        # SHOW/SEQUENCE/BEAT/SHOT ("-" = not set): the level the script
+        # reads from, and writes to -- what a launcher passes.
+        try:
+            import shot_tracker
+            task = args.task or shot_tracker.load_config(
+                project=args.context.split("/")[0]).get("task") or ""
+            shot = shot_tracker.parse_context(args.context, task)
+        except Exception as ex:
+            sys.exit(f"--context: {ex}")
+    elif getattr(args, "shot", None):
         try:
             import shot_tracker
             shot = shot_tracker.parse_shot(args.shot, args.task or "")
@@ -192,7 +203,12 @@ def main(argv=None):
     rp.add_argument("--shot", metavar="PROJECT/SEQUENCE/SHOT",
                     help="with --script: run on this shot -- reads its latest "
                          "publish, writes to its folder on shared storage")
-    rp.add_argument("--task", help="with --shot: the task whose publish is read")
+    rp.add_argument("--context", metavar="SHOW/SEQUENCE/BEAT/SHOT",
+                    help="with --script: run at this level (use - for a level "
+                         "not set, stop early for a higher level: SHOW/SEQ) -- "
+                         "reads its latest publish, writes to its folder")
+    rp.add_argument("--task", help="with --shot / --context: the task whose "
+                                   "publish is read")
     rp.add_argument("--output", metavar="DIR",
                     help="with --script: the folder its Output node writes to")
     rp.add_argument("--preset", help="preset name or .json path")
