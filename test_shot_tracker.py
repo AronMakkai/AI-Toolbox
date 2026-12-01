@@ -94,7 +94,12 @@ class TestConfigAndTemplates(unittest.TestCase):
         cfg = dict(stk.DEFAULTS, storage=root)
         ctx = stk.shot_context("SHOWA", "sq01", "sh010", "comp")
         out = stk.output_dir(cfg, ctx)
-        self.assertEqual(out, os.path.join(root, "SHOWA/sq01/sh010/comp/studio_toolbox/v001"))
+        # read from one task (comp), written under the output task
+        self.assertEqual(out, os.path.join(root, "SHOWA/sq01/sh010/Expansion/studio_toolbox/v001"))
+        self.assertEqual(stk.output_dir(dict(cfg, out_task=""), ctx),
+                         os.path.join(root, "SHOWA/sq01/sh010/comp/studio_toolbox/v001"))
+        self.assertEqual(stk.out_context(cfg, dict(ctx, task_id=7)),
+                         dict(ctx, task="Expansion"))
         os.makedirs(out)
         self.assertTrue(stk.output_dir(cfg, ctx).endswith("v002"))     # next free
         self.assertEqual(stk.output_version(out), 1)
@@ -197,10 +202,16 @@ class TestShotgunBackend(unittest.TestCase):
         ctx = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
         r = be.publish(ctx, out, "StudioToolbox", 3, "a script")
         self.assertEqual(r["code"], "sh010_StudioToolbox_v003")
-        ver, pub = sg.created
+        # Published under the Expansion task -- made on the shot, as it
+        # was not there -- whatever task the shot was read from.
+        task, ver, pub = sg.created
+        self.assertEqual((task["type"], task["content"], task["entity"]),
+                         ("Task", "Expansion", {"type": "Shot", "id": 101}))
         self.assertEqual((ver["type"], pub["type"]), ("Version", "PublishedFile"))
         self.assertEqual(ver["entity"], {"type": "Shot", "id": 101})
-        self.assertEqual(ver["sg_task"], {"type": "Task", "id": 502})
+        self.assertEqual(ver["sg_task"]["id"], task["id"])
+        self.assertEqual(pub["task"]["id"], task["id"])
+        self.assertEqual(r["task"], "Expansion")
         self.assertTrue(ver["sg_path_to_frames"].endswith("v003/StudioToolbox.%04d.exr"))
         self.assertEqual(pub["version_number"], 3)
         self.assertEqual(pub["version"], {"type": "Version", "id": ver["id"]})
@@ -352,11 +363,11 @@ class TestShotsThroughAScript(unittest.TestCase):
             self.assertEqual(app.launched[0][1],
                              os.path.join(root, "SHOWA/sq01", sh, "plate/v002"))
             self.assertEqual(out["n2"], os.path.join(
-                root, "SHOWA/sq01", sh, "plate/studio_toolbox/v001"))
+                root, "SHOWA/sq01", sh, "Expansion/studio_toolbox/v001"))
             self.assertEqual(len(ng.frame_files(out["n2"])), 3)
         # The plates are untouched and no working folder is left behind.
         self.assertEqual(sorted(os.listdir(os.path.join(root, "SHOWA/sq01/sh010/plate"))),
-                         ["studio_toolbox", "v001", "v002"])
+                         ["v001", "v002"])
 
     def test_a_shot_with_nothing_published_is_refused_with_the_reason(self):
         root = storage()
@@ -376,7 +387,7 @@ class TestShotsThroughAScript(unittest.TestCase):
         app = RunApp(root)
         ok, out = self._run(s, app, cfg=cfg)
         self.assertEqual(app.launched[0][1], v1)                # not swapped for v002
-        self.assertIn("/sh010/plate/studio_toolbox/v001", out["n2"])
+        self.assertIn("/sh010/Expansion/studio_toolbox/v001", out["n2"])
         # Not manual: the latest publish is looked up at run time.
         ng.the(s, "input").pop("manual")
         app = RunApp(root)
@@ -505,15 +516,28 @@ class TestShotsThroughAScript(unittest.TestCase):
         real = stk.backend
         with um.patch.object(stk, "backend", lambda c=None, connection=None: real(c, sg)):
             app = RunApp(root)
-            ok, _o = self._run(s, app, shot=dict(ctx), cfg=cfg)
+            ok, _o = self._run(s, app, shot=dict(ctx), cfg=dict(cfg, sg_publish=False))
             self.assertTrue(ok, app.logs)
-            self.assertEqual(sg.created, [])                    # off by default
+            self.assertEqual(sg.created, [])                    # switched off in Setup
             app = RunApp(root)
-            ok, out = self._run(s, app, shot=dict(ctx), cfg=dict(cfg, sg_publish=True))
+            ok, out = self._run(s, app, shot=dict(ctx), cfg=cfg)   # on by default
             self.assertTrue(ok, app.logs)
-        self.assertEqual([c["type"] for c in sg.created], ["Version", "PublishedFile"])
-        self.assertEqual(sg.created[0]["code"], "sh010_StudioToolbox_v002")
-        self.assertTrue(any("published to ShotGrid" in m for m in app.logs))
+        self.assertEqual([c["type"] for c in sg.created],
+                         ["Task", "Version", "PublishedFile"])
+        self.assertEqual(sg.created[1]["code"], "sh010_StudioToolbox_v002")
+        self.assertIn("/sh010/Expansion/studio_toolbox/v002", out["n2"])
+        self.assertTrue(any("published to ShotGrid" in m and "under task Expansion" in m
+                            for m in app.logs))
+        # A settings file from before publishing was the default: its
+        # "no" was only the old default written out.
+        tmp = tempfile.mkdtemp()
+        user = os.path.join(tmp, "u.json")
+        with open(user, "w") as fh:
+            json.dump({"storage": root, "sg_publish": False, "settings_version": 2}, fh)
+        self.assertTrue(stk.load_config(user, site={})["sg_publish"])
+        stk.save_config(dict(stk.load_config(user, site={}), sg_publish=False),
+                        user, site={})
+        self.assertFalse(stk.load_config(user, site={})["sg_publish"])   # a choice now
 
 
 class TestStudioKey(unittest.TestCase):
@@ -736,7 +760,7 @@ class TestContextLevels(unittest.TestCase):
             self.assertEqual(stk.context_text(ctx), text)
             base = os.path.join(root, *rel.split("/"))
             self.assertEqual(stk.output_dir(cfg, ctx),
-                             os.path.join(base, "plate", "studio_toolbox", "v001"))
+                             os.path.join(base, "Expansion", "studio_toolbox", "v001"))
             self.assertEqual(stk.work_dir(cfg, ctx),
                              os.path.join(base, "studio_toolbox", "work"))
         path, pub = stk.resolve_input(cfg, stk.parse_context("SHOWA/sq01", "plate"))
@@ -801,7 +825,7 @@ class TestContextLevels(unittest.TestCase):
         app.drain()
         ok, out = done[0]
         self.assertTrue(ok, app.logs)
-        self.assertEqual(out["n2"], os.path.join(root, "SHOWA", "sq01", "plate",
+        self.assertEqual(out["n2"], os.path.join(root, "SHOWA", "sq01", "Expansion",
                                                  "studio_toolbox", "v001"))
 
 

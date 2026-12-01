@@ -1369,7 +1369,10 @@ def _start_output(app, st, n, cur):
                                 + str(script.get("name") or ""))
                 if r:
                     st["published"] = r
-                    app._pipeline_log(f"  published to ShotGrid as {r['code']}")
+                    app._pipeline_log(
+                        f"  published to ShotGrid as {r['code']}"
+                        + (f" under task {r['task']}" if r.get("task")
+                           else " (no task to link it to)"))
             except Exception as ex:
                 app._pipeline_log(f"  ShotGrid publish failed: {ex}")
     t = threading.Thread(target=work, daemon=True)
@@ -3893,6 +3896,9 @@ class NodeGraphUI:
          "Where a shot's paint, SAM 3 clicks and edited markers are kept", True),
         ("Show settings in", "show_settings",
          "The folder a show keeps its shared settings file in", True),
+        ("Publish under task", "out_task",
+         "The task results and work files are written and published "
+         "under.  Normally: Expansion", True),
         ("Task to read", "task",
          "The task whose newest publish the Input reads at the chosen "
          "level.  Normally: Generation", True),
@@ -4754,7 +4760,8 @@ class NodeGraphUI:
                          ).pack(fill="x", padx=(136, 0))
         self._setup_publish = tk.BooleanVar(value=bool(cfg.get("sg_publish")))
         tk.Checkbutton(
-            adv, text="Also add every result to ShotGrid as a new Version",
+            adv, text="Publish every result to ShotGrid (a Version and a "
+                      "Published File on the shot)",
             variable=self._setup_publish, bg=at.S, fg=at.W, selectcolor=at.BD,
             activebackground=at.S, activeforeground=at.W, font=at.FSM,
             highlightthickness=0, bd=0, anchor="w").pack(anchor="w", pady=(8, 2))

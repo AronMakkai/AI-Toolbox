@@ -46,6 +46,7 @@ DEFAULTS = {
     "plate_template":             # FolderBackend: where a task's publishes are
         "{storage}/{context}/{task}",
     "task": "Generation",         # the task whose latest publish is read
+    "out_task": "Expansion",      # the task results and work files are published under
     # ShotGrid / Flow Production Tracking
     "sg_url": "",                 # https://yourstudio.shotgrid.autodesk.com
     "sg_script": "",              # script name ...
@@ -57,7 +58,7 @@ DEFAULTS = {
     "sg_workfile_type":           # the publish type a saved script is registered as
         "Expansion Workfile",
     "sg_beat_field": "",          # the Shot field that holds its beat (blank = find it)
-    "sg_publish": False,          # register outputs in ShotGrid
+    "sg_publish": True,          # register outputs in ShotGrid
 }
 
 # The templates of before there were levels: a settings file that still
@@ -71,14 +72,20 @@ OLD_DEFAULTS = {
 # Settings files carry a version. Before 2 the task read by default
 # was "plate", and every save wrote it out: in such a file "plate" is
 # that old default, not a choice.
-SETTINGS_VERSION = 2
+# Before 3, results were not registered in ShotGrid unless asked, and
+# every save wrote that "no" out: in such a file it is the old default.
+SETTINGS_VERSION = 3
 OLD_TASK = "plate"
 
 
 def _drop_stale(d, version):
-    if int(version or 1) < 2 and d.get("task") == OLD_TASK:
+    version = int(version or 1)
+    if version < 2 and d.get("task") == OLD_TASK:
         d = dict(d)
         d.pop("task")
+    if version < 3 and d.get("sg_publish") is False:
+        d = dict(d)
+        d.pop("sg_publish")
     return d
 
 
@@ -364,9 +371,22 @@ def fill(template, cfg, ctx, **extra):
     return lead + "/".join(p for p in out.split("/") if p)
 
 
+def out_context(cfg, ctx):
+    """The context a result is written and published under: the same
+    level, on the output task (Setup's "Publish under task" -- what is
+    read comes from one task, what is made goes to another)."""
+    task = str(cfg.get("out_task") or "").strip()
+    if not ctx or not task or task == ctx.get("task"):
+        return ctx
+    out = dict(ctx, task=task)
+    out.pop("task_id", None)             # that id was the read task's
+    return out
+
+
 def output_dir(cfg, ctx):
     """The folder a script's result goes to for this shot: the output
-    template at the next free version."""
+    template, on the output task, at the next free version."""
+    ctx = out_context(cfg, ctx)
     tpl = cfg.get("output_template") or DEFAULTS["output_template"]
     if "{version" not in tpl:
         return fill(tpl, cfg, ctx)
@@ -804,13 +824,26 @@ class ShotgunBackend:
                           order=[{"field_name": "content", "direction": "asc"}])
         return [{"name": r.get("content"), "id": r["id"]} for r in rows]
 
-    def _task_entity(self, ctx):
+    def _task_entity(self, ctx, create=False):
+        """The shot's task of that name. `create`: a task to publish
+        under is made on the shot when it is not there yet."""
         if ctx.get("task_id"):
             return {"type": "Task", "id": ctx["task_id"]}
         if not ctx.get("task"):
             return None
-        rows = self._find("Task", [["entity", "is", self._shot_entity(ctx)],
+        shot = self._shot_entity(ctx)
+        rows = self._find("Task", [["entity", "is", shot],
                                    ["content", "is", ctx["task"]]], ["content"])
+        if not rows and create:
+            try:
+                made = self.sg.create("Task", {
+                    "content": ctx["task"], "entity": shot,
+                    "project": {"type": "Project", "id": ctx["project_id"]}})
+                rows = [made]
+            except Exception as ex:
+                raise TrackerError(
+                    f"No task {ctx['task']!r} on {ctx['shot']!r}, and it "
+                    f"could not be created ({ex})")
         if not rows:
             raise TrackerError(f"No task {ctx['task']!r} on {ctx['shot']!r}")
         ctx["task_id"] = rows[0]["id"]
@@ -1018,9 +1051,10 @@ class ShotgunBackend:
                                     else "")
                     + "Studio Toolbox script" + (f" \u2014 beat {ctx['beat']}"
                                                  if ctx.get("beat") else "")}
+            ctx = out_context(self.cfg, ctx)       # under the output task
             if ctx.get("shot") and ctx.get("task"):
                 try:
-                    task = self._task_entity(ctx)
+                    task = self._task_entity(ctx, create=True)
                     if task:
                         data["task"] = task
                 except TrackerError:
@@ -1038,8 +1072,12 @@ class ShotgunBackend:
         Published File other tools can pick up. Returns their ids."""
         if not ctx.get("shot"):
             return None                   # only a shot's output is registered
+        ctx = out_context(self.cfg, ctx)  # under the output task
         shot = self._shot_entity(ctx)
-        task = self._task_entity(ctx)
+        try:
+            task = self._task_entity(ctx, create=True)
+        except TrackerError:
+            task = None                   # published on the shot, unlinked
         proj = {"type": "Project", "id": ctx["project_id"]}
         code = f"{ctx['shot']}_{name}_v{int(version):03d}"
         frames = sorted(f for f in os.listdir(folder)
@@ -1062,7 +1100,8 @@ class ShotgunBackend:
             pub = self.sg.create("PublishedFile", pdata)
         except Exception as ex:
             raise TrackerError(f"ShotGrid publish failed: {ex}")
-        return {"version_id": ver["id"], "publish_id": pub["id"], "code": code}
+        return {"version_id": ver["id"], "publish_id": pub["id"], "code": code,
+                "task": ctx.get("task") if task else None}
 
 
 def backend(cfg=None, connection=None):
