@@ -1855,6 +1855,7 @@ class NodeGraphUI:
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
         self._bind_unlock()
+        self.app._tl_pick_hook = self._frame_picked
         self._make_shot_tile()
         self._make_context_bar()
         self._make_block_tab()
@@ -2002,6 +2003,69 @@ class NodeGraphUI:
         self._view_idx = int(i)
         self._view_load()
 
+    # ── one playhead for every node ──────────────────────────────────
+    # Each module has a timeline of its own; the graph keeps them on
+    # the same frame. Frame 10 on the Input is frame 10 on whatever
+    # node is opened next. And a timeline opens on the WHOLE shot: the
+    # range slider is set to the clip's full length when a clip is
+    # first shown in a module (the modules' own default is a 22-frame
+    # window).
+    TIMELINES = {"exr": "exr_frame_cb", "smudge": "sm_frame_cb",
+                 "organic": "organic_frame_cb", "fixframes": "ff_frame_cb",
+                 "sam": "sam_frame_cb", "upscale": "_usc_tl_proxy",
+                 "upstudio": "_ups_tl_proxy", "detail": "_det_tl_proxy"}
+    RANGE_BARS = {"smudge": "sm_range_bar", "organic": "organic_range_bar",
+                  "fixframes": "ff_range_bar", "upscale": "usc_range_bar",
+                  "upstudio": "ups_range_bar", "detail": "det_range_bar"}
+    _frame = 0
+
+    def _frame_picked(self, _timeline, i):
+        """The user moved a playhead (any module's, or the Input's)."""
+        self._frame = int(i)
+
+    def _follow_frame(self, module, tries=12):
+        """Bring the module being shown onto the shared frame, once its
+        clip is loaded (some modules load on a thread: wait for it)."""
+        app = self.app
+        tl = getattr(app, self.TIMELINES.get(module, ""), None)
+        if tl is None:
+            return
+        try:
+            n = tl.frame_count()
+        except Exception:
+            return
+        if not n:
+            if tries > 0:
+                app.after(250, lambda: self._follow_frame(module, tries - 1))
+            return
+        shown = self.__dict__.setdefault("_framed", {})
+        key = (self._loaded_preview.get(module), n)
+        if shown.get(module) != key:             # a clip new to this module
+            shown[module] = key
+            rb = getattr(app, self.RANGE_BARS.get(module, ""), None)
+
+            def frame_it():
+                # (a module that loads on a thread resets its slider to
+                # the 22-frame default when it lands: put it right then
+                # too, but leave alone a range the user has set since)
+                try:
+                    if rb is None:
+                        return tl.set_view(0, tl.frame_count())
+                    m = tl.frame_count()
+                    if rb.get_range() == (0, min(m, 22)) and m > 22:
+                        rb.set_view(0, m)        # the whole shot in view
+                except Exception:
+                    pass
+            frame_it()
+            for ms in (400, 1000, 2000):
+                app.after(ms, frame_it)
+        want = min(max(0, int(self._frame)), n - 1)
+        try:
+            if tl.current() != want:
+                tl.go(want)
+        except Exception:
+            pass
+
     def _view_open(self, n):
         """Point the viewer at the Input's file (a frame folder or a
         movie) and show its first frame."""
@@ -2074,7 +2138,9 @@ class NodeGraphUI:
             if fresh:
                 self._view_tl.set_frames(
                     st["names"] or [f"frame {i + 1}" for i in range(st["n"])])
-                self._view_tl.select(min(self._view_idx, st["n"] - 1))
+            # the frame the user is on, wherever they were last
+            self._view_idx = min(max(0, int(self._frame)), st["n"] - 1)
+            self._view_tl.select(self._view_idx)
             self._view_load()
         self._bg(probe, done)
 
@@ -3148,6 +3214,7 @@ class NodeGraphUI:
                 n["settings"] = collect_settings(self.app, module)
             self.app.show(module)
             self._preview(n, module)
+            self._follow_frame(module)
             if n["type"] in SHOT_SPECIFIC and not again:
                 self._ff_edited = False
                 self._load_work(n)
@@ -3229,6 +3296,7 @@ class NodeGraphUI:
         try:
             getattr(app, accept)(p)
             self._loaded_preview[module] = p
+            self.__dict__.setdefault("_framed", {}).pop(module, None)  # frame it anew
         except Exception as ex:
             self.say(f"Could not preview {os.path.basename(p)}: {ex}", err=True)
 
