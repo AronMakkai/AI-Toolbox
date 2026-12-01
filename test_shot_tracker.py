@@ -1132,6 +1132,11 @@ class TestWorkfilePublish(unittest.TestCase):
         self.assertEqual(row["published_file_type"], {"type": "PublishedFileType", "id": 70})
         self.assertEqual(row["path"], {"local_path": res["path"]})
         self.assertEqual(row["task"]["type"], "Task")
+        self.assertEqual(row["description"], "Studio Toolbox script")
+        be.publish_workfile(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
+                            self._file(), "note", "  Fixed the held frames.  ")
+        self.assertEqual(sg.created[-1]["description"],
+                         "Fixed the held frames.\n\nStudio Toolbox script")
         # Saved again: the next version, the first copy untouched.
         sg.old = 1
         res2 = be.publish_workfile(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
@@ -1168,7 +1173,10 @@ class TestWorkfilePublish(unittest.TestCase):
                 stk.shot_context("SHOWA", "sq01", "sh010"), self._file(), "sh010")
         self.assertIn("Ask a ShotGrid admin", str(cm.exception))
         self.assertIsNone(stk.FolderBackend(cfg).publish_workfile({}, "/x", "x"))
-        self.assertTrue(hasattr(ng.NodeGraphUI, "_publish_workfile"))
+        for name in ("publish_workfile", "_do_publish_workfile", "_publish_workfile"):
+            self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
+        import inspect
+        self.assertNotIn("_publish_workfile", inspect.getsource(ng.NodeGraphUI.save))
 
 
 if __name__ == "__main__":

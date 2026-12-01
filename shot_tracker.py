@@ -987,9 +987,11 @@ class ShotgunBackend:
                     "entity": entity, "version_number": version,
                     "published_file_type": ptype,
                     "path": {"local_path": copy},
-                    "description": description or
-                    ("Studio Toolbox script" + (f" \u2014 beat {ctx['beat']}"
-                                                if ctx.get("beat") else ""))}
+                    "description": ((description.strip() + "\n\n")
+                                    if description and description.strip()
+                                    else "")
+                    + "Studio Toolbox script" + (f" \u2014 beat {ctx['beat']}"
+                                                 if ctx.get("beat") else "")}
             if ctx.get("shot") and ctx.get("task"):
                 try:
                     task = self._task_entity(ctx)

@@ -1814,6 +1814,8 @@ class NodeGraphUI:
                             fg="#66CC66")
         link(top, "\u25b6 Execute node", lambda e: self.execute(), fg=COL_EXR)
         link(top, "Save", lambda e: self.save())
+        link(top, "Publish workfile", lambda e: self.publish_workfile(),
+             fg=COL_EXR)
         link(top, "Save as\u2026", lambda e: self.save(ask=True))
         link(top, "Load", lambda e: self.load())
         link(top, "New", lambda e: self.new())
@@ -3269,13 +3271,89 @@ class NodeGraphUI:
         self.say(f"Saved {p}   \u2014   run without the UI:  "
                  f"pipeline.py run --script \"{p}\"")
         self.redraw()
-        self._publish_workfile(p)
         return p
 
-    def _publish_workfile(self, p):
-        """A saved script is also registered in ShotGrid as the
-        context's work file (when ShotGrid is set up and there is a
-        context). The save itself has already happened either way."""
+    def publish_workfile(self):
+        """The Publish workfile button: ask for a note, save the script
+        into the chosen show / sequence / beat (or shot), and register
+        it in ShotGrid as that level's work file with the note."""
+        import shot_tracker
+        at = self.at
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        ctx, cfg = self.shot(), self.cfg()
+        if not ctx or not cfg.get("storage"):
+            return self.say("Publish needs a show: set the Shows folder and "
+                            "the Show in Setup first.", err=True)
+        if not shot_tracker.uses_shotgrid(cfg):
+            return self.say("Publish needs ShotGrid: fill in the site "
+                            "address and script in Setup first. (Save keeps "
+                            "the script in the folder without it.)", err=True)
+        where = shot_tracker.shot_label(dict(ctx, task=""))
+        kind = cfg.get("sg_workfile_type") or "Expansion Workfile"
+        old = getattr(self, "_pubnote_win", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        w = tk.Toplevel(self.app)
+        self._pubnote_win = w
+        w.title("Publish workfile")
+        w.configure(bg=at.BG)
+        w.geometry("560x360")
+        w.transient(self.app)
+        tk.Label(w, text=f"Publish to  {where}", font=("Futura", 13),
+                 bg=at.BG, fg=at.W, anchor="w").pack(fill="x", padx=16,
+                                                     pady=(14, 2))
+        tk.Label(w, text=f"The script is saved there and registered in "
+                         f"ShotGrid as a new version of its {kind}.",
+                 font=at.FSM, bg=at.BG, fg=at.G, anchor="w", justify="left",
+                 wraplength=520).pack(fill="x", padx=16)
+        tk.Label(w, text="Notes \u2014 what changed, what to look at. They "
+                         "go on the publish in ShotGrid.",
+                 font=at.FSM, bg=at.BG, fg="#DDAA44", anchor="w",
+                 justify="left", wraplength=520).pack(fill="x", padx=16,
+                                                      pady=(12, 2))
+        txt = tk.Text(w, height=8, bg=at.S2, fg=at.W, insertbackground=at.W,
+                      font=at.FSM, relief="flat", wrap="word", padx=8, pady=6,
+                      highlightthickness=1, highlightbackground=at.BD)
+        txt.pack(fill="both", expand=True, padx=16)
+        msg = tk.Label(w, text="", font=at.FSM, bg=at.BG, fg="#FF6666",
+                       anchor="w", justify="left", wraplength=520)
+        msg.pack(fill="x", padx=16, pady=(4, 0))
+        br = tk.Frame(w, bg=at.BG)
+        br.pack(fill="x", padx=16, pady=10)
+        asked = {"empty": False}
+
+        def go():
+            notes = txt.get("1.0", "end").strip()
+            if not notes and not asked["empty"]:
+                # The reminder: once. A second press publishes without.
+                asked["empty"] = True
+                txt.focus_set()
+                return msg.configure(
+                    text="No notes yet. Add a line about what changed \u2014 "
+                         "or press Publish again to publish without notes.")
+            w.destroy()
+            self._do_publish_workfile(notes)
+        self.app._mkbtn(br, "Publish", go, bg="#0D1A0D", fg="#66CC66").pack(
+            side="left", padx=(0, 4))
+        self.app._mkbtn(br, "Cancel", w.destroy).pack(side="left")
+        self._pubnote = {"text": txt, "go": go, "msg": msg}
+        try:
+            w.lift()
+            txt.focus_set()
+        except Exception:
+            pass
+        return w
+
+    def _do_publish_workfile(self, notes):
+        p = self.save()                      # into the context's work folder
+        if not p:
+            return
+        self._publish_workfile(p, notes)
+
+    def _publish_workfile(self, p, notes=""):
+        """Register a saved script in ShotGrid as the context's work
+        file, with the artist's notes."""
         import shot_tracker
         ctx, cfg = self.shot(), self.cfg()
         if not ctx or not shot_tracker.uses_shotgrid(cfg):
@@ -3283,6 +3361,7 @@ class NodeGraphUI:
         ctx = dict(ctx)
         name = os.path.splitext(os.path.basename(p))[0]
         where = shot_tracker.shot_label(dict(ctx, task=""))
+        self.say(f"Publishing {name} to {where}\u2026")
 
         def done(res, err):
             if err:
@@ -3293,7 +3372,7 @@ class NodeGraphUI:
                          f"{res['type']} v{res['version']:03d} on {where}  "
                          f"({os.path.basename(res['path'])}).")
         self._bg(lambda: shot_tracker.backend(cfg).publish_workfile(
-            ctx, p, name), done)
+            ctx, p, name, notes), done)
 
     def load(self, path=None):
         if not path:
