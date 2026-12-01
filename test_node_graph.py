@@ -752,6 +752,25 @@ class TestColourAtTheEnds(unittest.TestCase):
         self.assertEqual((a.exr_csp_var.get(), a.exr_out_var.get()),
                          ("Display PQ / Rec.2020", "Working ACEScg (AP1)"))
         self.assertEqual(set(ng.CS_VARS), set(m for m in ng._MODULE.values() if m))
+        # A node opened on the Input's own files reads them as the Input
+        # says (what the Input shows is what the node shows); on a
+        # node's result or the working copy it reads the tag (Auto).
+        a.ff_cs_var, a.ff_cs_out_var = V("Auto"), V("Same as input")
+        a._ng_in_colour = "Scene-linear Rec.709"
+        ng.force_working_colour(a, "fixframes", raw=True)
+        self.assertEqual(a.ff_cs_var.get(), "Scene-linear Rec.709")
+        ng.force_working_colour(a, "fixframes")
+        self.assertEqual(a.ff_cs_var.get(), "Auto")
+        a._ng_in_colour = None
+        ng.force_working_colour(a, "fixframes", raw=True)
+        self.assertEqual(a.ff_cs_var.get(), "Auto")
+        # ...and those controls are not part of what a node stores.
+        class C:
+            def _pipeline_prefixes(self, m): return ("ff",)
+            def _project_collect_vars(self, pre):
+                return {"ff_cs_var": "x", "ff_cs_out_var": "y", "ff_sens": 1.0}
+            def _pipeline_state_collect(self, m): return None
+        self.assertEqual(ng.collect_settings(C(), "fixframes"), {"vars": {"ff_sens": 1.0}})
         # The Input's colour is part of what a cached result depends on.
         s, (n,) = chain("upscale", path="/a/plate")
         sig = ng.node_signature(s, n, "/a/plate")

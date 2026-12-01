@@ -769,6 +769,11 @@ def collect_settings(app, module):
     for pre in tuple(app._pipeline_prefixes(module)) \
             + EXTRA_PREFIXES.get(module, ()):
         v.update(app._project_collect_vars(pre))
+    # The module's own colour controls are not the node's to keep: the
+    # graph holds them (force_working_colour).
+    for name in CS_VARS.get(module, ()):
+        for key in (name, name[:-4] if name.endswith("_var") else name):
+            v.pop(key, None)
     d = {"vars": v}
     st = app._pipeline_state_collect(module)
     if st:
@@ -776,25 +781,32 @@ def collect_settings(app, module):
     return d
 
 
-def apply_settings(app, module, settings):
+def apply_settings(app, module, settings, raw=False):
     if settings:
         app._project_restore_vars(settings.get("vars") or {})
         app._pipeline_state_apply(module, settings.get("state") or {})
-    force_working_colour(app, module)
+    force_working_colour(app, module, raw=raw)
 
 
-def force_working_colour(app, module):
+def force_working_colour(app, module, raw=False):
     """Hold a module's own colour controls where the graph needs them:
     Input colour Auto (the folder's tag says ACEScg), Output colour Same
     as input. MOV -> EXR is the one that converts: it reads the movie
     as the Input node says and writes the working space. Set only when
-    different -- some of these reload the sequence when they change."""
+    different -- some of these reload the sequence when they change.
+
+    `raw`: the module is being shown the Input's own files, not yet
+    converted (a node opened to look at, before anything has run). It
+    then reads them as the Input node says, so the picture is the one
+    the Input shows -- not whatever Auto would guess for that folder."""
     pair = CS_VARS.get(module)
     if not pair:
         return
     auto = getattr(app, "CS_AUTO", "Auto")
     same = getattr(app, "CS_SAME", "Same as input")
     want_in, want_out = auto, same
+    if raw and module != "exr":
+        want_in = getattr(app, "_ng_in_colour", None) or auto
     if module == "exr":
         want_in = getattr(app, "_ng_in_colour", None) or auto
         want_out = (getattr(app, "CS_NAMES", {}) or {}).get(WORKING_CS)
@@ -3009,6 +3021,8 @@ class NodeGraphUI:
                 n.pop(k, None)
             else:
                 n[k] = v
+        if n["type"] == "input" and "colour" in fields:
+            self._loaded_preview.clear()      # every node reads it anew
         self.redraw()
         self._block_refresh()
 
@@ -3094,8 +3108,13 @@ class NodeGraphUI:
         self.sel, self.sel_edge = nid, None
         module = _MODULE[n["type"]]
         if module:
-            self.app._ng_in_colour = the(self.script, "input").get("colour")
-            apply_settings(self.app, module, n.get("settings"))
+            inp_ = the(self.script, "input")
+            self.app._ng_in_colour = inp_.get("colour")
+            up = self._upstream_path(nid)
+            apply_settings(
+                self.app, module, n.get("settings"),
+                raw=bool(up and inp_.get("path")) and os.path.abspath(up)
+                == os.path.abspath(str(inp_["path"])))
             if not n.get("settings"):
                 # First visit: the tab as it stands becomes this node's.
                 n["settings"] = collect_settings(self.app, module)
@@ -3148,7 +3167,16 @@ class NodeGraphUI:
         tuned looking at the footage. Skipped when nothing fitting is on
         disk yet."""
         p = self._upstream_path(n["id"])
-        if not p or self._loaded_preview.get(module) == p:
+        if not p:
+            return
+        if self._loaded_preview.get(module) == p:
+            # already showing it: only keep its colour reading right
+            inp = the(self.script, "input")
+            self.app._ng_in_colour = inp.get("colour")
+            force_working_colour(
+                self.app, module,
+                raw=bool(inp.get("path")) and os.path.abspath(p)
+                == os.path.abspath(str(inp["path"])))
             return
         is_movie = os.path.isfile(p)
         if module != "exr" and module != "fixframes" and is_movie:
@@ -3156,6 +3184,14 @@ class NodeGraphUI:
         if module == "exr" and not is_movie:
             return
         app = self.app
+        # The Input's own files (nothing run yet) are read as the Input
+        # says; a node's result or the working copy is tagged, and read
+        # by its tag.
+        inp = the(self.script, "input")
+        raw = bool(inp.get("path")) and os.path.abspath(p) == os.path.abspath(
+            str(inp["path"]))
+        app._ng_in_colour = inp.get("colour")
+        force_working_colour(app, module, raw=raw)
         accept = {"exr": "_e_accept", "fixframes": "_ff_accept",
                   "upstudio": "_ups_accept", "detail": "_det_accept",
                   "upscale": "_usc_accept",
