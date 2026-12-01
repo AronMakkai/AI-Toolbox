@@ -961,5 +961,50 @@ class TestBeatsFromShotGrid(unittest.TestCase):
         self.assertTrue(any("2 beat(s): b01, b02" in t for _s, t in steps), steps)
 
 
+class TestWhatIsPublished(unittest.TestCase):
+    def test_every_publish_of_a_shot_is_listed_with_its_task_and_type(self):
+        root = storage()
+
+        class SG(FakeSG):
+            def find(self, entity, filters, fields, order=None, limit=0):
+                if entity == "PublishedFile" and not any(f[0] == "task" for f in filters):
+                    return [{"type": "PublishedFile", "id": 1, "code": "source_long",
+                             "version_number": 3,
+                             "published_file_type": {"name": "Source Clip"},
+                             "task": {"name": "Generation"},
+                             "path": {"local_path": "/mnt/projects/SHOWA/src.mov"}},
+                            {"type": "PublishedFile", "id": 2, "code": "sh010_gen",
+                             "version_number": 2,
+                             "published_file_type": {"name": "Rendered Image"},
+                             "task": {"name": "Generation"},
+                             "path": {"local_path": "/mnt/projects/SHOWA/sq01/sh010"
+                                                    "/plate/v001/p.%04d.exr"}}]
+                if entity == "Shot" and "sg_cut_in" in fields:
+                    return [{"type": "Shot", "id": 101, "sg_cut_in": 1001,
+                             "sg_cut_out": 1048, "sg_head_in": None}]
+                return super().find(entity, filters, fields, order, limit)
+        cfg = dict(stk.DEFAULTS, storage=root, sg_url="https://x", sg_script="s",
+                   sg_key="k", map_from="/mnt/projects", map_to=root)
+        be = stk.ShotgunBackend(cfg, SG(root))
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "Generation")
+        pubs = be.publishes(ctx)
+        self.assertEqual([(p["task"], p["type"], p["version"]) for p in pubs],
+                         [("Generation", "Source Clip", 3),
+                          ("Generation", "Rendered Image", 2)])
+        self.assertTrue(pubs[1]["path"].endswith("SHOWA/sq01/sh010/plate/v001"))
+        self.assertEqual(be.shot_info(ctx), {"sg_cut_in": 1001, "sg_cut_out": 1048})
+        # From the folders: each task folder's versions, newest first.
+        fb = stk.FolderBackend(cfg)
+        for v in ("v001", "v002"):
+            d = os.path.join(root, "SHOWA", "sq01", "sh020", "plate", v)
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, "p.0001.exr"), "w").write(v)
+        got = fb.publishes(stk.shot_context("SHOWA", "sq01", "sh020", "plate"))
+        self.assertEqual([(p["task"], p["version"]) for p in got],
+                         [("plate", 2), ("plate", 1)])
+        self.assertEqual(fb.shot_info(ctx), {})
+        self.assertTrue(hasattr(ng.NodeGraphUI, "show_publishes"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

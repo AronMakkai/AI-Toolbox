@@ -565,6 +565,27 @@ class FolderBackend:
     def publish(self, ctx, folder, name, version, description=""):
         return None                       # the files on storage are the publish
 
+    def publishes(self, ctx, limit=60):
+        """Everything there is to read at this level: every version of
+        every task folder, newest first."""
+        base = os.path.join(self.root, *[ctx.get(k) for k in LEVELS
+                                         if ctx.get(k)])
+        out = []
+        for task in self.tasks(ctx):
+            tdir = os.path.join(base, task["name"])
+            vers = sorted((d for d in self._dirs(tdir)
+                           if re.match(r"^v\d+$", d, re.I)), reverse=True)
+            for v in vers or [""]:
+                p = os.path.join(tdir, v) if v else tdir
+                out.append({"name": v or task["name"], "type": "folder",
+                            "task": task["name"],
+                            "version": output_version(p) if v else None,
+                            "path": readable_input(p), "raw_path": p})
+        return out[:limit]
+
+    def shot_info(self, ctx):
+        return {}
+
 
 class ShotgunBackend:
     """ShotGrid / Flow Production Tracking through shotgun_api3."""
@@ -758,6 +779,45 @@ class ShotgunBackend:
         return {"name": r.get("code") or r.get("name"),
                 "path": readable_input(raw), "raw_path": raw,
                 "version": r.get("version_number"), "id": r["id"]}
+
+    def publishes(self, ctx, limit=60):
+        """Every Published File on the shot, whatever its task or type,
+        newest first -- to see what there is when the latest one is not
+        the right thing to read."""
+        if not ctx.get("shot"):
+            return FolderBackend(self.cfg).publishes(ctx, limit)
+        rows = self._find(
+            "PublishedFile", [["entity", "is", self._shot_entity(ctx)]],
+            ["code", "name", "path", "version_number", "created_at",
+             "published_file_type", "task"],
+            order=[{"field_name": "created_at", "direction": "desc"}],
+            limit=limit)
+        out = []
+        for r in rows:
+            raw = publish_local_path(self.cfg, r.get("path"))
+            out.append({"name": r.get("code") or r.get("name") or "",
+                        "type": self._text(r.get("published_file_type")),
+                        "task": self._text(r.get("task")),
+                        "version": r.get("version_number"),
+                        "path": readable_input(raw) if raw else "",
+                        "raw_path": raw or "", "id": r["id"]})
+        return out
+
+    CUT_FIELDS = ("sg_cut_in", "sg_cut_out", "sg_cut_duration",
+                  "sg_head_in", "sg_tail_out", "sg_working_duration")
+
+    def shot_info(self, ctx):
+        """The shot's frame range as ShotGrid has it ({} when it has
+        none, or the fields are not on this site)."""
+        if not ctx.get("shot"):
+            return {}
+        try:
+            rows = self._find("Shot", [["id", "is", self._shot_entity(ctx)["id"]]],
+                              list(self.CUT_FIELDS))
+        except Exception:
+            return {}
+        return {k: v for k, v in (rows[0] if rows else {}).items()
+                if k in self.CUT_FIELDS and v is not None}
 
     def publish(self, ctx, folder, name, version, description=""):
         """Register a finished output: a Version for review and a

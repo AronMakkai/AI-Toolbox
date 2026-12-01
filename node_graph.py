@@ -1887,8 +1887,173 @@ class NodeGraphUI:
         lf, rf = app._two_col(p, "", "", lw=440)
         self.block_body = tk.Frame(lf, bg=at.BG)
         self.block_body.pack(fill="both", expand=True)
+        # The Input's viewer: what is loaded, frame by frame -- the
+        # preview shot. Shown while the Input is the open node.
+        from tkinter import ttk
+        view = tk.Frame(rf, bg=at.BG)
+        self.block_view = view
+        self._view_info = tk.Label(view, text="", font=at.FSM, bg=at.BG,
+                                   fg=at.G, anchor="w", justify="left")
+        self._view_info.pack(fill="x", padx=16, pady=(10, 2))
+        self._view_cv = tk.Canvas(view, bg="#050505", highlightthickness=1,
+                                  highlightbackground=at.BD)
+        self._view_cv.pack(fill="both", expand=True, padx=16)
+        row = tk.Frame(view, bg=at.BG)
+        row.pack(fill="x", padx=16, pady=(4, 0))
+        self._view_var = tk.DoubleVar(value=0)
+        self._view_scale = ttk.Scale(row, from_=0, to=0, orient="horizontal",
+                                     variable=self._view_var,
+                                     command=lambda _v: self._view_load())
+        self._view_scale.pack(side="left", fill="x", expand=True)
+        self._view_frame_lbl = tk.Label(row, text="", font=at.FSM, bg=at.BG,
+                                        fg=at.G, width=16, anchor="e")
+        self._view_frame_lbl.pack(side="left")
+        self._view_cv.bind("<Configure>", lambda _e: self._view_draw())
+        self._view_state = {"path": None, "n": 0, "token": 0, "img": None}
         self.block_log = app._logw(rf, "Script log")
         self._block_for = None
+
+    # ── the Input's viewer ───────────────────────────────────────────
+    def _view_show(self, on):
+        """The viewer above the log (Input open) or the log alone."""
+        try:
+            log_frame = self.block_log.master
+            log_label = [w for w in log_frame.master.winfo_children()
+                         if isinstance(w, tk.Label)][-1]
+            if on and not self.block_view.winfo_manager():
+                self.block_view.pack(fill="both", expand=True,
+                                     before=log_label)
+                log_frame.pack_configure(expand=False)
+                self.block_log.configure(height=6)
+            elif not on and self.block_view.winfo_manager():
+                self.block_view.pack_forget()
+                log_frame.pack_configure(expand=True)
+        except Exception:
+            pass
+
+    def _view_open(self, n):
+        """Point the viewer at the Input's file (a frame folder or a
+        movie) and show its first frame."""
+        import shot_tracker
+        st = self._view_state
+        p = n.get("path")
+        self._view_show(True)
+        if p != st["path"] or n.get("colour") != st.get("colour"):
+            st.update(path=p, colour=n.get("colour"), n=0, key=None, fps=24.0,
+                      img=None, names=[])
+            self._view_var.set(0)
+            self._view_draw()
+        if not p or not os.path.exists(p):
+            self._view_info.configure(
+                text="Nothing to show: no input is loaded." if not p else
+                     f"Not on this Mac: {p}")
+            self._view_scale.configure(to=0)
+            self._view_frame_lbl.configure(text="")
+            return
+        sh = n.get("shot")
+        who = ""
+        if n.get("preview"):
+            who = f"Preview shot {n['preview']}"
+        elif sh and sh.get("shot"):
+            who = f"Shot {sh['shot']}"
+        elif sh:
+            who = shot_tracker.context_name(sh)
+        pv = (n.get("publish") or {}).get("version")
+        if pv:
+            who += f"  \u00b7  publish v{int(pv):03d}"
+        st["who"] = who
+        self._view_info.configure(text=(who + "  \u00b7  " if who else "")
+                                  + "reading\u2026")
+        app = self.app
+
+        def probe():
+            if os.path.isdir(p):
+                names = frame_files(p)
+                key = None
+                try:
+                    key = app._resolve_input_colour(
+                        n.get("colour") or app.CS_AUTO, p, names)[0]
+                except Exception:
+                    pass
+                return {"names": names, "n": len(names), "key": key}
+            fps = 24.0
+            try:
+                fps = float(app._ff_probe_fps(p) or 24.0)
+                info = app._x264_probe(p)
+                cnt = int(info.get("nb_frames") or 0) or int(
+                    round(float(info.get("duration") or 0) * fps))
+            except Exception:
+                cnt = 0
+            return {"names": [], "n": max(cnt, 1), "fps": fps, "key": None}
+
+        def done(res, err):
+            if st["path"] != p or err or not res:
+                return
+            st.update(res)
+            self._view_scale.configure(to=max(0, st["n"] - 1))
+            self._view_load()
+        self._bg(probe, done)
+
+    def _view_load(self):
+        """Read the frame the slider is on (off the Tk thread)."""
+        st = self._view_state
+        p, n = st.get("path"), st.get("n") or 0
+        if not p or not n:
+            return
+        k = min(max(0, int(round(float(self._view_var.get())))), n - 1)
+        st["token"] += 1
+        token = st["token"]
+        app = self.app
+        extra = ""
+        if os.path.isdir(p):
+            try:
+                extra = "  \u00b7  read as " + app._cs_name(st["key"])
+            except Exception:
+                pass
+        self._view_frame_lbl.configure(text=f"frame {k + 1} / {n}")
+        self._view_info.configure(
+            text=(st.get("who") + "  \u00b7  " if st.get("who") else "")
+            + f"{n} frame(s)" + (f" ({n / st.get('fps', 24.0):.1f} s)"
+                                 if not os.path.isdir(p) else "") + extra
+            + f"\n{p}")
+
+        def work():
+            from PIL import Image
+            if os.path.isdir(p):
+                arr = app._ups_raw_float(os.path.join(p, st["names"][k]))
+                lin = app._cs_to_lin709(arr[:, :, :3], st.get("key") or "linear")
+                return Image.fromarray(app._organic_linear_to_display(lin))
+            import io
+            import subprocess
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{k / st.get('fps', 24.0):.4f}",
+                 "-i", p, "-frames:v", "1", "-f", "image2pipe", "-vcodec",
+                 "png", "-"], capture_output=True, timeout=30)
+            return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+
+        def done(img, err):
+            if token != st["token"]:
+                return                        # the slider moved on
+            if err or img is None:
+                self._view_info.configure(
+                    text=f"Could not read frame {k + 1}: {err}")
+                return
+            st["img"] = img
+            self._view_draw()
+        self._bg(work, done)
+
+    def _view_draw(self):
+        from PIL import Image, ImageTk
+        st, cv = self._view_state, self._view_cv
+        cv.delete("all")
+        img = st.get("img")
+        if img is None:
+            return
+        w, h = max(8, cv.winfo_width()), max(8, cv.winfo_height())
+        f = min(w / img.width, h / img.height)
+        size = (max(1, int(img.width * f)), max(1, int(img.height * f)))
+        st["photo"] = ImageTk.PhotoImage(img.resize(size, Image.BILINEAR))
+        cv.create_image(w // 2, h // 2, image=st["photo"])
 
     def _block_log_add(self, msg):
         try:
@@ -1967,9 +2132,12 @@ class NodeGraphUI:
             return v
 
         self._block_for = n["id"] if n else None
+        self._view_show(n is not None and n["type"] == "input")
         if n is None:
             return head("Node graph", "Click a node: its settings show here.")
         nid, t = n["id"], n["type"]
+        if t == "input":
+            self._view_open(n)
         if t == "input":
             import shot_tracker
             head("Read \u2014 Input", "What the script reads. The same script "
@@ -1994,6 +2162,11 @@ class NodeGraphUI:
                     pairs += [("Forget the shot", lambda: self.set_node(
                         nid, shot=None, manual=None, publish=None))]
                 buttons(c, *pairs)
+                if sh:
+                    line(c, "Not the right file (too long, the wrong "
+                            "kind)? See everything published and choose.")
+                    buttons(c, ("What is published\u2026",
+                                self.show_publishes))
             else:
                 line(c, "Shots come from shared storage or ShotGrid / Flow: "
                         "set them up once in Setup.")
@@ -2338,7 +2511,8 @@ class NodeGraphUI:
                 # A shot is set: the block names it -- shot, task, and
                 # which publish (or "by hand" for a file chosen manually).
                 pv = (n.get("publish") or {}).get("version")
-                lines = [sh.get("task") or "",
+                pvs = n.get("preview")
+                lines = [("\u25b8 " + pvs) if pvs else (sh.get("task") or ""),
                          "by hand" if n.get("manual") else
                          (f"publish v{int(pv):03d}" if pv else "latest publish")]
                 import shot_tracker
@@ -3054,7 +3228,50 @@ class NodeGraphUI:
         t.configure(state="disabled")
         t.see("end")
 
+    def context_shots(self, done):
+        """Every shot of the context (its beat, else its sequence), off
+        the Tk thread: done(list of shot contexts, error)."""
+        import shot_tracker
+        ctx, cfg = self.shot() or {}, self.cfg()
+
+        def work():
+            be = shot_tracker.backend(cfg)
+            return [dict(s, task=ctx.get("task") or cfg.get("task") or "")
+                    for s in be.shots(ctx["project"])
+                    if s["sequence"] == ctx.get("sequence")
+                    and (not ctx.get("beat") or s.get("beat") == ctx["beat"])]
+        self._bg(work, done)
+
     def run(self):
+        """Run the script. Shot Mode off with a sequence (or a beat)
+        chosen: on every shot in it, each reading its own latest
+        publish and writing to its own folder. Otherwise: on the Input
+        as it stands."""
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        ctx = self.shot() or {}
+        inp = the(self.script, "input")
+        if not self.shot_mode and ctx.get("sequence") and not ctx.get("shot") \
+                and not inp.get("picked") and self.tracker_ready():
+            import shot_tracker
+            if not self._offer_work_save():
+                return
+            self.stash()
+            where = shot_tracker.context_name(ctx)
+            self.say(f"Listing the shots of {where}\u2026")
+
+            def got(shots, err):
+                if err:
+                    return self.say(str(err), err=True)
+                if not shots:
+                    return self.say(f"There are no shots in {where} to run "
+                                    "on.", err=True)
+                self.say(f"Running on the {len(shots)} shot(s) of {where}.")
+                self._run_shots(shots)
+            return self.context_shots(got)
+        return self.run_input()
+
+    def run_input(self):
         if not self._offer_work_save():
             return
         self.stash()
@@ -3503,6 +3720,14 @@ class NodeGraphUI:
             sh = self.shot()
             text = (sh.get("shot") if sh else "") or "this input"
         state.configure(text=text, fg="#E0A030" if on else at.G)
+        try:
+            # Without Shot Mode the script is for every shot of the beat
+            # or sequence; the one chosen is only the one looked at.
+            self._ctx_labels["shot"].configure(
+                text="Shot" if on else "Preview shot",
+                fg="#E0A030" if on else at.G)
+        except Exception:
+            pass
         cv.delete("all")
         # a hand gun, pointing left
         cv.create_rectangle(3, 6, 27, 11, fill=fg, outline="")       # slide
@@ -3521,19 +3746,27 @@ class NodeGraphUI:
         if not on:
             if not self._offer_work_save():       # the shot's work is kept
                 return
-            return self._set_shot_mode(False)
+            self._set_shot_mode(False)
+            # Back to the beat / sequence; the shot stays as the preview.
+            return self._ctx_apply(read=False)
         inp = the(self.script, "input")
         if (self.shot() or {}).get("shot"):
             return self._set_shot_mode(True)
+        if self.tracker_ready() and getattr(self, "_ctx_vars", None) \
+                and self._ctx_get("shot"):
+            # The preview shot becomes THE shot.
+            self.shot_mode = True
+            self._ctx_apply(read=False)
+            return self._set_shot_mode(True)
         if self.tracker_ready():
             # A shot has to be chosen before going on.
-            for cb in getattr(self, "_ctx_boxes", {}).values():
-                try:
-                    cb.focus_set()
-                except Exception:
-                    pass
-            return self.say("Shot Mode needs a shot: choose one in the Shot "
-                            "drop-down (top right) first.", err=True)
+            try:
+                self._ctx_boxes["shot"].focus_set()
+            except Exception:
+                pass
+            return self.say("Shot Mode needs a shot: choose one in the "
+                            "Preview shot drop-down (top right) first.",
+                            err=True)
         if inp.get("path"):
             self._set_shot_mode(True)
             return self.say("Shot Mode is on for this input \u2014 its work "
@@ -3658,7 +3891,7 @@ class NodeGraphUI:
         from tkinter import ttk
         import shot_tracker
         at = self.at
-        self._ctx_vars, self._ctx_boxes = {}, {}
+        self._ctx_vars, self._ctx_boxes, self._ctx_labels = {}, {}, {}
         self._ctx_project = None          # a launcher's show, else Setup's
         logo = self._find_logo()
         try:
@@ -3676,8 +3909,10 @@ class NodeGraphUI:
         for key, label in self.CTX_LEVELS:
             col = tk.Frame(bar, bg=at.BG)
             col.pack(side="left", padx=(0, 6))
-            tk.Label(col, text=label, font=at.FSM, bg=at.BG, fg=at.G,
-                     anchor="w").pack(anchor="w")
+            lb = tk.Label(col, text=label, font=at.FSM, bg=at.BG, fg=at.G,
+                          anchor="w")
+            lb.pack(anchor="w")
+            self._ctx_labels[key] = lb
             v = tk.StringVar(value=shot_tracker.UNSET)
             cb = ttk.Combobox(col, textvariable=v, values=[shot_tracker.UNSET],
                               state="readonly", font=at.FSM, width=11)
@@ -3719,8 +3954,16 @@ class NodeGraphUI:
         if not show or not getattr(self, "_ctx_vars", None):
             return None
         return shot_tracker.shot_context(
-            show, self._ctx_get("sequence"), self._ctx_get("shot"),
+            show, self._ctx_get("sequence"),
+            self._ctx_get("shot") if self.shot_mode else "",
             self.cfg().get("task") or "", beat=self._ctx_get("beat"))
+
+    def preview_shot(self):
+        """Shot Mode off: the shot looked at while the script is built
+        for all of them ("" = none chosen)."""
+        if self.shot_mode or not getattr(self, "_ctx_vars", None):
+            return ""
+        return self._ctx_get("shot")
 
     def _ctx_fill(self, then=None):
         """Fill the three lists for what is chosen above each (off the
@@ -3852,30 +4095,57 @@ class NodeGraphUI:
         ctx = self.context()
         if ctx is None or not self.cfg().get("storage"):
             return
-        self.set_context(ctx, read=read, sync=False)
+        self.set_context(ctx, read=read, sync=False,
+                         preview=self.preview_shot())
 
     def _ctx_sync(self):
         """The drop-downs as the script's Input has it."""
         import shot_tracker
         if not getattr(self, "_ctx_vars", None):
             return
+        self._ctx_normalise()
         ctx = self.shot() or {}
         if ctx.get("project") and ctx["project"] != self._ctx_show():
             self._ctx_project = ctx["project"]
         for key, _l in self.CTX_LEVELS:
             self._ctx_vars[key].set(ctx.get(key) or shot_tracker.UNSET)
+        pv = the(self.script, "input").get("preview")
+        if pv and not ctx.get("shot"):
+            self._ctx_vars["shot"].set(pv)
         self._ctx_fill()
 
-    def set_context(self, ctx, read=True, sync=True):
+    def _ctx_normalise(self):
+        """Shot Mode off: a shot named in the script's Input (a saved
+        script, the shot picker, a launcher) is the preview shot, and
+        the context is its beat or sequence."""
+        inp = the(self.script, "input")
+        ctx = inp.get("shot")
+        if ctx and ctx.get("shot") and not self.shot_mode \
+                and self.cfg().get("storage"):
+            inp["preview"] = ctx["shot"]
+            inp["shot"] = dict(ctx, shot="")
+            for k in ("shot_id", "task_id"):
+                inp["shot"].pop(k, None)
+
+    def set_context(self, ctx, read=True, sync=True, preview=None):
         """Work in this context (show, sequence, beat or shot level):
-        the Input reads its latest publish, Save and the Output go to
-        it. With nothing published there the Input keeps its file."""
+        Save and the Output go to it, and the Input reads its latest
+        publish -- or, with Shot Mode off and a preview shot chosen,
+        that one shot's, to look at while the script is built for all
+        of them. With nothing published the Input keeps its file."""
         import shot_tracker
         ctx = dict(ctx)
         ctx["task"] = ctx.get("task") or self.cfg().get("task") or ""
         inp = the(self.script, "input")
         had = inp.get("shot")
+        if ctx.get("shot") and not self.shot_mode and preview is None \
+                and self.cfg().get("storage"):
+            preview, ctx["shot"] = ctx["shot"], ""       # (a launcher's shot)
         inp["shot"] = ctx
+        if preview:
+            inp["preview"] = preview
+        else:
+            inp.pop("preview", None)
         if sync:
             self._ctx_sync()
         if self.shot_mode and not ctx.get("shot"):
@@ -3890,6 +4160,8 @@ class NodeGraphUI:
                 inp["manual"] = True
             return
         cfg = self.cfg()
+        rctx = dict(ctx, shot=preview) if preview else ctx   # what is read
+        looking = f" (previewing {preview})" if preview else ""
 
         def done(res, err):
             if the(self.script, "input").get("shot") is not ctx:
@@ -3901,18 +4173,134 @@ class NodeGraphUI:
                 self.redraw()
                 self._block_refresh()
                 return self.say(
-                    f"{where}: nothing published to read"
-                    + (f" for task \u201c{ctx['task']}\u201d" if ctx["task"] else "")
-                    + ". The script is saved here and the Output goes here; "
-                      "choose the input file on the Input node.")
+                    f"{shot_tracker.shot_label(rctx)}: nothing published to read"
+                    + ". The script is saved under "
+                    + (shot_tracker.context_name(ctx) or "the show")
+                    + (" and Run works on every shot in it."
+                       if preview or not ctx.get("shot") else
+                       " and the Output goes there."))
             path, pub = res
             inp.pop("manual", None)
             inp["publish"] = {"name": pub.get("name"),
                               "version": pub.get("version")}
             self.set_input(path, keep_shot=True)
-            self.say(f"{where} \u2014 reading {os.path.basename(path)}. Save "
-                     "and the Output go here too.")
-        self._bg(lambda: shot_tracker.resolve_input(cfg, ctx), done)
+            self.say(f"{where}{looking} \u2014 reading "
+                     f"{os.path.basename(path)}."
+                     + (" Run works on every shot of "
+                        + shot_tracker.context_name(ctx) + "."
+                        if not self.shot_mode and ctx.get("sequence") else ""))
+        self._bg(lambda: shot_tracker.resolve_input(cfg, rctx), done)
+
+    # ── what is published for the shot being read ────────────────────
+    def read_context(self):
+        """The context the Input reads: the shot (Shot Mode), the
+        preview shot, or the level chosen."""
+        inp = the(self.script, "input")
+        ctx = inp.get("shot")
+        if ctx and inp.get("preview") and not ctx.get("shot"):
+            ctx = dict(ctx, shot=inp["preview"])
+        return ctx
+
+    def show_publishes(self):
+        """A list of everything published for the shot being read --
+        task, type, version, file -- to pick the right one from when
+        the latest is not it, and to make its type the one always read."""
+        import shot_tracker
+        from tkinter import ttk
+        at = self.at
+        ctx = self.read_context()
+        if not ctx:
+            return self.say("Choose a shot first.", err=True)
+        cfg = self.cfg()
+        w = tk.Toplevel(self.app)
+        w.title("Published \u2014 " + shot_tracker.shot_label(ctx))
+        w.configure(bg=at.BG)
+        w.geometry("980x460")
+        info = tk.Label(w, text="Reading\u2026", font=at.FSM, bg=at.BG, fg=at.G,
+                        anchor="w", justify="left", wraplength=940)
+        info.pack(fill="x", padx=12, pady=(10, 4))
+        cols = ("task", "type", "version", "name", "file")
+        tv = ttk.Treeview(w, columns=cols, show="headings", height=12)
+        for c, wd in zip(cols, (110, 130, 60, 220, 420)):
+            tv.heading(c, text=c.capitalize())
+            tv.column(c, width=wd, anchor="w")
+        tv.pack(fill="both", expand=True, padx=12)
+        br = tk.Frame(w, bg=at.BG)
+        br.pack(fill="x", padx=12, pady=8)
+        rows = {}
+
+        def chosen():
+            sel = tv.selection()
+            return rows.get(sel[0]) if sel else None
+
+        def use():
+            r = chosen()
+            if not r:
+                return info.configure(text="Click a line first.", fg="#FF6666")
+            if not r["path"] or not os.path.exists(r["path"]):
+                return info.configure(
+                    text=f"That file is not on this Mac: {r['raw_path']}",
+                    fg="#FF6666")
+            self.set_input(r["path"])
+            w.destroy()
+            self.say(f"Input: {os.path.basename(r['path'])} (chosen from "
+                     "the publishes).")
+
+        def always():
+            r = chosen()
+            if not r:
+                return info.configure(text="Click a line first.", fg="#FF6666")
+            new = dict(shot_tracker.load_config())
+            if r.get("type") and r["type"] != "folder":
+                new["sg_publish_type"] = r["type"]
+            if r.get("task"):
+                new["task"] = r["task"]
+            shot_tracker.save_config(new)
+            w.destroy()
+            self.say(f"From now on the Input reads task \u201c{new.get('task')}\u201d"
+                     + (f", type \u201c{new['sg_publish_type']}\u201d"
+                        if new.get("sg_publish_type") else "") + ".")
+            the(self.script, "input").pop("picked", None)
+            self.refresh_context()
+        self.app._mkbtn(br, "Use this one now", use).pack(side="left",
+                                                          padx=(0, 4))
+        self.app._mkbtn(br, "Always read this task / type", always).pack(
+            side="left", padx=(0, 4))
+        self.app._mkbtn(br, "Close", w.destroy).pack(side="left")
+
+        def work():
+            be = shot_tracker.backend(cfg)
+            return be.publishes(ctx), be.shot_info(ctx)
+
+        def done(res, err):
+            if not w.winfo_exists():
+                return
+            if err:
+                return info.configure(text=str(err), fg="#FF6666")
+            pubs, cut = res
+            text = f"{len(pubs)} thing(s) published for " \
+                   + shot_tracker.shot_label(dict(ctx, task="")) + "."
+            if cut:
+                nice = {"sg_cut_in": "cut in", "sg_cut_out": "cut out",
+                        "sg_cut_duration": "cut length", "sg_head_in": "head in",
+                        "sg_tail_out": "tail out",
+                        "sg_working_duration": "working length"}
+                text += "  ShotGrid has the shot as: " + ", ".join(
+                    f"{nice.get(k, k)} {v}" for k, v in cut.items()) + "."
+            now = cfg.get("task")
+            text += (f"\nThe Input reads the newest one on task \u201c{now}\u201d"
+                     + (f" of type \u201c{cfg['sg_publish_type']}\u201d"
+                        if cfg.get("sg_publish_type") else " (any type)") + ".")
+            info.configure(text=text, fg=at.G)
+            for r in pubs:
+                iid = tv.insert("", "end", values=(
+                    r.get("task") or "", r.get("type") or "",
+                    f"v{int(r['version']):03d}" if r.get("version") else "",
+                    r.get("name") or "", r.get("raw_path") or r.get("path") or ""))
+                rows[iid] = r
+        self._bg(work, done)
+        self._pub_win = w
+        return w
 
     # ── the ShotGrid key is not for everyone ─────────────────────────
     # The Script key is not shown in the settings window, and cannot be
@@ -4520,7 +4908,7 @@ class NodeGraphUI:
                               "version": pub.get("version")}
             self.set_input(path, keep_shot=True)
             self._work_sig = {}
-            self._ctx_sync()
+            self._ctx_sync()                 # (a shot becomes the preview shot)
             self.say(f"Input: {shot_tracker.shot_label(ctx)} \u2014 "
                      f"{os.path.basename(path)}. The Output goes to this "
                      "shot's folder.")
