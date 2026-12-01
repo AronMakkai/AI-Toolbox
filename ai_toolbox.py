@@ -34937,10 +34937,10 @@ def cs_convert(a, src, dst):
             # widget's text colour, so the box carries no text and the
             # name (in the detector's colour) is a label beside it
             # that toggles it too.
-            tk.Checkbutton(_r, variable=var, bg=S, fg="#000000",
-                selectcolor="#FFFFFF", activebackground=S,
-                activeforeground="#000000",
-                highlightthickness=0, bd=0).pack(side="left")
+            # Drawn, not a native tick box: macOS paints its own and
+            # ignores the colours asked for, which left the tick
+            # unreadable on this dark panel.
+            self._tickbox(_r, var).pack(side="left", padx=(2, 6))
             _nm = tk.Label(_r, text=label, font=FSM, bg=S, fg=_kc,
                            cursor="hand2")
             _nm.pack(side="left")
@@ -35025,6 +35025,9 @@ def cs_convert(a, src, dst):
         # The little box at the start of a row: ticked = Fix rebuilds
         # this one, unticked = it is left as it is.
         self.ff_list.bind("<Button-1>", self._ff_list_click, add="+")
+        # (the drawn boxes ride on the rows: put them back after a scroll)
+        self.ff_list.configure(yscrollcommand=lambda *_: self.after_idle(
+            self._ff_list_boxes))
         tk.Label(c_res, text="Ticked frames are rebuilt by Fix. Untick one "
                  "to leave it as it is; click a row to see its frame.",
                  font=FSM, bg=S, fg="#666666", anchor="w", justify="left",
@@ -35482,6 +35485,10 @@ def cs_convert(a, src, dst):
         if not self.ff_faults:
             self.ff_result_lbl.configure(
                 text="No faults marked. Nothing to fix.", fg="#66CC66")
+            try:
+                self.after_idle(self._ff_list_boxes)
+            except Exception:
+                pass
             return
         counts = {}
         for fa in self.ff_faults:
@@ -35495,13 +35502,86 @@ def cs_convert(a, src, dst):
                     else f"{fa['first'] + 1}\u2013{fa['last'] + 1}")
             on = fa.get("on", True)
             self.ff_list.insert(
-                "end", f"{self.FF_TICK_ON if on else self.FF_TICK_OFF} "
+                "end", f"{self.FF_TICK_ON if on else self.FF_TICK_OFF}  "
                        f"{fa['kind']:9s} {span}")
             try:
                 c = self._ff_kind_color(fa["kind"]) if on else self.FF_OFF_COLOR
                 self.ff_list.itemconfig("end", fg=c, selectforeground=c)
             except Exception:
                 pass
+        try:
+            self.after_idle(self._ff_list_boxes)
+        except Exception:
+            pass
+
+    # ── a tick box that looks the same everywhere ────────────────────
+    @staticmethod
+    def _tickbox_draw(cv, on, size):
+        """A white square with a black tick in it (or nothing)."""
+        cv.delete("all")
+        cv.create_rectangle(1, 1, size - 1, size - 1, fill="#FFFFFF",
+                            outline="#000000")
+        if on:
+            a = size / 14.0
+            cv.create_line(3 * a, 7 * a, 6 * a, 10.5 * a, 11 * a, 3.5 * a,
+                           fill="#000000", width=max(2, int(round(2 * a))),
+                           capstyle="round", joinstyle="round")
+
+    def _tickbox(self, parent, var=None, size=14, command=None, value=None):
+        """A drawn tick box: black tick on white. Bound to a BooleanVar
+        (clicking toggles it, and it follows the variable), or -- with
+        no variable -- showing `value` and calling `command` on a click."""
+        cv = tk.Canvas(parent, width=size, height=size, bg="#FFFFFF",
+                       highlightthickness=0, bd=0, cursor="hand2")
+        if var is not None:
+            draw = lambda *_: (cv.winfo_exists()
+                               and self._tickbox_draw(cv, bool(var.get()), size))
+            var.trace_add("write", draw)
+            cv.bind("<Button-1>", lambda _e: (var.set(not var.get()),
+                                              command and command()))
+            draw()
+        else:
+            self._tickbox_draw(cv, bool(value), size)
+            cv.bind("<Button-1>", lambda _e: (command and command(), "break")[1])
+        return cv
+
+    def _ff_list_boxes(self):
+        """A drawn tick box over the start of every visible row of the
+        Found list (a Listbox cannot hold one, and the glyph in the
+        row's text is too faint to read on its own)."""
+        lb = self.ff_list
+        try:
+            n = lb.size()
+            sig = (lb.yview(), n, tuple(fa.get("on", True)
+                                        for fa in self.ff_faults))
+        except Exception:
+            return
+        # (placing them can itself report a scroll: do nothing if
+        # nothing has changed since they were last put there)
+        if sig == self.__dict__.get("_ff_boxes_sig") \
+                and all(w.winfo_exists() for w in self.__dict__.get("_ff_boxes", ())):
+            return
+        self._ff_boxes_sig = sig
+        for w in self.__dict__.get("_ff_boxes", ()):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._ff_boxes = []
+        for i in range(n):
+            try:
+                box = lb.bbox(i)
+            except Exception:
+                box = None
+            if not box or i >= len(self.ff_faults):
+                continue
+            size = max(10, min(14, box[3] - 2))
+            cv = self._tickbox(lb, size=size,
+                               value=self.ff_faults[i].get("on", True),
+                               command=lambda i=i: (self._ff_toggle_fault(i),
+                                                    self._ff_goto_fault()))
+            cv.place(x=3, y=box[1] + (box[3] - size) // 2)
+            self._ff_boxes.append(cv)
 
     # ── ticking a found frame on and off ─────────────────────────────
     FF_TICK_ON, FF_TICK_OFF = "\u2611", "\u2610"

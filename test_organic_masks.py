@@ -22232,11 +22232,25 @@ class TestFixFramesMarkers(unittest.TestCase):
             def itemconfig(self, *a, **k): pass
         app2.ff_list = L2()
         App._ff_list_refresh(app2)
-        self.assertTrue(rows[0].startswith(App.FF_TICK_OFF + " missing"))
-        self.assertTrue(rows[1].startswith(App.FF_TICK_ON + " black"))
+        self.assertTrue(rows[0].startswith(App.FF_TICK_OFF + "  missing"))
+        self.assertTrue(rows[1].startswith(App.FF_TICK_ON + "  black"))
         import inspect as _insp
         self.assertIn("todo = self._ff_active_faults()",
                       _insp.getsource(App._ff_fix_worker))
+        # The boxes are drawn (black tick on white), not the system's own.
+        ui = _insp.getsource(App._tab_fixframes)
+        self.assertIn("self._tickbox(_r, var)", ui)
+        self.assertNotIn("tk.Checkbutton", ui)
+        calls = []
+        class CV:
+            def delete(self, *a): calls.append(("delete",))
+            def create_rectangle(self, *a, **k): calls.append(("box", k["fill"], k["outline"]))
+            def create_line(self, *a, **k): calls.append(("tick", k["fill"]))
+        App._tickbox_draw(CV(), True, 14)
+        self.assertEqual(calls[1:], [("box", "#FFFFFF", "#000000"), ("tick", "#000000")])
+        calls.clear()
+        App._tickbox_draw(CV(), False, 14)
+        self.assertEqual(calls[1:], [("box", "#FFFFFF", "#000000")])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
