@@ -1867,6 +1867,25 @@ class NodeGraphUI:
             orig_show(key)
             self.dock(key)
         app.show = show
+        # Nothing opens a Finder window by itself any more: a module
+        # finishing, a run finishing. Only a button pressed to open a
+        # folder does (the modules' "Open output folder", and Open
+        # folder on the Output's panel).
+        import sys as _sys
+        orig_reveal = app._reveal
+        self._reveal_now = orig_reveal
+
+        def reveal(path):
+            try:
+                code = _sys._getframe(1).f_code
+                who = getattr(code, "co_qualname", "") or ""
+                asked = "_jump_btn_widget" in who or (
+                    not who and code.co_name == "<lambda>")
+            except Exception:
+                asked = False
+            if asked:
+                orig_reveal(path)
+        app._reveal = reveal
         # Markers cleared by hand in Fix Missing Frames are shot work.
         orig_clear = app._ff_clear_markers
 
@@ -2295,6 +2314,10 @@ class NodeGraphUI:
                 buttons(c, ("Choose folder\u2026", self.choose_output),
                         ("Use the shot's folder" if shot_out else "Use the default",
                          lambda: self.set_node(nid, path=None)))
+            last = self._outputs.get(nid)
+            if last and os.path.isdir(last):
+                line(c, f"Last written: {last}")
+                buttons(c, ("Open folder", lambda: self._reveal_now(last)))
             c = app._card(body, "File name")
             line(c, "Files are written NAME.####.exr (Return to apply).")
 
@@ -3574,10 +3597,6 @@ class NodeGraphUI:
             if ok and out and outputs.get(out["id"]):
                 last = outputs[out["id"]]
                 self.say(f"✓ Done — {last}")
-                try:
-                    self.app._reveal(last)
-                except Exception:
-                    pass
         try:
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
                        on_node=on_node, cache=self._cache)
