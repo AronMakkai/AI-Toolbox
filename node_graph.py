@@ -74,8 +74,8 @@ _MODULE = {t: m for t, _l, m in NODE_TYPES}
 # buttons are what a node presses), then Output moves the last node's
 # frames into ONE folder, named for the script's result rather than
 # for whichever module happened to be last, and the folders the run
-# made on the way are removed -- no ADW/EXPAND_v02 beside
-# ADW/Lens_Studio_v01 beside EXR left to pick through.
+# made on the way are removed -- no StudioToolbox/EXPAND_v02 beside
+# StudioToolbox/Lens_Studio_v01 beside EXR left to pick through.
 OUT_NAME = "StudioToolbox"          # folder StudioToolbox_vNN, files StudioToolbox.####.exr
 FRAME_EXTS = (".exr", ".png", ".tif", ".tiff", ".dpx", ".jpg", ".jpeg")
 
@@ -117,7 +117,7 @@ EXTRA_PREFIXES = {"sam": ("sam",)}
 # itself); the Output converts to what is to be delivered.
 WORKING_CS = "acescg"                    # ACEScg: linear, AP1, float
 OUT_SAME = "Same as the input"
-WORK_NAME = "WORK"                       # ADW/WORK_vNN: the Input in ACEScg
+WORK_NAME = "WORK"                       # StudioToolbox/WORK_vNN: the Input in ACEScg
 # module -> (its Input colour variable, its Output colour variable)
 CS_VARS = {"fixframes": ("ff_cs_var", "ff_cs_out_var"),
            "upstudio": ("ups_in_var", "ups_cs_out_var"),
@@ -736,7 +736,8 @@ def remove_made_folders(folders, keep=(), since=0.0, log=None):
             continue
         parent = os.path.dirname(d)
         try:
-            if os.path.basename(parent) == "ADW" and not os.listdir(parent):
+            if os.path.basename(parent) in ("StudioToolbox", "ADW") \
+                    and not os.listdir(parent):
                 os.rmdir(parent)
         except Exception:
             pass
@@ -907,7 +908,7 @@ def _start_input_key(app, st, n, p):
 
 def _start_input(app, st, n, p):
     """The Input of a run. A frame folder that is not already tagged
-    as the working space is converted to it (ADW/WORK_vNN); a movie is
+    as the working space is converted to it (StudioToolbox/WORK_vNN); a movie is
     left for its MOV -> EXR node, which is told to do the same. Returns
     True when a conversion was started (to be waited for)."""
     import threading
@@ -1276,7 +1277,7 @@ def _finish(app, ok, err=None):
         try:
             import shutil
             shutil.rmtree(st["work_copy"], ignore_errors=True)
-            os.rmdir(os.path.dirname(st["work_copy"]))    # ADW, if empty
+            os.rmdir(os.path.dirname(st["work_copy"]))    # the output folder, if empty
         except Exception:
             pass
     app._pipeline_log("✓ Script done." if ok else "✖ Script stopped.")
@@ -1506,7 +1507,8 @@ def _start_hand_work(app, st, n, cur):
             raise RuntimeError("did not start")
         root = app._adw_output_root(cur)
         st["busy"] = lambda: getattr(app, "_sm_running", False)
-        st["result"] = lambda: app._pipeline_newest(root, "ADW-Paint")
+        st["result"] = lambda: app._pipeline_newest(
+            root, getattr(app, "PAINT_OUT", "ADW-Paint"))
         return "wait"
     if n["type"] == "sam":
         work = load_sam_work(folder) if folder else None
@@ -1545,7 +1547,7 @@ def _start_hand_work(app, st, n, cur):
             raise RuntimeError("did not start")
 
         def result():
-            # SAM 3 writes ADW/SAM_EXR (not versioned): only frames this
+            # SAM 3 writes StudioToolbox/SAM_EXR (not versioned): only frames this
             # run wrote count.
             for name in ("SAM_EXR", "SAM_MOV", "SAM"):
                 d = os.path.join(root, name)

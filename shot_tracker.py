@@ -563,7 +563,7 @@ class FolderBackend:
     # What is a level and what is a task's folder is read off the
     # folders themselves: a task folder holds versions (v001 ...) or
     # the frames / movie; a beat holds shots; a shot holds task folders.
-    RESERVED = ("studio_toolbox", "settings", "adw")
+    RESERVED = ("studio_toolbox", "studiotoolbox", "settings", "adw")
 
     def _is_task(self, path):
         try:
