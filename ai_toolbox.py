@@ -11590,12 +11590,25 @@ def cs_convert(a, src, dst):
             except Exception:
                 return False
 
+        def _picked(i):
+            """The user put the playhead on frame i. Besides the
+            module's own handler, an app-wide listener hears of it
+            (_tl_pick_hook(timeline, i)) -- how one frame position is
+            kept across modules by whoever wants to."""
+            on_select(i)
+            hook = self.__dict__.get("_tl_pick_hook")
+            if hook:
+                try:
+                    hook(outer._proxy, i)
+                except Exception:
+                    pass
+
         def _click(e):
             if not state["frames"]: return
             if _hook("press", e):
                 _draw(); return
             i = _hit(e.x)
-            state["idx"] = i; _draw(); on_select(i)
+            state["idx"] = i; _draw(); _picked(i)
 
         def _b1_motion(e):
             if not state["frames"]: return
@@ -11603,7 +11616,7 @@ def cs_convert(a, src, dst):
                 _draw(); return
             i = _hit(e.x)
             if i != state["idx"]:
-                state["idx"] = i; _draw(); on_select(i)
+                state["idx"] = i; _draw(); _picked(i)
 
         def _release(e):
             if not state["frames"]: return
@@ -11638,6 +11651,15 @@ def cs_convert(a, src, dst):
             def set_exp(_self, e): state["exp"] = e; _draw()
             def select(_self, idx):
                 state["idx"] = max(0,min(len(state["frames"])-1,idx)); _draw()
+            def go(_self, idx):
+                """Put the playhead on a frame AND show it, as a click
+                on that box would (select only moves the highlight).
+                Does not tell the app-wide listener: it is how the
+                listener itself moves a timeline."""
+                if not state["frames"]:
+                    return
+                i = max(0, min(len(state["frames"]) - 1, int(idx)))
+                state["idx"] = i; _draw(); on_select(i)
             def frame_count(_self): return len(state["frames"])
             def refresh(_self): _draw()
             def __setitem__(_self,k,v):
