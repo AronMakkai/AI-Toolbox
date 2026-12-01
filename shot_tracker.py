@@ -723,6 +723,96 @@ def backend(cfg=None, connection=None):
     return FolderBackend(cfg)
 
 
+def holding_folder(storage, show):
+    """The folder that really holds the show, when `storage` was set a
+    level or two too deep -- the show's own folder, or its Settings
+    folder, picked instead of the folder the show sits in. None when
+    there is nothing to correct (or no way to tell)."""
+    storage = os.path.abspath(os.path.expanduser(str(storage))).rstrip("/")
+    if not show:
+        return None
+    p = storage
+    for _ in range(3):
+        if os.path.basename(p) == show and os.path.isdir(p):
+            return os.path.dirname(p)
+        p = os.path.dirname(p)
+    return None
+
+
+def validate_settings(cfg):
+    """Settings checked before they are kept. Returns (cfg, errors,
+    notes): `cfg` with what could be put right by itself put right
+    (each said in `notes`), and `errors` -- {setting: sentence} for what
+    must not be saved as it is."""
+    cfg = dict(cfg)
+    errors, notes = {}, []
+    storage = str(cfg.get("storage") or "").strip()
+    show = str(cfg.get("sg_project") or "").strip()
+    cfg["sg_project"] = show
+    if storage:
+        storage = os.path.abspath(os.path.expanduser(storage)).rstrip("/") or "/"
+        cfg["storage"] = storage
+        if "/" in show or show in (".", ".."):
+            errors["sg_project"] = ("Show is a name, not a path: the show's "
+                                    "folder name inside the Shows folder.")
+        elif show and not os.path.isdir(os.path.join(storage, show)):
+            better = holding_folder(storage, show)
+            if better:
+                notes.append(
+                    f"Shows folder corrected to {better} \u2014 it is the "
+                    f"folder that HOLDS {show}, not {storage}.")
+                cfg["storage"] = storage = better
+            elif not os.path.isdir(storage):
+                errors["storage"] = (f"Shows folder not found: {storage}. Is "
+                                     "the storage mounted, or the path mistyped?")
+            else:
+                try:
+                    there = sorted(d for d in os.listdir(storage)
+                                   if os.path.isdir(os.path.join(storage, d))
+                                   and not d.startswith("."))
+                except Exception:
+                    there = []
+                near = [d for d in there if d.lower() == show.lower()]
+                if near:
+                    notes.append(f"Show corrected to \u201c{near[0]}\u201d "
+                                 "(capitals matter in a folder's name).")
+                    cfg["sg_project"] = near[0]
+                else:
+                    errors["sg_project"] = (
+                        f"There is no folder \u201c{show}\u201d in {storage}. "
+                        + ("In it: " + ", ".join(there[:10]) + "."
+                           if there else "That folder is empty."))
+        elif not os.path.isdir(storage):
+            errors["storage"] = (f"Shows folder not found: {storage}. Is the "
+                                 "storage mounted, or the path mistyped?")
+    url = str(cfg.get("sg_url") or "").strip().rstrip("/")
+    if url and not url.lower().startswith(("https://", "http://")):
+        if "." in url and " " not in url:
+            notes.append(f"Site address: https:// added in front of {url}.")
+            url = "https://" + url
+        else:
+            errors["sg_url"] = ("Site address should look like "
+                                "https://yourstudio.shotgrid.autodesk.com")
+    cfg["sg_url"] = url
+    probe = shot_context("SHOW", "SEQ", "SHOT", "task", beat="BEAT")
+    for key in ("output_template", "work_template", "plate_template"):
+        tpl = cfg.get(key) or DEFAULTS[key]
+        try:
+            fill(tpl, dict(cfg, storage="/x"), probe)
+        except Exception:
+            errors[key] = ("This folder pattern has a word in { } that is not "
+                           "known. Known: {storage} {context} {project} "
+                           "{sequence} {beat} {shot} {task} {version}")
+            continue
+        if "{storage}" not in tpl and not str(tpl).startswith("/"):
+            errors[key] = "This folder pattern should start with {storage}."
+    ss = cfg.get("show_settings") or DEFAULTS["show_settings"]
+    if re.sub(r"\{(storage|project)\}", "", ss).count("{"):
+        errors["show_settings"] = ("Only {storage} and {project} can be used "
+                                   "in the show settings folder.")
+    return cfg, errors, notes
+
+
 def diagnose(cfg, connection=None):
     """Check the shots setup one step at a time, the way an artist
     would ask the questions. Returns [(state, sentence)], state True

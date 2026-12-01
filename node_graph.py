@@ -3667,6 +3667,9 @@ class NodeGraphUI:
         self._ctx_show_lbl = tk.Label(bar, text="", font=at.FSM, bg=at.BG,
                                       fg="#C6A455")
         self._ctx_show_lbl.pack(side="left", padx=(0, 8))
+        self._ctx_show_lbl.bind(
+            "<Button-1>", lambda _e: self.open_shots_setup()
+            if getattr(self, "_ctx_why", None) else None)
         for key, label in self.CTX_LEVELS:
             col = tk.Frame(bar, bg=at.BG)
             col.pack(side="left", padx=(0, 6))
@@ -3755,10 +3758,14 @@ class NodeGraphUI:
                     base = os.path.join(str(cfg.get("storage")), show)
                     why = (f"No sequence folders in {base}"
                            if os.path.isdir(base) else f"Not found: {base}")
+                    if not os.path.isdir(base) and shot_tracker.holding_folder(
+                            cfg.get("storage"), show):
+                        why = "The Shows folder is set one level too deep"
             self._ctx_why = why
             self._ctx_show_lbl.configure(
-                text=(why if why else show)[:70],
-                fg="#FF6666" if why else "#C6A455")
+                text=((why[:64] + "  \u2014 click to fix") if why else show),
+                fg="#FF6666" if why else "#C6A455",
+                cursor="hand2" if why else "")
             if why:
                 self.say("Sequence / Beat / Shot: " + why, err=True)
             for (key, _l), vals in zip(self.CTX_LEVELS, lists):
@@ -4018,10 +4025,15 @@ class NodeGraphUI:
             ent.pack(side="left", fill="x", expand=True)
             self._setup_entries[key] = ent
             if key == "storage":
-                app._mkbtn(row, "Browse\u2026", lambda v=v: v.set(
-                    filedialog.askdirectory(title="The folder that holds your shows",
-                                            parent=w) or v.get())
-                    ).pack(side="left", padx=(4, 0))
+                def browse(v=v):
+                    p = filedialog.askdirectory(
+                        title="The folder that HOLDS your shows (not a "
+                              "show's own folder)", parent=w)
+                    if p:
+                        v.set(p)
+                        self._setup_checked_quiet()
+                app._mkbtn(row, "Browse\u2026", browse
+                           ).pack(side="left", padx=(4, 0))
             if tip:
                 tk.Label(c_, text=tip, font=at.FSM, bg=at.S, fg="#777777",
                          anchor="w", justify="left", wraplength=540
@@ -4056,6 +4068,9 @@ class NodeGraphUI:
                                    anchor="w", justify="left", wraplength=680)
         self._setup_msg.pack(fill="x", pady=(4, 0))
         self._setup_show_refresh()
+        # What is saved may already be wrong (an earlier version let a
+        # bad path through): say so at once, with the correction filled in.
+        self._setup_checked_quiet()
         return w
 
     # ── shared settings: the show's file, import, export ─────────────
@@ -4157,10 +4172,59 @@ class NodeGraphUI:
             cfg[k] = cfg[k] or shot_tracker.DEFAULTS[k]
         return cfg
 
+    def _setup_checked(self):
+        """The window's values, checked: (cfg, ok). What can be put
+        right by itself is put right in the fields and said; what is
+        wrong is said in red on its field and nothing is to be saved."""
+        import shot_tracker
+        at = self.at
+        cfg, errors, notes = shot_tracker.validate_settings(self.setup_values())
+        for key, ent in self._setup_entries.items():
+            try:
+                ent.configure(highlightbackground="#FF4444" if key in errors
+                              else at.BD,
+                              highlightcolor="#FF4444" if key in errors
+                              else at.BD)
+            except Exception:
+                pass
+        for key in ("storage", "sg_project", "sg_url"):
+            v = self._setup_vars.get(key)
+            if v is not None and key not in errors \
+                    and v.get().strip() != str(cfg.get(key) or ""):
+                v.set(cfg.get(key) or "")
+        if errors:
+            if any(k in errors for k in ("output_template", "work_template",
+                                         "plate_template", "show_settings")):
+                self._setup_more(show=True)      # the field is under More
+            self._setup_msg.configure(
+                text="\u2716 Not saved.  " + "  ".join(errors.values()),
+                fg="#FF6666")
+            first = next(iter(errors))
+            try:
+                self._setup_entries[first].focus_set()
+            except Exception:
+                pass
+            return cfg, False, notes
+        return cfg, True, notes
+
+    def _setup_checked_quiet(self):
+        """After Browse, or on opening: correct what can be corrected
+        and say so; say what is wrong. Nothing is saved."""
+        _cfg, ok, notes = self._setup_checked()
+        if ok and notes:
+            self._setup_msg.configure(
+                text="  ".join(notes) + "  Press Save to keep it.",
+                fg="#DDAA44")
+
     def setup_save(self):
         import shot_tracker
-        p = shot_tracker.save_config(self.setup_values())
-        self._setup_msg.configure(text=f"Saved to {p}", fg="#66CC66")
+        cfg, ok, notes = self._setup_checked()
+        if not ok:
+            return False
+        p = shot_tracker.save_config(cfg)
+        self._setup_msg.configure(
+            text=("  ".join(notes) + "  " if notes else "") + f"Saved to {p}",
+            fg="#DDAA44" if notes else "#66CC66")
         try:
             self._ctx_fill(then=lambda: self._ctx_apply(read=False))
         except Exception:
@@ -4172,8 +4236,11 @@ class NodeGraphUI:
         """Test the shots setup, ShotGrid included, step by step: each
         line says what was checked and, when it is wrong, what to do."""
         import shot_tracker
-        cfg = self.setup_values()
-        shot_tracker.save_config(cfg)
+        cfg, ok, _notes = self._setup_checked()
+        if ok:
+            shot_tracker.save_config(cfg)     # only what passed the checks
+        else:
+            return                            # the red message says what
         self._setup_msg.configure(text="Testing\u2026", fg=self.at.G)
 
         def done(steps, err):

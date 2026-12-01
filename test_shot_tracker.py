@@ -845,5 +845,47 @@ class TestDiagnose(unittest.TestCase):
         self.assertIn("do not match", steps[-1][1])
 
 
+class TestSettingsAreChecked(unittest.TestCase):
+    """A wrong path cannot be saved; an obvious slip is put right."""
+
+    def test_shows_folder_picked_too_deep_is_corrected(self):
+        root = storage()                                   # holds SHOWA
+        os.makedirs(os.path.join(root, "SHOWA", "Settings"), exist_ok=True)
+        for picked in (os.path.join(root, "SHOWA", "Settings"),   # the settings folder
+                       os.path.join(root, "SHOWA"),               # the show itself
+                       root + "/"):
+            cfg, errors, notes = stk.validate_settings(
+                dict(stk.DEFAULTS, storage=picked, sg_project="SHOWA"))
+            self.assertEqual(errors, {}, picked)
+            self.assertEqual(cfg["storage"], root)
+            self.assertEqual(bool(notes), picked.rstrip("/") != root)
+
+    def test_what_is_wrong_is_refused_with_the_reason(self):
+        root = storage()
+        ok = dict(stk.DEFAULTS, storage=root, sg_project="SHOWA")
+        self.assertEqual(stk.validate_settings(ok)[1], {})
+        self.assertEqual(stk.validate_settings(dict(stk.DEFAULTS))[1], {})   # nothing set
+        _c, errors, _n = stk.validate_settings(dict(ok, storage="/no/such/place"))
+        self.assertIn("not found", errors["storage"])
+        _c, errors, _n = stk.validate_settings(dict(ok, sg_project="NOPE"))
+        self.assertIn("In it: SHOWA", errors["sg_project"])
+        cfg, errors, notes = stk.validate_settings(dict(ok, sg_project="showa"))
+        self.assertEqual((cfg["sg_project"], errors), ("SHOWA", {}))         # capitals
+        _c, errors, _n = stk.validate_settings(dict(ok, sg_project="a/b"))
+        self.assertIn("a name, not a path", errors["sg_project"])
+        cfg, errors, notes = stk.validate_settings(
+            dict(ok, sg_url="studio.shotgrid.autodesk.com/"))
+        self.assertEqual(cfg["sg_url"], "https://studio.shotgrid.autodesk.com")
+        _c, errors, _n = stk.validate_settings(dict(ok, sg_url="my studio"))
+        self.assertIn("sg_url", errors)
+        _c, errors, _n = stk.validate_settings(
+            dict(ok, output_template="{storage}/{shoot}/out"))
+        self.assertIn("output_template", errors)
+        _c, errors, _n = stk.validate_settings(dict(ok, work_template="{context}/work"))
+        self.assertIn("{storage}", errors["work_template"])
+        _c, errors, _n = stk.validate_settings(dict(ok, show_settings="{storage}/{shot}"))
+        self.assertIn("show_settings", errors)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
