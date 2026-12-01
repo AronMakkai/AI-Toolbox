@@ -12735,8 +12735,8 @@ def cs_convert(a, src, dst):
     # is the AI-Toolbox name; the Studio Toolbox editions write
     # "StudioToolbox" (and still recognise an ADW folder from before).
     OUT_ROOT = "StudioToolbox" if APP_NAME.startswith("Studio") else "ADW"
-    OUT_ROOTS = (OUT_ROOT,) + tuple(n for n in ("StudioToolbox", "ADW")
-                                    if n != OUT_ROOT)
+    OUT_ROOTS = (("StudioToolbox", "ADW") if APP_NAME.startswith("Studio")
+                 else ("ADW", "StudioToolbox"))     # own name first
     PAINT_OUT = "Paint" if APP_NAME.startswith("Studio") else "ADW" + "-Paint"
 
     def _adw_output_root(self, input_folder):
