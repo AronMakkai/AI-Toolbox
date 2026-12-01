@@ -3619,7 +3619,10 @@ class NodeGraphUI:
     # ── the patience notice ──────────────────────────────────────────
     AI_NODES = ("upstudio", "detail", "upscale", "fixframes")
 
-    def patience(self, always=False):
+    MANY_SHOTS_TEXT = ("Furthermore, you are running this on multiple shots. "
+                       "This can take hours, rather than minutes.")
+
+    def patience(self, always=False, many=False):
         """The app's "external models are slow" notice, once at the
         start of a run from the graph: when the script has a node that
         calls an AI model, and always for a run over many shots. "I
@@ -3634,7 +3637,16 @@ class NodeGraphUI:
             return False
         try:
             app._slow_notice_heard = False
-            shown = app._slow_model_notice()
+            if many:
+                # A run over several shots: the notice says more. (One
+                # already up from before is replaced, to carry the text.)
+                app._slow_notice_close()
+                app.SLOW_NOTICE_TEXT = (type(app).SLOW_NOTICE_TEXT + "\n\n"
+                                        + self.MANY_SHOTS_TEXT)
+            try:
+                shown = app._slow_model_notice()
+            finally:
+                app.__dict__.pop("SLOW_NOTICE_TEXT", None)
 
             def heard(_e=None):
                 app._ng_notice_heard = True
@@ -5360,7 +5372,8 @@ class NodeGraphUI:
         import shot_tracker
         queue, results = list(shots), []
         self.log_lines = [f"Running on {len(queue)} shot(s)"]
-        self.patience(always=True)       # many shots: it will take a while
+        # many shots: it will take a while, and the notice says so
+        self.patience(always=True, many=len(queue) > 1)
 
         def next_shot():
             if not queue:
