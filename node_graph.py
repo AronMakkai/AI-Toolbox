@@ -1889,7 +1889,6 @@ class NodeGraphUI:
         self.block_body.pack(fill="both", expand=True)
         # The Input's viewer: what is loaded, frame by frame -- the
         # preview shot. Shown while the Input is the open node.
-        from tkinter import ttk
         view = tk.Frame(rf, bg=at.BG)
         self.block_view = view
         self._view_info = tk.Label(view, text="", font=at.FSM, bg=at.BG,
@@ -1897,17 +1896,23 @@ class NodeGraphUI:
         self._view_info.pack(fill="x", padx=16, pady=(10, 2))
         self._view_cv = tk.Canvas(view, bg="#050505", highlightthickness=1,
                                   highlightbackground=at.BD)
-        self._view_cv.pack(fill="both", expand=True, padx=16)
-        row = tk.Frame(view, bg=at.BG)
-        row.pack(fill="x", padx=16, pady=(4, 0))
-        self._view_var = tk.DoubleVar(value=0)
-        self._view_scale = ttk.Scale(row, from_=0, to=0, orient="horizontal",
-                                     variable=self._view_var,
-                                     command=lambda _v: self._view_load())
-        self._view_scale.pack(side="left", fill="x", expand=True)
-        self._view_frame_lbl = tk.Label(row, text="", font=at.FSM, bg=at.BG,
-                                        fg=at.G, width=16, anchor="e")
-        self._view_frame_lbl.pack(side="left")
+        self._view_cv.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        # Its frames sit where every module's do: in the timeline bar
+        # along the bottom of the window, the same strip of boxes.
+        self._view_idx = 0
+        tl = tk.Frame(app._tl_bar, bg=at.BG)
+        app._tl_frames[self.BLOCK_TAB] = tl
+        hdr = tk.Frame(tl, bg=at.BG)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Frames", font=at.FM, bg=at.BG, fg=at.G,
+                 anchor="w").pack(side="left")
+        self._view_frame_lbl = tk.Label(hdr, text="", font=at.FM, bg=at.BG,
+                                        fg="#666666")
+        self._view_frame_lbl.pack(side="right")
+        trow = tk.Frame(tl, bg=at.BG)
+        trow.pack(fill="x")
+        self._view_tl = app._timeline(trow, self._view_pick, fill=True,
+                                      taller=True, show_numbers=True)
         self._view_cv.bind("<Configure>", lambda _e: self._view_draw())
         self._view_state = {"path": None, "n": 0, "token": 0, "img": None}
         self.block_log = app._logw(rf, "Script log")
@@ -1930,6 +1935,19 @@ class NodeGraphUI:
                 log_frame.pack_configure(expand=True)
         except Exception:
             pass
+        try:                                 # and its timeline with it
+            tl = self.app._tl_frames[self.BLOCK_TAB]
+            if on and self._docked == self.BLOCK_TAB:
+                tl.pack(fill="x", padx=12, pady=4)
+            elif not on:
+                tl.pack_forget()
+        except Exception:
+            pass
+
+    def _view_pick(self, i):
+        """A box on the timeline was clicked."""
+        self._view_idx = int(i)
+        self._view_load()
 
     def _view_open(self, n):
         """Point the viewer at the Input's file (a frame folder or a
@@ -1941,13 +1959,13 @@ class NodeGraphUI:
         if p != st["path"] or n.get("colour") != st.get("colour"):
             st.update(path=p, colour=n.get("colour"), n=0, key=None, fps=24.0,
                       img=None, names=[])
-            self._view_var.set(0)
+            self._view_idx = 0
+            self._view_tl.set_frames([])
             self._view_draw()
         if not p or not os.path.exists(p):
             self._view_info.configure(
                 text="Nothing to show: no input is loaded." if not p else
                      f"Not on this Mac: {p}")
-            self._view_scale.configure(to=0)
             self._view_frame_lbl.configure(text="")
             return
         sh = n.get("shot")
@@ -1984,13 +2002,26 @@ class NodeGraphUI:
                     round(float(info.get("duration") or 0) * fps))
             except Exception:
                 cnt = 0
-            return {"names": [], "n": max(cnt, 1), "fps": fps, "key": None}
+            transfer = ""
+            try:
+                transfer = app._ups_probe_transfer(p)
+            except Exception:
+                pass
+            return {"names": [], "n": max(cnt, 1), "fps": fps, "key": None,
+                    "transfer": transfer}
 
         def done(res, err):
-            if st["path"] != p or err or not res:
+            if st["path"] != p:
                 return
+            if err or not res:
+                return self._view_info.configure(
+                    text=f"Could not read {p}: {err}")
+            fresh = self._view_tl.frame_count() != res["n"]
             st.update(res)
-            self._view_scale.configure(to=max(0, st["n"] - 1))
+            if fresh:
+                self._view_tl.set_frames(
+                    st["names"] or [f"frame {i + 1}" for i in range(st["n"])])
+                self._view_tl.select(min(self._view_idx, st["n"] - 1))
             self._view_load()
         self._bg(probe, done)
 
@@ -2000,7 +2031,7 @@ class NodeGraphUI:
         p, n = st.get("path"), st.get("n") or 0
         if not p or not n:
             return
-        k = min(max(0, int(round(float(self._view_var.get())))), n - 1)
+        k = min(max(0, int(self._view_idx)), n - 1)
         st["token"] += 1
         token = st["token"]
         app = self.app
@@ -2018,18 +2049,21 @@ class NodeGraphUI:
             + f"\n{p}")
 
         def work():
+            # Shown the way MOV <-> EXR shows a frame: the values the
+            # nodes will be handed (the working space), through that
+            # module's own display step (its exposure and gamma too).
             from PIL import Image
             if os.path.isdir(p):
                 arr = app._ups_raw_float(os.path.join(p, st["names"][k]))
                 lin = app._cs_to_lin709(arr[:, :, :3], st.get("key") or "linear")
-                return Image.fromarray(app._organic_linear_to_display(lin))
-            import io
-            import subprocess
-            r = subprocess.run(
-                ["ffmpeg", "-v", "error", "-ss", f"{k / st.get('fps', 24.0):.4f}",
-                 "-i", p, "-frames:v", "1", "-f", "image2pipe", "-vcodec",
-                 "png", "-"], capture_output=True, timeout=30)
-            return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+                return Image.fromarray(app._e2m_exposed_display(lin))
+            app._m2e_src_transfer = st.get("transfer") or ""
+            m = app._m2e_frame_values(
+                p, the(self.script, "input").get("colour") or app.CS_AUTO,
+                app.CS_NAMES[WORKING_CS], "16-bit half",
+                at=k / (st.get("fps") or 24.0))
+            st["key"] = None
+            return Image.fromarray(app._e2m_exposed_display(m["lin709"]))
 
         def done(img, err):
             if token != st["token"]:
