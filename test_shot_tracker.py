@@ -887,5 +887,66 @@ class TestSettingsAreChecked(unittest.TestCase):
         self.assertIn("show_settings", errors)
 
 
+class TestBeatsFromShotGrid(unittest.TestCase):
+    """A beat is a field on the Shot in ShotGrid; it is found by name."""
+
+    class SG(FakeSG):
+        field, kind = "sg_beat", "text"
+
+        def schema_field_read(self, entity):
+            return {"code": {"name": {"value": "Shot Code"}},
+                    "sg_sequence": {"name": {"value": "Sequence"}},
+                    self.field: {"name": {"value": "Beat"}}}
+
+        def find(self, entity, filters, fields, order=None, limit=0):
+            rows = super().find(entity, filters, fields, order, limit)
+            if entity == "Shot":
+                self.asked = fields
+                beats = {"sh010": "b01", "sh020": "b02"}
+                for r in rows:
+                    b = beats[r["code"]]
+                    r[self.field] = ({"type": "CustomEntity01", "id": 1, "name": b}
+                                     if self.kind == "entity" else b)
+            return rows
+
+    def _be(self, sg, **cfg):
+        return stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x", sg_script="s",
+                                       sg_key="k", **cfg), sg)
+
+    def test_the_beat_field_is_found_and_fills_the_three_lists(self):
+        for kind, field in (("text", "sg_beat"), ("entity", "sg_story_beat")):
+            sg = self.SG(storage())
+            sg.kind, sg.field = kind, field
+            be = self._be(sg)
+            self.assertEqual(be.beat_field(), field)
+            self.assertIn(field, (be.shots("SHOWA"), sg.asked)[1])
+            self.assertEqual(be.sequences("SHOWA"), ["sq01"])
+            self.assertEqual(be.beats("SHOWA", "sq01"), ["b01", "b02"])
+            self.assertEqual(be.shots_in("SHOWA", "sq01"), ["sh010", "sh020"])
+            self.assertEqual(be.shots_in("SHOWA", "sq01", "b02"), ["sh020"])
+            self.assertEqual(be.beat_of("SHOWA", "sq01", "sh010"), "b01")
+            self.assertEqual(len([q for q in sg.queries if q[0] == "Shot"]), 1)  # one fetch
+        # Setup can name the field outright.
+        sg = self.SG(storage())
+        sg.field = "sg_part"
+        self.assertEqual(self._be(sg, sg_beat_field="sg_part").beats("SHOWA", "sq01"),
+                         ["b01", "b02"])
+
+    def test_no_beat_field_falls_back_to_folders_and_the_test_says_so(self):
+        root = storage()
+        be = self._be(FakeSG(root), storage=root)       # no schema, no beat field
+        self.assertIsNone(be.beat_field())
+        self.assertEqual(be.beats("SHOWA", "sq01"), [])
+        self.assertEqual(be.shots_in("SHOWA", "sq01"), ["sh010", "sh020"])
+        steps = stk.diagnose(dict(stk.DEFAULTS, storage=root, sg_url="https://x",
+                                  sg_script="s", sg_key="k", sg_project="SHOWA"),
+                             connection=FakeSG(root))
+        self.assertTrue(any("no field called Beat" in t for _s, t in steps))
+        steps = stk.diagnose(dict(stk.DEFAULTS, storage=root, sg_url="https://x",
+                                  sg_script="s", sg_key="k", sg_project="SHOWA"),
+                             connection=self.SG(root))
+        self.assertTrue(any("2 beat(s): b01, b02" in t for _s, t in steps), steps)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

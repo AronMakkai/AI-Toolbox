@@ -54,6 +54,7 @@ DEFAULTS = {
     "sg_password": "",
     "sg_project": "",             # default project name
     "sg_publish_type": "",        # only publishes of this type (blank = any)
+    "sg_beat_field": "",          # the Shot field that holds its beat (blank = find it)
     "sg_publish": False,          # register outputs in ShotGrid
 }
 
@@ -505,6 +506,9 @@ class FolderBackend:
         return [d for d in self._levels(base)
                 if not self._levels(os.path.join(base, d))]
 
+    def beat_of(self, project, sequence, shot):
+        return ""        # on disk a shot is listed under its beat already
+
     def shots(self, project):
         out = []
         for seq in self.sequences(project):
@@ -599,31 +603,85 @@ class ShotgunBackend:
             raise TrackerError(f"No ShotGrid project named {name!r}")
         return rows[0]
 
+    # A beat is not a stock ShotGrid level: studios add it as a field
+    # on the Shot (text, a list, or a link to a Beat entity). Which
+    # field is found from the Shot's schema -- the one called "Beat" --
+    # unless Setup names it.
+    def beat_field(self):
+        """The Shot field that holds a shot's beat, or None."""
+        if "_beat_field" in self.__dict__:
+            return self._beat_field
+        name = str(self.cfg.get("sg_beat_field") or "").strip() or None
+        if not name:
+            try:
+                schema = self.sg.schema_field_read("Shot")
+            except Exception:
+                schema = {}
+            label = {}
+            for f, info in (schema or {}).items():
+                try:
+                    label[f] = str(info["name"]["value"]).strip().lower()
+                except Exception:
+                    label[f] = ""
+            exact = [f for f in label if label[f] == "beat"
+                     or f.lower() in ("sg_beat", "beat")]
+            loose = [f for f in label if "beat" in label[f] or "beat" in f.lower()]
+            pick = sorted(exact) or sorted(loose)
+            name = pick[0] if pick else None
+        self._beat_field = name
+        return name
+
+    @staticmethod
+    def _text(v):
+        """A field's value as a name: a link's name, a list's first."""
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else ""
+        if isinstance(v, dict):
+            v = v.get("name") or v.get("code") or ""
+        return str(v or "").strip()
+
     def shots(self, project):
+        cache = self.__dict__.setdefault("_shots", {})
+        if project in cache:
+            return cache[project]
         proj = self._project(project)
+        bf = self.beat_field()
         rows = self._find(
             "Shot", [["project", "is", {"type": "Project", "id": proj["id"]}]],
-            ["code", "sg_sequence", "sg_status_list"],
+            ["code", "sg_sequence", "sg_status_list"] + ([bf] if bf else []),
             order=[{"field_name": "code", "direction": "asc"}])
-        return [shot_context(project, (r.get("sg_sequence") or {}).get("name", ""),
-                             r.get("code"), shot_id=r["id"],
-                             project_id=proj["id"]) for r in rows]
+        cache[project] = [
+            shot_context(project, (r.get("sg_sequence") or {}).get("name", ""),
+                         r.get("code"), beat=self._text(r.get(bf)) if bf else "",
+                         shot_id=r["id"], project_id=proj["id"]) for r in rows]
+        return cache[project]
 
-    # Sequences and their shots come from ShotGrid. A beat is not a
-    # stock ShotGrid level, so beats -- and anything read at show,
-    # sequence or beat level -- come from the folders on storage.
+    # Sequences, beats and shots all come from ShotGrid. With no beat
+    # chosen the Shot list is every shot of the sequence; a shot's own
+    # beat is filled in when it is picked (beat_of). Only when ShotGrid
+    # has no beat field at all are beats looked for in the folders.
     def sequences(self, project):
         return sorted({s["sequence"] for s in self.shots(project)
                        if s["sequence"]})
 
     def beats(self, project, sequence):
-        return FolderBackend(self.cfg).beats(project, sequence)
+        if not self.beat_field():
+            return FolderBackend(self.cfg).beats(project, sequence)
+        return sorted({s["beat"] for s in self.shots(project)
+                       if s["sequence"] == sequence and s["beat"]})
 
     def shots_in(self, project, sequence, beat=""):
-        if beat:
+        if beat and not self.beat_field():
             return FolderBackend(self.cfg).shots_in(project, sequence, beat)
         return [s["shot"] for s in self.shots(project)
-                if s["sequence"] == sequence]
+                if s["sequence"] == sequence and (not beat or s["beat"] == beat)]
+
+    def beat_of(self, project, sequence, shot):
+        """The beat a shot belongs to ("" when it has none)."""
+        for s in self.shots(project):
+            if s["sequence"] == sequence and s["shot"] == shot:
+                return s["beat"]
+        return ""
 
     def _shot_entity(self, ctx):
         if ctx.get("shot_id"):
@@ -927,6 +985,21 @@ def diagnose(cfg, connection=None):
         + (": " + ", ".join(seqs[:6]) if seqs else "") + "."
         + (f" {len(loose)} shot(s) have no sequence set in ShotGrid and "
            "cannot be listed under one." if loose else ""))
+    # -- beats
+    try:
+        bf = be.beat_field()
+    except Exception:
+        bf = None
+    if bf:
+        beats = sorted({s["beat"] for s in shots if s.get("beat")})
+        add(bool(beats) or None,
+            f"Beats: read from the Shot field \u201c{bf}\u201d \u2014 "
+            + (f"{len(beats)} beat(s): " + ", ".join(beats[:6]) + "."
+               if beats else "but no shot has a value in it yet."))
+    else:
+        add(None, "Beats: ShotGrid has no field called Beat on Shots, so "
+                  "beats are looked for as folders. If the field has "
+                  "another name, give it under More settings \u2192 Beat field.")
     # -- one publish, and is its file on this Mac?
     first = next((s for s in shots if s["sequence"]), shots[0])
     ctx = dict(first, task=task)

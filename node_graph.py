@@ -3385,6 +3385,9 @@ class NodeGraphUI:
         ("Your own login", "sg_login",
          "Only if you have no script: your ShotGrid login ...", True),
         ("Password", "sg_password", "... and password", True),
+        ("Beat field", "sg_beat_field",
+         "The ShotGrid field on a Shot that holds its beat.  Empty = found "
+         "by its name (\u201cBeat\u201d).  Example: sg_beat", True),
         ("Publish type", "sg_publish_type",
          "Read only publishes of this type.  Empty = the newest of any type", True),
         ("ShotGrid path", "map_from",
@@ -3829,6 +3832,20 @@ class NodeGraphUI:
             self.say("Set the Show in Setup first (Setup \u2192 Shots).",
                      err=True)
             return self._ctx_sync()
+        if key == "shot" and self._ctx_get("shot") and not self._ctx_get("beat"):
+            # A shot picked with no beat chosen: fill its own beat in,
+            # so the shot is always the same place whichever way it
+            # was reached.
+            show, seq, shot = (self._ctx_show(), self._ctx_get("sequence"),
+                               self._ctx_get("shot"))
+            cfg = self.cfg()
+
+            def found(beat, err):
+                if beat and self._ctx_get("shot") == shot:
+                    self._ctx_vars["beat"].set(beat)
+                self._ctx_fill(then=self._ctx_apply)
+            return self._bg(lambda: shot_tracker.backend(cfg).beat_of(
+                show, seq, shot), found)
         self._ctx_fill(then=self._ctx_apply)
 
     def _ctx_apply(self, read=True):
