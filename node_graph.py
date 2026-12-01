@@ -948,8 +948,10 @@ def save_ff_work(folder, faults, n_frames=None):
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "markers.json"), "w", encoding="utf-8") as fh:
         json.dump({"kind": "fixframes", "frames": n_frames,
-                   "faults": [{"kind": f["kind"], "first": int(f["first"]),
-                               "last": int(f["last"])} for f in faults]},
+                   "faults": [dict({"kind": f["kind"], "first": int(f["first"]),
+                                    "last": int(f["last"])},
+                                   **({} if f.get("on", True) else {"on": False}))
+                              for f in faults]},
                   fh, indent=1)
     return folder
 
@@ -1864,6 +1866,21 @@ class NodeGraphUI:
                 self._ff_edited = True
             return n
         app._ff_clear_markers = clear
+        # Ticking a found frame off is the same kind of edit.
+        orig_toggle = app._ff_toggle_fault
+
+        def toggle(i):
+            if not self.shot_mode:
+                self.say("Unticking a found frame is work on one shot: "
+                         "turn on Shot Mode (top right) first. Without it "
+                         "every shot is scanned and fixed by the settings "
+                         "above.", err=True)
+                return False
+            done = orig_toggle(i)
+            if done:
+                self._ff_edited = True
+            return done
+        app._ff_toggle_fault = toggle
         try:
             self._make_setup_card()
         except Exception as ex:
@@ -3881,7 +3898,7 @@ class NodeGraphUI:
                 for c in kids:
                     try:
                         if isinstance(c, tk.Label) and c.cget("text") in (
-                                "Clear all in range", "Clear selected frame"):
+                                "Remove all in timeline", "Remove selected"):
                             ws.append(c.master)       # the button is a frame
                             continue
                     except Exception:
@@ -5040,7 +5057,8 @@ class NodeGraphUI:
             if not self._ff_edited:
                 return None
             faults = [dict(f) for f in app.ff_faults]
-            sig = tuple((f["kind"], f["first"], f["last"]) for f in faults)
+            sig = tuple((f["kind"], f["first"], f["last"], f.get("on", True))
+                        for f in faults)
             return ("edited Fix Missing Frames markers", faults, sig)
         if t == "smudge":
             edits = dict(getattr(app, "sm_edits", {}) or {})
