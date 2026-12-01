@@ -3266,10 +3266,34 @@ class NodeGraphUI:
             messagebox.showerror("Script", f"Could not save:\n{ex}")
             return None
         self.path = p
-        self.say(f"Saved {p}   —   run without the UI:  "
+        self.say(f"Saved {p}   \u2014   run without the UI:  "
                  f"pipeline.py run --script \"{p}\"")
         self.redraw()
+        self._publish_workfile(p)
         return p
+
+    def _publish_workfile(self, p):
+        """A saved script is also registered in ShotGrid as the
+        context's work file (when ShotGrid is set up and there is a
+        context). The save itself has already happened either way."""
+        import shot_tracker
+        ctx, cfg = self.shot(), self.cfg()
+        if not ctx or not shot_tracker.uses_shotgrid(cfg):
+            return
+        ctx = dict(ctx)
+        name = os.path.splitext(os.path.basename(p))[0]
+        where = shot_tracker.shot_label(dict(ctx, task=""))
+
+        def done(res, err):
+            if err:
+                return self.say(f"Saved {p} \u2014 but not published to "
+                                f"ShotGrid: {err}", err=True)
+            if res:
+                self.say(f"Saved, and published to ShotGrid as "
+                         f"{res['type']} v{res['version']:03d} on {where}  "
+                         f"({os.path.basename(res['path'])}).")
+        self._bg(lambda: shot_tracker.backend(cfg).publish_workfile(
+            ctx, p, name), done)
 
     def load(self, path=None):
         if not path:
@@ -3689,6 +3713,8 @@ class NodeGraphUI:
         ("Your own login", "sg_login",
          "Only if you have no script: your ShotGrid login ...", True),
         ("Password", "sg_password", "... and password", True),
+        ("Work file type", "sg_workfile_type",
+         "The ShotGrid publish type a saved script is registered as", True),
         ("Beat field", "sg_beat_field",
          "The ShotGrid field on a Shot that holds its beat.  Empty = found "
          "by its name (\u201cBeat\u201d).  Example: sg_beat", True),

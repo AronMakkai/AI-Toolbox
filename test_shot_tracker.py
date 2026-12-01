@@ -1088,5 +1088,88 @@ class TestTheShotNotItsSource(unittest.TestCase):
         self.assertIsNone(stk.media_length(os.path.join(root, "nope")))
 
 
+class TestWorkfilePublish(unittest.TestCase):
+    """A saved script is registered in ShotGrid as an Expansion Workfile."""
+
+    class SG(FakeSG):
+        types = []                     # the site's publish types
+        old = 0                        # versions already published
+
+        def find(self, entity, filters, fields, order=None, limit=0):
+            self.queries.append((entity, filters, limit))
+            if entity == "PublishedFileType":
+                return [{"type": entity, "id": 70, "code": c} for c in self.types
+                        if c == filters[0][2]]
+            if entity == "Sequence":
+                return [{"type": "Sequence", "id": 55, "code": "sq01"}] \
+                    if filters[1][2] == "sq01" else []
+            if entity == "PublishedFile" and any(f[0] == "name" for f in filters):
+                return [{"type": entity, "id": 9, "version_number": self.old}] \
+                    if self.old else []
+            return super().find(entity, filters, fields, order, limit)
+
+    def _file(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "sh010.stscript")
+        open(p, "w").write("{}")
+        return p
+
+    def test_shot_sequence_and_show_level(self):
+        cfg = dict(stk.DEFAULTS, sg_url="https://x", sg_script="s", sg_key="k")
+        self.assertEqual(cfg["sg_workfile_type"], "Expansion Workfile")
+        sg = self.SG(storage())
+        sg.types = ["Expansion Workfile"]
+        be = stk.ShotgunBackend(cfg, sg)
+        p = self._file()
+        res = be.publish_workfile(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
+                                  p, "sh010")
+        self.assertEqual((res["version"], res["type"]), (1, "Expansion Workfile"))
+        self.assertTrue(res["path"].endswith("sh010_v001.stscript"))
+        self.assertTrue(os.path.isfile(res["path"]) and os.path.isfile(p))
+        row = sg.created[-1]
+        self.assertEqual((row["type"], row["entity"], row["version_number"]),
+                         ("PublishedFile", {"type": "Shot", "id": 101}, 1))
+        self.assertEqual(row["published_file_type"], {"type": "PublishedFileType", "id": 70})
+        self.assertEqual(row["path"], {"local_path": res["path"]})
+        self.assertEqual(row["task"]["type"], "Task")
+        # Saved again: the next version, the first copy untouched.
+        sg.old = 1
+        res2 = be.publish_workfile(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
+                                   p, "sh010")
+        self.assertEqual(res2["version"], 2)
+        self.assertTrue(os.path.isfile(res["path"]) and os.path.isfile(res2["path"]))
+        # A beat-level script hangs on its sequence; a show-level one on the project.
+        sg.old = 0
+        be.publish_workfile(stk.parse_context("SHOWA/sq01/b01"), self._file(), "b01")
+        self.assertEqual(sg.created[-1]["entity"], {"type": "Sequence", "id": 55})
+        self.assertIn("beat b01", sg.created[-1]["description"])
+        self.assertNotIn("task", sg.created[-1])
+        be.publish_workfile(stk.parse_context("SHOWA"), self._file(), "SHOWA")
+        self.assertEqual(sg.created[-1]["entity"]["type"], "Project")
+
+    def test_the_type_is_made_when_missing_and_setup_can_name_another(self):
+        cfg = dict(stk.DEFAULTS, sg_url="https://x", sg_script="s", sg_key="k",
+                   sg_workfile_type="Toolbox Script")
+        sg = self.SG(storage())
+        be = stk.ShotgunBackend(cfg, sg)
+        res = be.publish_workfile(stk.shot_context("SHOWA", "sq01", "sh010"),
+                                  self._file(), "sh010")
+        self.assertEqual(res["type"], "Toolbox Script")
+        self.assertEqual([(r["type"], r.get("code")) for r in sg.created][0],
+                         ("PublishedFileType", "Toolbox Script"))
+
+        class NoCreate(self.SG):
+            def create(self, entity, data):
+                if entity == "PublishedFileType":
+                    raise RuntimeError("permission denied")
+                return super().create(entity, data)
+        with self.assertRaises(stk.TrackerError) as cm:
+            stk.ShotgunBackend(cfg, NoCreate(storage())).publish_workfile(
+                stk.shot_context("SHOWA", "sq01", "sh010"), self._file(), "sh010")
+        self.assertIn("Ask a ShotGrid admin", str(cm.exception))
+        self.assertIsNone(stk.FolderBackend(cfg).publish_workfile({}, "/x", "x"))
+        self.assertTrue(hasattr(ng.NodeGraphUI, "_publish_workfile"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

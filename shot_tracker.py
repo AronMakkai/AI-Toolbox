@@ -54,6 +54,8 @@ DEFAULTS = {
     "sg_password": "",
     "sg_project": "",             # default project name
     "sg_publish_type": "",        # only publishes of this type (blank = any)
+    "sg_workfile_type":           # the publish type a saved script is registered as
+        "Expansion Workfile",
     "sg_beat_field": "",          # the Shot field that holds its beat (blank = find it)
     "sg_publish": False,          # register outputs in ShotGrid
 }
@@ -621,6 +623,9 @@ class FolderBackend:
     def publish(self, ctx, folder, name, version, description=""):
         return None                       # the files on storage are the publish
 
+    def publish_workfile(self, ctx, path, name, description=""):
+        return None                       # no tracker: the file is the record
+
     def publishes(self, ctx, limit=60):
         """Everything there is to read at this level: every version of
         every task folder, newest first."""
@@ -921,6 +926,84 @@ class ShotgunBackend:
             return {}
         return {k: v for k, v in (rows[0] if rows else {}).items()
                 if k in self.CUT_FIELDS and v is not None}
+
+    def _context_entity(self, ctx):
+        """What a publish at this level is linked to: the Shot, else the
+        Sequence, else the Project (a beat is not an entity of its own:
+        a beat-level publish hangs on its sequence)."""
+        proj = self._project(ctx["project"])
+        pe = {"type": "Project", "id": proj["id"]}
+        if ctx.get("shot"):
+            return self._shot_entity(ctx), pe
+        if ctx.get("sequence"):
+            rows = self._find("Sequence", [["project", "is", pe],
+                                           ["code", "is", ctx["sequence"]]],
+                              ["code"])
+            if rows:
+                return {"type": "Sequence", "id": rows[0]["id"]}, pe
+        return pe, pe
+
+    def _publish_type(self, name):
+        """The PublishedFileType called `name`, made if the site does
+        not have it yet."""
+        rows = self._find("PublishedFileType", [["code", "is", name]], ["code"])
+        if rows:
+            return {"type": "PublishedFileType", "id": rows[0]["id"]}
+        try:
+            made = self.sg.create("PublishedFileType", {"code": name})
+        except Exception as ex:
+            raise TrackerError(
+                f"ShotGrid has no publish type \u201c{name}\u201d and this "
+                f"script may not create one ({ex}). Ask a ShotGrid admin to "
+                "add it, or name an existing type in Setup.")
+        return {"type": "PublishedFileType", "id": made["id"]}
+
+    def publish_workfile(self, ctx, path, name, description=""):
+        """Register a saved script as the context's work file: a copy
+        of it under a version number (so each publish stays what it
+        was) and a Published File of the work-file type pointing at it.
+        Returns {"version", "path", "publish_id", "code", "type"}."""
+        import shutil
+        kind = str(self.cfg.get("sg_workfile_type") or "").strip() \
+            or DEFAULTS["sg_workfile_type"]
+        try:
+            entity, proj = self._context_entity(ctx)
+            ptype = self._publish_type(kind)
+            rows = self._find(
+                "PublishedFile",
+                [["entity", "is", entity], ["name", "is", name],
+                 ["published_file_type", "is", ptype]],
+                ["version_number"],
+                order=[{"field_name": "version_number", "direction": "desc"}],
+                limit=1)
+            version = int((rows[0].get("version_number") or 0) if rows else 0) + 1
+            base, ext = os.path.splitext(path)
+            while os.path.exists(f"{base}_v{version:03d}{ext}"):
+                version += 1                       # never over an older one
+            copy = f"{base}_v{version:03d}{ext}"
+            shutil.copy2(path, copy)
+            code = os.path.basename(copy)
+            data = {"project": proj, "code": code, "name": name,
+                    "entity": entity, "version_number": version,
+                    "published_file_type": ptype,
+                    "path": {"local_path": copy},
+                    "description": description or
+                    ("Studio Toolbox script" + (f" \u2014 beat {ctx['beat']}"
+                                                if ctx.get("beat") else ""))}
+            if ctx.get("shot") and ctx.get("task"):
+                try:
+                    task = self._task_entity(ctx)
+                    if task:
+                        data["task"] = task
+                except TrackerError:
+                    pass                           # no such task: unlinked
+            pub = self.sg.create("PublishedFile", data)
+        except TrackerError:
+            raise
+        except Exception as ex:
+            raise TrackerError(f"ShotGrid work-file publish failed: {ex}")
+        return {"version": version, "path": copy, "publish_id": pub["id"],
+                "code": code, "type": kind}
 
     def publish(self, ctx, folder, name, version, description=""):
         """Register a finished output: a Version for review and a
