@@ -45,7 +45,7 @@ DEFAULTS = {
         "{storage}/{context}/studio_toolbox/work",
     "plate_template":             # FolderBackend: where a task's publishes are
         "{storage}/{context}/{task}",
-    "task": "plate",              # the task whose latest publish is read
+    "task": "Generation",         # the task whose latest publish is read
     # ShotGrid / Flow Production Tracking
     "sg_url": "",                 # https://yourstudio.shotgrid.autodesk.com
     "sg_script": "",              # script name ...
@@ -66,6 +66,20 @@ OLD_DEFAULTS = {
     "work_template": "{storage}/{project}/{sequence}/{shot}/studio_toolbox/work",
     "plate_template": "{storage}/{project}/{sequence}/{shot}/{task}",
 }
+# Settings files carry a version. Before 2 the task read by default
+# was "plate", and every save wrote it out: in such a file "plate" is
+# that old default, not a choice.
+SETTINGS_VERSION = 2
+OLD_TASK = "plate"
+
+
+def _drop_stale(d, version):
+    if int(version or 1) < 2 and d.get("task") == OLD_TASK:
+        d = dict(d)
+        d.pop("task")
+    return d
+
+
 LEVELS = ("project", "sequence", "beat", "shot")
 ENV_CONTEXT = "STUDIO_TOOLBOX_CONTEXT"    # SHOW/SEQUENCE/BEAT/SHOT, set by a launcher
 UNSET = "-"
@@ -125,8 +139,9 @@ def read_settings(path):
         d = json.load(fh)
     if not isinstance(d, dict):
         raise ValueError("not a settings file")
+    version = d.get("version") or d.get("settings_version") or 1
     d = d.get("settings") if isinstance(d.get("settings"), dict) else d
-    out = {k: v for k, v in d.items() if k in DEFAULTS}
+    out = _drop_stale({k: v for k, v in d.items() if k in DEFAULTS}, version)
     if not out:
         raise ValueError("no Studio Toolbox settings in this file")
     return out
@@ -143,7 +158,7 @@ def export_settings(cfg, path, secrets=False):
         out.pop("sg_key", None)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"kind": SETTINGS_KIND, "version": 1,
+        json.dump({"kind": SETTINGS_KIND, "version": SETTINGS_VERSION,
                    "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
                    "settings": out}, fh, indent=1)
     return path
@@ -165,8 +180,10 @@ def _read_local(path=None):
     try:
         with open(path or CONFIG_PATH, encoding="utf-8") as fh:
             d = json.load(fh)
-        return {k: v for k, v in d.items() if k in DEFAULTS} \
-            if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            return {}
+        return _drop_stale({k: v for k, v in d.items() if k in DEFAULTS},
+                           d.get("settings_version"))
     except Exception:
         return {}
 
@@ -219,6 +236,7 @@ def save_config(cfg, path=None, site=None, show=None):
         # (not the project: it is what says which show's file to read)
         if isinstance(v, str) and out.get(k) == v and k != "sg_project":
             out[k] = ""
+    out["settings_version"] = SETTINGS_VERSION
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=1)
     try:

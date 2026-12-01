@@ -3380,7 +3380,7 @@ class NodeGraphUI:
          "The folder a show keeps its shared settings file in", True),
         ("Task to read", "task",
          "The task whose newest publish the Input reads at the chosen "
-         "level.  Example: plate", True),
+         "level.  Normally: Generation", True),
         ("ShotGrid extras", None, None, True),
         ("Your own login", "sg_login",
          "Only if you have no script: your ShotGrid login ...", True),

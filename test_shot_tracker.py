@@ -771,7 +771,20 @@ class TestContextLevels(unittest.TestCase):
         cfg = stk.load_config(user, site={})
         self.assertEqual(cfg["output_template"], stk.DEFAULTS["output_template"])
         self.assertIn("{context}", cfg["work_template"])
-        self.assertEqual(cfg["task"], "plate")
+        self.assertEqual(cfg["task"], "Generation")
+        # "plate" in a file from before was only the old default written
+        # out; chosen since (a file of this version), it stands.
+        with open(user, "w") as fh:
+            json.dump({"storage": "/x", "task": "plate"}, fh)
+        self.assertEqual(stk.load_config(user, site={})["task"], "Generation")
+        stk.save_config(dict(stk.load_config(user, site={}), task="plate"),
+                        user, site={})
+        self.assertEqual(stk.load_config(user, site={})["task"], "plate")
+        old_show = os.path.join(tmp, "old_show.json")
+        with open(old_show, "w") as fh:
+            json.dump({"kind": stk.SETTINGS_KIND, "version": 1,
+                       "settings": {"task": "plate", "sg_url": "u"}}, fh)
+        self.assertEqual(stk.read_settings(old_show), {"sg_url": "u"})
         for name in ("_make_context_bar", "set_context", "context", "_ctx_changed"):
             self.assertTrue(hasattr(ng.NodeGraphUI, name), name)
 
@@ -817,7 +830,7 @@ class TestDiagnose(unittest.TestCase):
         root = storage()
         base = dict(stk.DEFAULTS, storage=root, sg_url="https://x.example",
                     sg_script="tb", sg_key="k", sg_project="SHOWA",
-                    map_from="/mnt/projects", map_to=root)
+                    task="plate", map_from="/mnt/projects", map_to=root)
         d = os.path.join(root, "SHOWA", "sq01", "sh010", "plate", "v002")
         os.makedirs(d, exist_ok=True)
         open(os.path.join(d, "plate.0001.exr"), "w").write("x")
