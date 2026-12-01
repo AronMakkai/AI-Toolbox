@@ -21318,7 +21318,7 @@ class TestBatchShots(unittest.TestCase):
         self.assertEqual(out2, os.path.join(root, App.OUT_ROOT, "UPSCALE_v02", "sh020"))
         # another module in the same batch gets its own version folder
         self.assertEqual(app._adw_versioned_output_dir(shots[1], "EXPAND"),
-                         os.path.join(root, "ADW", "EXPAND_v01", "sh020"))
+                         os.path.join(root, App.OUT_ROOT, "EXPAND_v01", "sh020"))
         # and outside a batch the numbering is the ordinary one
         app._batch_state = None
         self.assertEqual(app._adw_peek_next_version_dir(shots[0], "UPSCALE"),
