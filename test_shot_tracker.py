@@ -1179,5 +1179,72 @@ class TestWorkfilePublish(unittest.TestCase):
         self.assertNotIn("_publish_workfile", inspect.getsource(ng.NodeGraphUI.save))
 
 
+class TestLoadLatestWorkfile(unittest.TestCase):
+    def _work(self, root, *level):
+        d = os.path.join(root, *level, "studio_toolbox", "work")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def test_from_the_folder_highest_version_else_the_last_saved(self):
+        root = tempfile.mkdtemp()
+        cfg = dict(stk.DEFAULTS, storage=root)
+        ctx = stk.parse_context("SHOWA/sq01/b01")
+        self.assertIsNone(stk.latest_workfile(cfg, ctx))            # no folder yet
+        d = self._work(root, "SHOWA", "sq01", "b01")
+        self.assertIsNone(stk.latest_workfile(cfg, ctx))            # empty
+        for i, f in enumerate(("b01.stscript", "other.stscript")):
+            p = os.path.join(d, f)
+            open(p, "w").write("{}")
+            os.utime(p, (1000 + i, 1000 + i))
+        got = stk.latest_workfile(cfg, ctx)
+        self.assertEqual((os.path.basename(got["path"]), got["version"]),
+                         ("other.stscript", None))                  # saved last
+        for f in ("b01_v002.stscript", "b01_v010.stscript", "notes.txt"):
+            open(os.path.join(d, f), "w").write("{}")
+        got = stk.latest_workfile(cfg, ctx)
+        self.assertEqual((os.path.basename(got["path"]), got["version"], got["from"]),
+                         ("b01_v010.stscript", 10, "the work folder"))
+        # another beat's folder is another beat's
+        self.assertIsNone(stk.latest_workfile(cfg, stk.parse_context("SHOWA/sq01/b02")))
+
+    def test_shotgrid_first_but_only_what_is_here_and_of_this_level(self):
+        root = tempfile.mkdtemp()
+        cfg = dict(stk.DEFAULTS, storage=root, sg_url="https://x", sg_script="s",
+                   sg_key="k")
+        d1 = self._work(root, "SHOWA", "sq01", "b01")
+        d2 = self._work(root, "SHOWA", "sq01", "b02")
+        for d, f in ((d1, "b01_v001.stscript"), (d2, "b02_v003.stscript"),
+                     (d2, "b02_v004.stscript")):
+            open(os.path.join(d, f), "w").write("{}")
+
+        class BE:
+            asked = []
+            def workfiles(self, ctx, limit=20):          # the SEQUENCE's, newest first
+                self.asked.append(stk.context_text(ctx))
+                return [{"path": "/not/here/x_v009.stscript", "version": 9, "notes": ""},
+                        {"path": os.path.join(d1, "b01_v001.stscript"),
+                         "version": 1, "notes": "first pass"},
+                        {"path": os.path.join(d2, "b02_v003.stscript"),
+                         "version": 3, "notes": "approved"}]
+        got = stk.latest_workfile(cfg, stk.parse_context("SHOWA/sq01/b02"), be=BE())
+        self.assertEqual((os.path.basename(got["path"]), got["notes"], got["from"]),
+                         ("b02_v003.stscript", "approved", "ShotGrid"))  # not b01's, not v004
+
+        class Down:
+            def workfiles(self, ctx, limit=20):
+                raise RuntimeError("offline")
+        got = stk.latest_workfile(cfg, stk.parse_context("SHOWA/sq01/b02"), be=Down())
+        self.assertEqual(os.path.basename(got["path"]), "b02_v004.stscript")
+        # the real backend's query: this level's entity, the work-file type
+        sg = TestWorkfilePublish.SG(storage())
+        sg.types = ["Expansion Workfile"]
+        stk.ShotgunBackend(cfg, sg).workfiles(stk.shot_context("SHOWA", "sq01", "sh010"))
+        q = [q for q in sg.queries if q[0] == "PublishedFile"][-1]
+        self.assertIn(["entity", "is", {"type": "Shot", "id": 101}], q[1])
+        self.assertIn(["published_file_type.PublishedFileType.code", "is",
+                       "Expansion Workfile"], q[1])
+        self.assertTrue(hasattr(ng.NodeGraphUI, "load_latest"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

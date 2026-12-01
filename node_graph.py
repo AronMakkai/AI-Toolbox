@@ -1817,7 +1817,7 @@ class NodeGraphUI:
         link(top, "Publish workfile", lambda e: self.publish_workfile(),
              fg=COL_EXR)
         link(top, "Save as\u2026", lambda e: self.save(ask=True))
-        link(top, "Load", lambda e: self.load())
+        link(top, "Load", lambda e: self.load_latest())
         link(top, "New", lambda e: self.new())
         link(top, "Run on shots\u2026", lambda e: self.run_on_shots(),
              fg="#66CC66")
@@ -3374,11 +3374,52 @@ class NodeGraphUI:
         self._bg(lambda: shot_tracker.backend(cfg).publish_workfile(
             ctx, p, name, notes), done)
 
-    def load(self, path=None):
+    def load_latest(self):
+        """The Load button. With a sequence, beat or shot chosen at the
+        top: load the latest work file published there, no questions.
+        With nothing chosen (or nothing published there): the file
+        browser."""
+        import shot_tracker
+        ctx, cfg = self.shot(), self.cfg()
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        if not ctx or not ctx.get("sequence") or not cfg.get("storage"):
+            return self.load()
+        if not self._offer_work_save():
+            return
+        ctx = dict(ctx)
+        where = shot_tracker.shot_label(dict(ctx, task=""))
+        preview = the(self.script, "input").get("preview")
+        self.say(f"Looking for the latest work file of {where}\u2026")
+
+        def done(res, err):
+            if err or not res:
+                self.say(f"Nothing is published for {where} yet"
+                         + (f" ({err})" if err else "")
+                         + " \u2014 choose a script file.", err=True)
+                folder = None
+                try:
+                    folder = shot_tracker.work_dir(cfg, ctx)
+                except Exception:
+                    pass
+                return self.load(start=folder)
+            if not self.load(res["path"], keep_context=(ctx, preview)):
+                return
+            v = f" v{int(res['version']):03d}" if res.get("version") else ""
+            note = " ".join(str(res.get("notes") or "").split())
+            note = note.replace("Studio Toolbox script", "").strip(" \u2014")
+            self.say(f"Loaded{v} of {where} from {res['from']}: "
+                     f"{os.path.basename(res['path'])}"
+                     + (f"  \u2014  \u201c{note[:90]}\u201d" if note else ""))
+        self._bg(lambda: shot_tracker.latest_workfile(cfg, ctx), done)
+
+    def load(self, path=None, start=None, keep_context=None):
         if not path:
             os.makedirs(SCRIPT_DIR, exist_ok=True)
             path = filedialog.askopenfilename(
-                title="Load a Studio Toolbox script", initialdir=SCRIPT_DIR,
+                title="Load a Studio Toolbox script",
+                initialdir=start if start and os.path.isdir(start)
+                else SCRIPT_DIR,
                 filetypes=[("Studio Toolbox script", "*" + SCRIPT_EXT),
                            ("All files", "*")])
         if not path:
@@ -3395,6 +3436,22 @@ class NodeGraphUI:
                  "see its settings.")
         self.redraw()
         self._block_refresh()
+        if keep_context:
+            # Loaded for the level chosen at the top: it stays chosen,
+            # whatever the file itself was last saved with.
+            # A published copy (name_v###) is a record: what is worked
+            # on, and saved, is the script it was a copy of.
+            import re as _re
+            base = _re.sub(r"_v\d+$", "", os.path.splitext(
+                os.path.basename(path))[0])
+            self.script["name"] = base
+            self.path = os.path.join(os.path.dirname(path), base + SCRIPT_EXT)
+            inp = the(self.script, "input")
+            inp["shot"] = dict(keep_context[0])
+            if keep_context[1]:
+                inp["preview"] = keep_context[1]
+            else:
+                inp.pop("preview", None)
         try:
             if self.shot():
                 self._ctx_sync()            # the script's own context

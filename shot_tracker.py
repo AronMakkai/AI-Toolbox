@@ -626,6 +626,9 @@ class FolderBackend:
     def publish_workfile(self, ctx, path, name, description=""):
         return None                       # no tracker: the file is the record
 
+    def workfiles(self, ctx, limit=20):
+        return []                         # (the folder is looked in instead)
+
     def publishes(self, ctx, limit=60):
         """Everything there is to read at this level: every version of
         every task folder, newest first."""
@@ -958,6 +961,29 @@ class ShotgunBackend:
                 "add it, or name an existing type in Setup.")
         return {"type": "PublishedFileType", "id": made["id"]}
 
+    def workfiles(self, ctx, limit=20):
+        """The work files published at this level, newest first:
+        [{"path", "version", "name", "notes"}]."""
+        kind = str(self.cfg.get("sg_workfile_type") or "").strip() \
+            or DEFAULTS["sg_workfile_type"]
+        entity, _proj = self._context_entity(ctx)
+        rows = self._find(
+            "PublishedFile",
+            [["entity", "is", entity],
+             ["published_file_type.PublishedFileType.code", "is", kind]],
+            ["code", "name", "path", "version_number", "description",
+             "created_at"],
+            order=[{"field_name": "created_at", "direction": "desc"}],
+            limit=limit)
+        out = []
+        for r in rows:
+            p = publish_local_path(self.cfg, r.get("path"))
+            if p:
+                out.append({"path": p, "version": r.get("version_number"),
+                            "name": r.get("name") or r.get("code") or "",
+                            "notes": r.get("description") or ""})
+        return out
+
     def publish_workfile(self, ctx, path, name, description=""):
         """Register a saved script as the context's work file: a copy
         of it under a version number (so each publish stays what it
@@ -1135,6 +1161,45 @@ def validate_settings(cfg):
         errors["show_settings"] = ("Only {storage} and {project} can be used "
                                    "in the show settings folder.")
     return cfg, errors, notes
+
+
+def latest_workfile(cfg, ctx, be=None, ext=".stscript"):
+    """The newest work file published at this level (show, sequence,
+    beat or shot): {"path", "version", "notes", "from"} or None.
+    ShotGrid is asked first; what it names has to be on this machine
+    and inside this level's work folder (a beat's script is registered
+    on its sequence, so the folder is what tells beats apart). Failing
+    that the work folder itself is looked in: the highest _v###, else
+    the file saved last."""
+    folder = work_dir(cfg, ctx)
+    inside = lambda p: os.path.dirname(os.path.abspath(p)) == os.path.abspath(folder)
+    if uses_shotgrid(cfg) or be is not None:
+        try:
+            be = be or backend(cfg)
+            for w in be.workfiles(ctx):
+                if os.path.isfile(w["path"]) and inside(w["path"]):
+                    return dict(w, **{"from": "ShotGrid"})
+        except Exception:
+            pass                            # the folder still answers
+    try:
+        names = [f for f in os.listdir(folder) if f.lower().endswith(ext)]
+    except Exception:
+        return None
+    vers = []
+    for f in names:
+        m = re.search(r"_v(\d+)" + re.escape(ext) + "$", f, re.I)
+        if m:
+            vers.append((int(m.group(1)),
+                         os.path.getmtime(os.path.join(folder, f)), f))
+    if vers:
+        v, _t, f = max(vers)
+        return {"path": os.path.join(folder, f), "version": v, "notes": "",
+                "from": "the work folder"}
+    if names:
+        f = max(names, key=lambda n: os.path.getmtime(os.path.join(folder, n)))
+        return {"path": os.path.join(folder, f), "version": None, "notes": "",
+                "from": "the work folder"}
+    return None
 
 
 def diagnose(cfg, connection=None):
