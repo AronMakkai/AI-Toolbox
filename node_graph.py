@@ -2814,8 +2814,10 @@ class NodeGraphUI:
         publish."""
         inp = the(self.script, "input")
         inp["path"] = path
+        inp.pop("picked", None)
         if not keep_shot and inp.get("shot"):
             inp["manual"] = True
+            inp["picked"] = True          # chosen by hand, on purpose
             inp.pop("publish", None)
         if enforce_converters(self.script):
             self.say("That is a movie — a MOV → EXR node was added "
@@ -3677,6 +3679,12 @@ class NodeGraphUI:
             cb.bind("<<ComboboxSelected>>",
                     lambda _e, k=key: self._ctx_changed(k))
             self._ctx_vars[key], self._ctx_boxes[key] = v, cb
+        # Refresh: read the lists, and what is published, again.
+        rf = tk.Label(bar, text="\u27f3 Refresh", font=at.FSM, bg=at.BG,
+                      fg="#C6A455", cursor="hand2")
+        rf.pack(side="left", padx=(2, 0), anchor="s", pady=(0, 2))
+        rf.bind("<Button-1>", lambda _e: self.refresh_context())
+        self._ctx_refresh_lbl = rf
         self._ctx_last = None
         self.app.after(700, self._ctx_start)
 
@@ -3763,6 +3771,44 @@ class NodeGraphUI:
             if then:
                 then()
         self._bg(work, done)
+
+    def refresh_context(self):
+        """Ask ShotGrid (or the folders) again: the three lists, and the
+        latest publish of the level chosen -- a new version published
+        since is picked up. A file chosen by hand on the Input stays."""
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        if not self._offer_work_save():
+            return
+        self.say("Refreshing\u2026")
+        try:
+            self._ctx_refresh_lbl.configure(fg=self.at.G)
+        except Exception:
+            pass
+
+        def then():
+            try:
+                self._ctx_refresh_lbl.configure(fg="#C6A455")
+            except Exception:
+                pass
+            if getattr(self, "_ctx_why", None):
+                return                      # the reason is already shown
+            ctx = self.shot() or self.context()
+            inp = the(self.script, "input")
+            if not ctx or not self.cfg().get("storage"):
+                return self.say("Refreshed.")
+            if inp.get("manual") and inp.get("path") and inp.get("publish") is None \
+                    and self._ctx_manual_kept(inp):
+                return self.say("Lists refreshed. The Input keeps the file "
+                                "chosen by hand.")
+            self.set_context(ctx, read=True, sync=False)
+        self._ctx_fill(then=then)
+
+    @staticmethod
+    def _ctx_manual_kept(inp):
+        """A file the user picked on the Input (not one merely left in
+        place because nothing was published) is not replaced."""
+        return bool(inp.get("picked"))
 
     def _ctx_changed(self, key):
         """A drop-down was used: everything below it starts over."""
