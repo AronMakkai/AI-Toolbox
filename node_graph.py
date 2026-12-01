@@ -1813,10 +1813,14 @@ class NodeGraphUI:
             return b
         link(top, "+ Node ▾", self._add_menu, fg=W)
         link(top, "+ Branch ▾", self._branch_menu, fg=W)
-        self.run_btn = link(top, "▶ Run script", lambda e: self.run(),
-                            fg="#66CC66")
-        link(top, "\u25b6 Execute node", lambda e: self.execute(), fg=COL_EXR)
-        link(top, "Save", lambda e: self.save())
+        # Run Chain: the whole graph, Input to Output (yellow). Run to
+        # Selected: only as far as the node clicked, its result kept
+        # for the nodes after it (green). Saving is Publish workfile;
+        # Save as... and the Project menu are the manual way.
+        self.run_btn = link(top, "\u25b6 Run Chain", lambda e: self.run(),
+                            fg="#E6C229")
+        link(top, "\u25b6 Run to Selected", lambda e: self.execute(),
+             fg="#66CC66")
         link(top, "Publish workfile", lambda e: self.publish_workfile(),
              fg=COL_EXR)
         link(top, "Save as\u2026", lambda e: self.save(ask=True))
@@ -2893,7 +2897,7 @@ class NodeGraphUI:
                 if _MODULE.get(t):
                     m.add_command(label="Edit settings",
                                   command=lambda: self.select(nid))
-                m.add_command(label="Execute up to here (cache the result)",
+                m.add_command(label="Run to Selected",
                               command=lambda: self.execute(nid))
                 if self._cache:
                     m.add_command(label="Clear the cache",
@@ -3700,7 +3704,7 @@ class NodeGraphUI:
         nid = nid or self.sel
         n = node(self.script, nid) if nid else None
         if n is None or n["type"] in ("input", "output"):
-            return self.say("Click the node to execute first.", err=True)
+            return self.say("Click the node to run to first.", err=True)
         if not self._offer_work_save():
             return
         self.stash()
