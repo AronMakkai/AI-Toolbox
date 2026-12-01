@@ -4154,14 +4154,17 @@ class NodeGraphUI:
         if not path:
             return
         try:
-            shot_tracker.export_settings(cfg, path, secrets=self._sg_unlocked)
+            # The ShotGrid key goes into the file (it is what lets the
+            # next artist's app connect without anyone typing it); it
+            # stays out of sight in this window all the same.
+            shot_tracker.export_settings(cfg, path, secrets=True)
         except Exception as ex:
             return self._setup_msg.configure(text=f"Could not export: {ex}",
                                              fg="#FF6666")
         self._setup_msg.configure(
             text=f"Exported to {path}"
-                 + (" \u2014 with the ShotGrid key." if self._sg_unlocked and
-                    cfg.get("sg_key") else " \u2014 without the ShotGrid key."),
+                 + (" \u2014 with the ShotGrid key." if cfg.get("sg_key")
+                    else " \u2014 no ShotGrid key is set, so none is in it."),
             fg="#66CC66")
         self._setup_show_refresh()
         return path
