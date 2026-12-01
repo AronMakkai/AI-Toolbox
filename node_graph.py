@@ -3990,7 +3990,7 @@ class NodeGraphUI:
         br.pack(fill="x", pady=(8, 0))
         app._mkbtn(br, "Save", self.setup_save, bg="#0D1A0D",
                    fg="#66CC66").pack(side="left", padx=(0, 4))
-        app._mkbtn(br, "Test", self.setup_test).pack(
+        app._mkbtn(br, "Test ShotGrid", self.setup_test).pack(
             side="left", padx=(0, 4))
         app._mkbtn(br, "Install add-on", self.setup_install_sg
                    ).pack(side="left", padx=(0, 4))
@@ -4123,16 +4123,55 @@ class NodeGraphUI:
         self.redraw()
 
     def setup_test(self):
+        """Test the shots setup, ShotGrid included, step by step: each
+        line says what was checked and, when it is wrong, what to do."""
         import shot_tracker
         cfg = self.setup_values()
         shot_tracker.save_config(cfg)
-        self._setup_msg.configure(text="Testing…", fg=self.at.G)
+        self._setup_msg.configure(text="Testing\u2026", fg=self.at.G)
 
-        def done(msg, err):
+        def done(steps, err):
+            if err:
+                steps = [(False, f"The test itself failed: {err}")]
+            bad = [t for st, t in steps if st is False]
             self._setup_msg.configure(
-                text=str(err) if err else "✓ " + msg,
-                fg="#FF6666" if err else "#66CC66")
-        self._bg(lambda: shot_tracker.backend(cfg).test(), done)
+                text=("\u2716 " + bad[0]) if bad else "\u2713 Everything checked is fine.",
+                fg="#FF6666" if bad else "#66CC66")
+            self._show_test(steps)
+            try:
+                self._ctx_fill(then=lambda: self._ctx_apply(read=False))
+            except Exception:
+                pass
+        self._bg(lambda: shot_tracker.diagnose(cfg), done)
+
+    def _show_test(self, steps):
+        at = self.at
+        old = getattr(self, "_test_win", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        w = tk.Toplevel(self.app)
+        w.title("Shots & ShotGrid \u2014 test")
+        w.configure(bg=at.BG)
+        w.geometry("760x420")
+        self._test_win = w
+        txt = tk.Text(w, bg=at.S, fg=at.W, font=at.FSM, relief="flat",
+                      wrap="word", padx=14, pady=12, highlightthickness=0)
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        txt.tag_configure("ok", foreground="#66CC66")
+        txt.tag_configure("bad", foreground="#FF6666")
+        txt.tag_configure("note", foreground="#DDAA44")
+        for state, text in steps:
+            mark, tag = {True: ("\u2713", "ok"), False: ("\u2716", "bad"),
+                         None: ("\u2022", "note")}[state]
+            txt.insert("end", mark + "  ", tag)
+            txt.insert("end", text + "\n\n", tag if state is False else ())
+        txt.configure(state="disabled")
+        self.app._mkbtn(w, "Close", w.destroy).pack(pady=(0, 10))
+        try:
+            w.lift()
+        except Exception:
+            pass
+        return w
 
     def setup_install_sg(self):
         import sys

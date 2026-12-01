@@ -792,5 +792,58 @@ class TestContextLevels(unittest.TestCase):
                                                  "studio_toolbox", "v001"))
 
 
+class TestDiagnose(unittest.TestCase):
+    """The Test button says, step by step, what is fine and what is not."""
+
+    def test_folders_only_and_what_is_missing(self):
+        steps = stk.diagnose(dict(stk.DEFAULTS))
+        self.assertIn((False, "Show: not set. It is the project's name in ShotGrid "
+                              "and its folder name."), steps)
+        self.assertTrue(any("works from the folders only" in t for _s, t in steps))
+        root = storage()
+        steps = stk.diagnose(dict(stk.DEFAULTS, storage=root, sg_project="SHOWA"))
+        self.assertTrue(all(s is not False for s, _t in steps), steps)
+        self.assertTrue(any("1 sequence folder(s): sq01" in t for _s, t in steps))
+        steps = stk.diagnose(dict(stk.DEFAULTS, storage=root, sg_project="NOPE"))
+        self.assertTrue(any(s is False and "is not there" in t for s, t in steps))
+        steps = stk.diagnose(dict(stk.DEFAULTS, sg_project="SHOWA",
+                                  sg_url="https://x.example", sg_script="tb"))
+        self.assertTrue(any(s is False and "Script key" in t for s, t in steps))
+        steps = stk.diagnose(dict(stk.DEFAULTS, sg_project="SHOWA",
+                                  sg_url="x.example", sg_script="tb", sg_key="k"))
+        self.assertTrue(any(s is False and "https://" in t for s, t in steps))
+
+    def test_through_shotgrid_down_to_a_publish_on_this_machine(self):
+        root = storage()
+        base = dict(stk.DEFAULTS, storage=root, sg_url="https://x.example",
+                    sg_script="tb", sg_key="k", sg_project="SHOWA",
+                    map_from="/mnt/projects", map_to=root)
+        d = os.path.join(root, "SHOWA", "sq01", "sh010", "plate", "v002")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "plate.0001.exr"), "w").write("x")
+        steps = stk.diagnose(base, connection=FakeSG(root))
+        self.assertTrue(all(s is not False for s, _t in steps), steps)
+        text = " | ".join(t for _s, t in steps)
+        for part in ("Log in: OK as script", "project \u201cSHOWA\u201d found",
+                     "2 in 1 sequence(s): sq01", "is on this Mac"):
+            self.assertIn(part, text)
+        # The wrong capitals in the show's name: said, with the right one.
+        steps = stk.diagnose(dict(base, sg_project="showa"), connection=FakeSG(root))
+        bad = [t for s, t in steps if s is False]
+        self.assertTrue(any("Did you mean \u201cSHOWA\u201d" in t for t in bad), steps)
+        # A publish whose path is not on this machine: the mapping hint.
+        steps = stk.diagnose(dict(base, map_from="", map_to=""),
+                             connection=FakeSG(root))
+        bad = [t for s, t in steps if s is False]
+        self.assertTrue(bad and "NOT on this Mac" in bad[-1] and "path mapping" in bad[-1])
+
+        class Refuses(FakeSG):
+            def find(self, *a, **k):
+                raise RuntimeError("Can't authenticate script 'tb'")
+        steps = stk.diagnose(base, connection=Refuses(root))
+        self.assertEqual(steps[-1][0], False)
+        self.assertIn("do not match", steps[-1][1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

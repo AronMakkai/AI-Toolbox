@@ -723,6 +723,143 @@ def backend(cfg=None, connection=None):
     return FolderBackend(cfg)
 
 
+def diagnose(cfg, connection=None):
+    """Check the shots setup one step at a time, the way an artist
+    would ask the questions. Returns [(state, sentence)], state True
+    (fine), False (this is what is wrong; the checks stop at the first
+    one that makes the rest pointless) or None (a note)."""
+    out = []
+
+    def add(state, text):
+        out.append((state, text))
+        return state
+
+    show = str(cfg.get("sg_project") or "").strip()
+    storage = str(cfg.get("storage") or "").strip()
+    task = str(cfg.get("task") or "").strip()
+    # -- the folders
+    if not storage:
+        add(None, "Shows folder: not set.")
+    elif not os.path.isdir(storage):
+        add(False, f"Shows folder: {storage} is not there (is the storage "
+                   "mounted?).")
+    else:
+        fb = FolderBackend(cfg)
+        add(True, f"Shows folder: {storage} \u2014 {len(fb._dirs(storage))} "
+                  "folder(s) in it.")
+        if show:
+            base = os.path.join(storage, show)
+            if not os.path.isdir(base):
+                add(False, f"Show folder: {base} is not there.")
+            else:
+                seqs = fb.sequences(show)
+                add(bool(seqs) or None,
+                    f"Show folder: {base} \u2014 {len(seqs)} sequence "
+                    "folder(s)" + (": " + ", ".join(seqs[:6]) if seqs else
+                                   " (an empty show)") + ".")
+    if not show:
+        add(False, "Show: not set. It is the project's name in ShotGrid and "
+                   "its folder name.")
+    # -- ShotGrid: is it filled in at all?
+    url, script, key = (cfg.get("sg_url"), cfg.get("sg_script"),
+                        cfg.get("sg_key"))
+    login = cfg.get("sg_login") and cfg.get("sg_password")
+    if not (url or script or key or login) and connection is None:
+        add(None, "ShotGrid: nothing filled in \u2014 the app works from the "
+                  "folders only.")
+        return out
+    if connection is None:
+        missing = [n for n, v in (("Site address", url),) if not v]
+        if not login:
+            missing += [n for n, v in (("Script name", script),
+                                       ("Script key (ten clicks on the logo "
+                                        "to see it)", key)) if not v]
+        if missing:
+            add(False, "ShotGrid: still to fill in \u2014 " + "; ".join(missing)
+                + ".")
+            return out
+        if not str(url).lower().startswith(("https://", "http://")):
+            add(False, f"Site address: \u201c{url}\u201d should start with "
+                       "https://")
+            return out
+        import importlib.util
+        if importlib.util.find_spec("shotgun_api3") is not None:
+            add(True, "ShotGrid add-on: installed.")
+        else:
+            add(False, "ShotGrid add-on: not installed in this Python \u2014 "
+                       "press \u201cInstall add-on\u201d.")
+            return out
+    be = ShotgunBackend(cfg, connection)
+    # -- can we log in?
+    try:
+        projects = be.projects()
+        add(True, "Log in: OK as "
+                  + (f"script \u201c{script}\u201d" if script and key
+                     else f"user \u201c{cfg.get('sg_login')}\u201d")
+                  + f" at {url} \u2014 {len(projects)} project(s) visible.")
+    except Exception as ex:
+        text = str(ex)
+        hint = ""
+        low = text.lower()
+        if "authenticate" in low or "script" in low and "key" in low:
+            hint = (" The script name and key do not match what ShotGrid has "
+                    "(Admin \u2192 Scripts).")
+        elif "resolve" in low or "connect" in low or "timed out" in low:
+            hint = " The site address may be wrong, or this Mac is offline / needs the VPN."
+        add(False, f"Log in: failed \u2014 {text}.{hint}")
+        return out
+    if not show:
+        return out
+    # -- the show
+    names = [p["name"] for p in projects]
+    if show not in names:
+        near = [n for n in names if n and n.lower() == show.lower()]
+        add(False, f"Show: no ShotGrid project is called \u201c{show}\u201d. "
+            + (f"Did you mean \u201c{near[0]}\u201d? (capitals matter) "
+               if near else "")
+            + "The script can see: " + (", ".join(sorted(n for n in names if n)[:12])
+                                        or "none") + ".")
+        return out
+    add(True, f"Show: project \u201c{show}\u201d found.")
+    # -- its shots
+    try:
+        shots = be.shots(show)
+    except Exception as ex:
+        add(False, f"Shots: could not be listed \u2014 {ex}")
+        return out
+    seqs = sorted({s["sequence"] for s in shots if s["sequence"]})
+    loose = [s["shot"] for s in shots if not s["sequence"]]
+    if not shots:
+        add(None, "Shots: the project has none yet \u2014 the drop-downs stay "
+                  "empty until it does.")
+        return out
+    add(bool(seqs), f"Shots: {len(shots)} in {len(seqs)} sequence(s)"
+        + (": " + ", ".join(seqs[:6]) if seqs else "") + "."
+        + (f" {len(loose)} shot(s) have no sequence set in ShotGrid and "
+           "cannot be listed under one." if loose else ""))
+    # -- one publish, and is its file on this Mac?
+    first = next((s for s in shots if s["sequence"]), shots[0])
+    ctx = dict(first, task=task)
+    try:
+        pub = be.latest_publish(ctx)
+    except Exception as ex:
+        add(None, f"Publish: looking one up for {first['shot']} "
+                  f"(task \u201c{task}\u201d) failed \u2014 {ex}")
+        return out
+    if not pub:
+        add(None, f"Publish: {first['shot']} has nothing published"
+            + (f" on task \u201c{task}\u201d" if task else "")
+            + " \u2014 the Input will have nothing to read for it.")
+    elif os.path.exists(pub["path"]):
+        add(True, f"Publish: {first['shot']} \u2192 {pub['path']} is on this Mac.")
+    else:
+        add(False, f"Publish: {first['shot']} \u2192 {pub.get('raw_path') or pub['path']} "
+                   "is NOT on this Mac. Mount the storage, or fill in the "
+                   "path mapping under More settings (ShotGrid path \u2192 "
+                   "is on this Mac).")
+    return out
+
+
 def resolve_input(cfg, ctx, be=None):
     """(path to read, publish dict) for a shot + task: its latest
     published file, as a path on this machine. Raises TrackerError with
