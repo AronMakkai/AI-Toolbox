@@ -4974,10 +4974,13 @@ class NodeGraphUI:
         cfg = self.cfg()
         return bool(cfg.get("storage")) or shot_tracker.uses_shotgrid(cfg)
 
-    def pick_shot(self, multi=False, on_pick=None, title=None, button=None):
+    def pick_shot(self, multi=False, on_pick=None, title=None, button=None,
+                  scope=None):
         """The shot picker: project, shots (filter as you type), task,
         and what the latest publish is. Single: sets the Input. Multi:
-        hands the chosen shots to `on_pick`."""
+        hands the chosen shots to `on_pick`. `scope` (a context): only
+        the shots of that sequence -- of that beat, if it names one --
+        are listed, and all of them start selected."""
         import shot_tracker
         if not self.tracker_ready():
             self.say("Set the shared storage folder (and ShotGrid, if you "
@@ -4997,7 +5000,8 @@ class NodeGraphUI:
         row.pack(fill="x", padx=14)
         tk.Label(row, text="Project", font=at.FSM, bg=at.BG, fg=at.G,
                  width=8, anchor="w").pack(side="left")
-        proj = tk.StringVar(value=cfg.get("sg_project") or
+        proj = tk.StringVar(value=(scope or {}).get("project") or
+                            cfg.get("sg_project") or
                             (self.shot() or {}).get("project", ""))
         from tkinter import ttk
         pcb = ttk.Combobox(row, textvariable=proj, values=[], font=at.FSM,
@@ -5022,7 +5026,8 @@ class NodeGraphUI:
         row.pack(fill="x", padx=14)
         tk.Label(row, text="Task", font=at.FSM, bg=at.BG, fg=at.G,
                  width=8, anchor="w").pack(side="left")
-        task = tk.StringVar(value=(self.shot() or {}).get("task", ""))
+        task = tk.StringVar(value=(self.shot() or {}).get("task", "")
+                            or cfg.get("task") or "")
         tcb = ttk.Combobox(row, textvariable=task, values=[], font=at.FSM,
                            width=34)                # a task can be typed too
         tcb.pack(side="left")
@@ -5041,11 +5046,13 @@ class NodeGraphUI:
         def show_shots(*_):
             f = flt.get().strip().lower()
             state["shown"] = [s for s in state["shots"]
-                              if f in (s["sequence"] + "/" + s["shot"]).lower()]
+                              if f in "/".join(
+                                  [s["sequence"], s.get("beat") or "",
+                                   s["shot"]]).lower()]
             lb.delete(0, "end")
             for s in state["shown"]:
-                lb.insert("end", (s["sequence"] + " / " if s["sequence"] else "")
-                          + s["shot"])
+                lb.insert("end", " / ".join(
+                    p for p in (s["sequence"], s.get("beat"), s["shot"]) if p))
 
         def load_shots(*_):
             name = proj.get().strip()
@@ -5058,8 +5065,24 @@ class NodeGraphUI:
                     return
                 if err:
                     return say(str(err), err=True)
+                sc = scope if scope and scope.get("sequence") \
+                    and scope.get("project") == name else None
+                if sc:
+                    # Only what the drop-downs at the top cover.
+                    rows = [r for r in rows
+                            if r["sequence"] == sc["sequence"]
+                            and (not sc.get("beat")
+                                 or r.get("beat") == sc["beat"])]
                 state["shots"] = rows
                 show_shots()
+                if sc:
+                    lb.selection_set(0, "end")           # all of them
+                    where = shot_tracker.context_name(sc)
+                    return say(f"The {len(rows)} shot(s) of {where}, all "
+                               "selected. Click to change the selection "
+                               "(Cmd-click adds or removes one)."
+                               if rows else f"There are no shots in {where}.",
+                               err=not rows)
                 say(f"{len(rows)} shot(s) in {name}.")
             self._bg(lambda: be.shots(name), done)
 
@@ -5196,7 +5219,10 @@ class NodeGraphUI:
         if not self._offer_work_save():
             return
         self.stash()
-        self.pick_shot(multi=True, on_pick=self._run_shots)
+        # The list opens on what the Sequence / Beat drop-downs cover,
+        # all of it selected.
+        self.pick_shot(multi=True, on_pick=self._run_shots,
+                       scope=self.shot())
 
     def _run_shots(self, shots):
         """One shot after another; a shot that fails is noted and the
