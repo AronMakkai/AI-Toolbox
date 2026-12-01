@@ -34933,10 +34933,18 @@ def cs_convert(a, src, dst):
             # itself, so the three places read as one legend.
             _kc = self._ff_kind_color(_kind)
             _r = tk.Frame(c_det, bg=S); _r.pack(fill="x", pady=1)
-            tk.Checkbutton(_r, text=label, variable=var, bg=S, fg=_kc,
-                selectcolor="#1A1A1A", activebackground=S,
-                activeforeground=_kc,
-                font=FSM, highlightthickness=0, bd=0).pack(side="left")
+            # A white box with a black tick -- the tick takes the
+            # widget's text colour, so the box carries no text and the
+            # name (in the detector's colour) is a label beside it
+            # that toggles it too.
+            tk.Checkbutton(_r, variable=var, bg=S, fg="#000000",
+                selectcolor="#FFFFFF", activebackground=S,
+                activeforeground="#000000",
+                highlightthickness=0, bd=0).pack(side="left")
+            _nm = tk.Label(_r, text=label, font=FSM, bg=S, fg=_kc,
+                           cursor="hand2")
+            _nm.pack(side="left")
+            _nm.bind("<Button-1>", lambda _e, v=var: v.set(not v.get()))
             tk.Frame(_r, bg=_kc, width=10, height=10).pack(
                 side="left", padx=(6, 0))
             _i = tk.Label(_r, text="\u24d8", font=FSM, bg=S, fg="#555555",
