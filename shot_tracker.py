@@ -560,7 +560,7 @@ class ShotgunBackend:
             except ImportError:
                 raise TrackerError(
                     "The ShotGrid library is not installed in this Python. "
-                    "Press “Install ShotGrid library” in Setup "
+                    "Press “Install Python add-on” in Setup "
                     "(pip install shotgun-api3).")
             c = self.cfg
             try:
@@ -787,7 +787,7 @@ def diagnose(cfg, connection=None):
             add(True, "ShotGrid add-on: installed.")
         else:
             add(False, "ShotGrid add-on: not installed in this Python \u2014 "
-                       "press \u201cInstall add-on\u201d.")
+                       "press \u201cInstall Python add-on\u201d.")
             return out
     be = ShotgunBackend(cfg, connection)
     # -- can we log in?

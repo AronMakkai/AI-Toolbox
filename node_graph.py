@@ -3992,7 +3992,7 @@ class NodeGraphUI:
                    fg="#66CC66").pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Test ShotGrid", self.setup_test).pack(
             side="left", padx=(0, 4))
-        app._mkbtn(br, "Install add-on", self.setup_install_sg
+        app._mkbtn(br, "Install Python add-on", self.setup_install_sg
                    ).pack(side="left", padx=(0, 4))
         app._mkbtn(br, "Close", w.destroy).pack(side="left")
         br2 = tk.Frame(foot, bg=at.S)
