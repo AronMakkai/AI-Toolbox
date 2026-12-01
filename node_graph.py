@@ -3518,10 +3518,41 @@ class NodeGraphUI:
             return self.context_shots(got)
         return self.run_input()
 
+    # ── the patience notice ──────────────────────────────────────────
+    AI_NODES = ("upstudio", "detail", "upscale", "fixframes")
+
+    def patience(self, always=False):
+        """The app's "external models are slow" notice, once at the
+        start of a run from the graph: when the script has a node that
+        calls an AI model, and always for a run over many shots. "I
+        hear you" keeps it away for the rest of the session. (During
+        the run itself the modules' own notices stay quiet, or there
+        would be one per node per shot.)"""
+        app = self.app
+        if getattr(app, "_ng_notice_heard", False):
+            return False
+        if not always and not any(n["type"] in self.AI_NODES
+                                  for n in self.script["nodes"]):
+            return False
+        try:
+            app._slow_notice_heard = False
+            shown = app._slow_model_notice()
+
+            def heard(_e=None):
+                app._ng_notice_heard = True
+                app._slow_notice_heard = True
+                app._slow_notice_close()
+            if shown:
+                app._slow_notice_small.bind("<Button-1>", heard)
+            return bool(shown)
+        except Exception:
+            return False
+
     def run_input(self):
         if not self._offer_work_save():
             return
         self.stash()
+        self.patience()
         self.status.clear()
         self.log_lines = []
         self.redraw()
@@ -3583,6 +3614,7 @@ class NodeGraphUI:
         if not self._offer_work_save():
             return
         self.stash()
+        self.patience()
         self.status.clear()
         self.log_lines = []
         self.redraw()
@@ -5230,6 +5262,7 @@ class NodeGraphUI:
         import shot_tracker
         queue, results = list(shots), []
         self.log_lines = [f"Running on {len(queue)} shot(s)"]
+        self.patience(always=True)       # many shots: it will take a while
 
         def next_shot():
             if not queue:
