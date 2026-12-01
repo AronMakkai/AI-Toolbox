@@ -13455,7 +13455,7 @@ class TestAnamorphic(unittest.TestCase):
             wait(lambda: not app._ups_running, s3, 1200)
 
         def s3():
-            out = os.path.join(self.dir, "ADW", "UPSCALE_v01")
+            out = os.path.join(self.dir, App.OUT_ROOT, "UPSCALE_v01")
             exrs = sorted(f for f in os.listdir(out) if f.endswith(".exr"))
             self.assertEqual(len(exrs), 2, app.ups_log.get("1.0", "end"))
             import OpenEXR
@@ -20158,9 +20158,9 @@ class TestBatchShots(unittest.TestCase):
             for i in range(2):
                 Image.new("RGB", (4, 4)).save(
                     os.path.join(d, f"{shot}.{i + 1:04d}.png"))
-        os.makedirs(os.path.join(root, "ADW", "UPSCALE_v01"))
+        os.makedirs(os.path.join(root, App.OUT_ROOT, "UPSCALE_v01"))
         Image.new("RGB", (4, 4)).save(
-            os.path.join(root, "ADW", "UPSCALE_v01", "x.png"))
+            os.path.join(root, App.OUT_ROOT, "UPSCALE_v01", "x.png"))
         os.makedirs(os.path.join(root, "notes"))
         os.makedirs(os.path.join(root, ".hidden"))
         Image.new("RGB", (4, 4)).save(os.path.join(root, ".hidden", "a.png"))
@@ -20334,19 +20334,19 @@ class TestBatchShots(unittest.TestCase):
         app._batch_state = dict(key="upstudio", i=0, shots=shots, shot=shots[0])
         peek = app._adw_peek_next_version_dir(shots[0], "UPSCALE")
         out1 = app._adw_versioned_output_dir(shots[0], "UPSCALE")
-        self.assertEqual(out1, os.path.join(root, "ADW", "UPSCALE_v02", "sh010"))
+        self.assertEqual(out1, os.path.join(root, App.OUT_ROOT, "UPSCALE_v02", "sh010"))
         self.assertEqual(peek, out1)
         self.assertTrue(os.path.isdir(out1))
         app._batch_state.update(i=1, shot=shots[1])
         out2 = app._adw_versioned_output_dir(shots[1], "UPSCALE")
-        self.assertEqual(out2, os.path.join(root, "ADW", "UPSCALE_v02", "sh020"))
+        self.assertEqual(out2, os.path.join(root, App.OUT_ROOT, "UPSCALE_v02", "sh020"))
         # another module in the same batch gets its own version folder
         self.assertEqual(app._adw_versioned_output_dir(shots[1], "EXPAND"),
-                         os.path.join(root, "ADW", "EXPAND_v01", "sh020"))
+                         os.path.join(root, App.OUT_ROOT, "EXPAND_v01", "sh020"))
         # and outside a batch the numbering is the ordinary one
         app._batch_state = None
         self.assertEqual(app._adw_peek_next_version_dir(shots[0], "UPSCALE"),
-                         os.path.join(root, "ADW", "UPSCALE_v03"))
+                         os.path.join(root, App.OUT_ROOT, "UPSCALE_v03"))
 
     def test_the_hand_off_and_the_notice_happen_once_per_batch(self):
         app = App.__new__(App)
