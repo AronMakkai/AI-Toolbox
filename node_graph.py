@@ -4186,6 +4186,8 @@ class NodeGraphUI:
             self.set_input(path, keep_shot=True)
             self.say(f"{where}{looking} \u2014 reading "
                      f"{os.path.basename(path)}."
+                     + (f" ShotGrid had several things: {pub['why']}."
+                        if pub.get("why") else "")
                      + (" Run works on every shot of "
                         + shot_tracker.context_name(ctx) + "."
                         if not self.shot_mode and ctx.get("sequence") else ""))
@@ -4219,9 +4221,9 @@ class NodeGraphUI:
         info = tk.Label(w, text="Reading\u2026", font=at.FSM, bg=at.BG, fg=at.G,
                         anchor="w", justify="left", wraplength=940)
         info.pack(fill="x", padx=12, pady=(10, 4))
-        cols = ("task", "type", "version", "name", "file")
+        cols = ("task", "type", "version", "frames", "name", "file")
         tv = ttk.Treeview(w, columns=cols, show="headings", height=12)
-        for c, wd in zip(cols, (110, 130, 60, 220, 420)):
+        for c, wd in zip(cols, (100, 120, 60, 70, 200, 400)):
             tv.heading(c, text=c.capitalize())
             tv.column(c, width=wd, anchor="w")
         tv.pack(fill="both", expand=True, padx=12)
@@ -4252,7 +4254,7 @@ class NodeGraphUI:
                 return info.configure(text="Click a line first.", fg="#FF6666")
             new = dict(shot_tracker.load_config())
             if r.get("type") and r["type"] != "folder":
-                new["sg_publish_type"] = r["type"]
+                new["sg_publish_type"] = r["type"]     # ("Version" = Versions)
             if r.get("task"):
                 new["task"] = r["task"]
             shot_tracker.save_config(new)
@@ -4270,7 +4272,10 @@ class NodeGraphUI:
 
         def work():
             be = shot_tracker.backend(cfg)
-            return be.publishes(ctx), be.shot_info(ctx)
+            pubs = be.publishes(ctx)
+            for r in pubs[:25]:                  # how long each one is
+                r["frames"] = shot_tracker.media_length(r.get("path"))
+            return pubs, be.shot_info(ctx)
 
         def done(res, err):
             if not w.winfo_exists():
@@ -4290,12 +4295,16 @@ class NodeGraphUI:
             now = cfg.get("task")
             text += (f"\nThe Input reads the newest one on task \u201c{now}\u201d"
                      + (f" of type \u201c{cfg['sg_publish_type']}\u201d"
-                        if cfg.get("sg_publish_type") else " (any type)") + ".")
+                        if cfg.get("sg_publish_type") else
+                        "; when there are several kinds, the one whose length "
+                        "matches the shot's cut (else the shortest), so the "
+                        "shot and not its source clip") + ".")
             info.configure(text=text, fg=at.G)
             for r in pubs:
                 iid = tv.insert("", "end", values=(
                     r.get("task") or "", r.get("type") or "",
                     f"v{int(r['version']):03d}" if r.get("version") else "",
+                    r.get("frames") or "",
                     r.get("name") or "", r.get("raw_path") or r.get("path") or ""))
                 rows[iid] = r
         self._bg(work, done)

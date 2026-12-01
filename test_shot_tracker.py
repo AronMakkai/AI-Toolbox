@@ -176,7 +176,7 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertEqual((pub["version"], pub["name"]), (2, "sh010_plate_v002"))
         q = [x for x in sg.queries if x[0] == "PublishedFile"][0]
         self.assertIn(["task", "is", {"type": "Task", "id": 502}], q[1])
-        self.assertEqual(q[2], 1)                                   # only the latest
+        self.assertEqual(q[2], 40)              # the newest of each kind (see TestTheShotNotItsSource)
         with self.assertRaises(stk.TrackerError):
             stk.resolve_input(cfg, dict(shots[0], task="comp"), be)  # nothing published
 
@@ -1004,6 +1004,88 @@ class TestWhatIsPublished(unittest.TestCase):
                          [("plate", 2), ("plate", 1)])
         self.assertEqual(fb.shot_info(ctx), {})
         self.assertTrue(hasattr(ng.NodeGraphUI, "show_publishes"))
+
+
+class TestTheShotNotItsSource(unittest.TestCase):
+    """Several things published for a shot: the shot is the short one."""
+
+    def test_pick_the_shot(self):
+        long_ = {"path": "/a", "type": "Source Clip", "version": 3, "frames": 2400}
+        cut = {"path": "/b", "type": "Rendered Image", "version": 2, "frames": 48}
+        mid = {"path": "/c", "type": "Proxy", "version": 1, "frames": 60}
+        best, why = stk.pick_the_shot([dict(long_), dict(cut)])
+        self.assertEqual(best["type"], "Rendered Image")
+        self.assertIn("48-frame Rendered Image v002, not the 2400-frame Source Clip v003", why)
+        best, why = stk.pick_the_shot([dict(long_), dict(cut), dict(mid)], cut_frames=58)
+        self.assertEqual(best["type"], "Proxy")              # closest to the cut
+        self.assertIn("the cut is 58 frames", why)
+        self.assertEqual(stk.pick_the_shot([dict(long_)]), (long_, ""))
+        self.assertEqual(stk.pick_the_shot([]), (None, ""))
+        same = [dict(long_, frames=48), dict(cut)]
+        self.assertEqual(stk.pick_the_shot(same)[1], "")     # nothing to choose
+        best, why = stk.pick_the_shot([{"path": "/a"}, {"path": "/b"}],
+                                      measure=lambda p: None)
+        self.assertEqual((best["path"], why), ("/a", ""))    # cannot tell: the newest
+
+    def test_shotgrid_read_takes_the_cut_over_the_source_and_versions_too(self):
+        root = storage()
+        src = os.path.join(root, "SHOWA", "source")
+        os.makedirs(src)
+        for i in range(40):
+            open(os.path.join(src, f"s.{i:04d}.exr"), "w").write("s")
+        cutd = os.path.join(root, "SHOWA", "sq01", "sh010", "cut")
+        os.makedirs(cutd)
+        for i in range(6):
+            open(os.path.join(cutd, f"c.{i:04d}.exr"), "w").write("c")
+
+        class SG(FakeSG):
+            cut_fields = {"sg_cut_in": 1001, "sg_cut_out": 1006}
+            versions = []
+
+            def find(self, entity, filters, fields, order=None, limit=0):
+                if entity == "PublishedFile":
+                    rows = [{"type": "PublishedFile", "id": 1, "code": "source",
+                             "version_number": 5,
+                             "published_file_type": {"name": "Source Clip"},
+                             "path": {"local_path": src + "/s.%04d.exr"}},
+                            {"type": "PublishedFile", "id": 2, "code": "cut",
+                             "version_number": 1,
+                             "published_file_type": {"name": "Shot Cut"},
+                             "path": {"local_path": cutd + "/c.%04d.exr"}}]
+                    want = [f[2] for f in filters if "PublishedFileType" in f[0]]
+                    return [r for r in rows if not want
+                            or r["published_file_type"]["name"] in want]
+                if entity == "Shot" and "sg_cut_in" in fields:
+                    return [dict(self.cut_fields, type="Shot", id=101)]
+                if entity == "Version":
+                    return list(self.versions)
+                return super().find(entity, filters, fields, order, limit)
+        cfg = dict(stk.DEFAULTS, storage=root, sg_url="https://x", sg_script="s",
+                   sg_key="k")
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
+        pub = stk.ShotgunBackend(cfg, SG(root)).latest_publish(dict(ctx))
+        self.assertEqual(pub["path"], cutd)                  # v1 cut, not the v5 source
+        self.assertIn("the cut is 6 frames", pub["why"])
+        path, pub = stk.resolve_input(cfg, dict(ctx), stk.ShotgunBackend(cfg, SG(root)))
+        self.assertEqual(path, cutd)
+        # Setup naming a type still wins outright.
+        pub = stk.ShotgunBackend(dict(cfg, sg_publish_type="Source Clip"),
+                                 SG(root)).latest_publish(dict(ctx))
+        self.assertEqual(pub["path"], src)
+        # The cut may live on a Version instead of a publish.
+        vdir = os.path.join(root, "SHOWA", "sq01", "sh010", "ver")
+        os.makedirs(vdir)
+        for i in range(6):
+            open(os.path.join(vdir, f"v.{i:04d}.exr"), "w").write("v")
+        sg = SG(root)
+        sg.versions = [{"type": "Version", "id": 9, "code": "sh010_v003",
+                        "sg_path_to_frames": vdir + "/v.%04d.exr",
+                        "sg_task": {"name": "plate"}}]
+        be = stk.ShotgunBackend(dict(cfg, sg_publish_type="Version"), sg)
+        self.assertEqual(be.latest_publish(dict(ctx))["path"], vdir)
+        self.assertIn("Version", [p["type"] for p in be.publishes(dict(ctx))])
+        self.assertEqual(stk.media_length(src), 40)
+        self.assertIsNone(stk.media_length(os.path.join(root, "nope")))
 
 
 if __name__ == "__main__":

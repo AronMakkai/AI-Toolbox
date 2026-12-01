@@ -449,6 +449,62 @@ def readable_input(path):
     return p
 
 
+def media_length(path):
+    """How many frames a frame folder or a movie holds (None when it
+    cannot be told, or is not on this machine)."""
+    p = str(path or "")
+    try:
+        if os.path.isdir(p):
+            n = sum(1 for f in os.listdir(p)
+                    if os.path.splitext(f)[1].lower() in FRAME_EXTS)
+            return n or None
+        if os.path.isfile(p) and os.path.splitext(p)[1].lower() in MOVIE_EXTS:
+            import subprocess
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_frames,r_frame_rate,duration",
+                 "-of", "json", p], capture_output=True, text=True, timeout=30)
+            st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+            if str(st.get("nb_frames") or "").isdigit():
+                return int(st["nb_frames"])
+            num, _, den = str(st.get("r_frame_rate") or "24/1").partition("/")
+            fps = float(num) / float(den or 1)
+            return int(round(float(st.get("duration") or 0) * fps)) or None
+    except Exception:
+        pass
+    return None
+
+
+def pick_the_shot(cands, cut_frames=None, measure=media_length):
+    """Of several things published for a shot, the one that IS the
+    shot: a shot's own cut is short, the source clip it was cut from is
+    long. With the cut's length known (ShotGrid's cut in / out) the one
+    closest to it wins; otherwise the shortest. `cands` are newest
+    first, which settles a tie. Returns (candidate, why) -- why is a
+    sentence when a choice was made, "" when there was nothing to
+    choose between."""
+    cands = [c for c in cands if c.get("path")]
+    if len(cands) <= 1:
+        return (cands[0] if cands else None), ""
+    for c in cands:
+        if "frames" not in c:
+            c["frames"] = measure(c["path"])
+    known = [c for c in cands if c.get("frames")]
+    if len(known) <= 1 or len({c["frames"] for c in known}) == 1:
+        return (known or cands)[0], ""
+    if cut_frames:
+        best = min(known, key=lambda c: abs(c["frames"] - cut_frames))
+    else:
+        best = min(known, key=lambda c: c["frames"])
+    longest = max(known, key=lambda c: c["frames"])
+    what = lambda c: (c.get("type") or "publish") + (
+        f" v{int(c['version']):03d}" if c.get("version") else "")
+    why = (f"read the {best['frames']}-frame {what(best)}"
+           + (f" (the cut is {cut_frames} frames)" if cut_frames else "")
+           + f", not the {longest['frames']}-frame {what(longest)}")
+    return best, why
+
+
 # ── backends ─────────────────────────────────────────────────────────
 
 class TrackerError(Exception):
@@ -762,23 +818,79 @@ class ShotgunBackend:
         if task:
             filters.append(["task", "is", task])
         want = str(self.cfg.get("sg_publish_type") or "").strip()
+        if want.lower() == "version":        # Setup: read the Versions
+            vers = self.versions(ctx, limit=1)
+            return vers[0] if vers else None
         if want:
             filters.append(["published_file_type.PublishedFileType.code",
                             "is", want])
         rows = self._find(
             "PublishedFile", filters,
             ["code", "name", "path", "version_number", "created_at",
-             "published_file_type"],
+             "published_file_type", "task"],
             order=[{"field_name": "version_number", "direction": "desc"},
                    {"field_name": "created_at", "direction": "desc"}],
-            limit=1)
-        if not rows:
+            limit=1 if want else 40)
+        cands, seen = [], set()
+        for r in rows:                       # the newest of each type
+            kind = self._text(r.get("published_file_type"))
+            if kind in seen:
+                continue
+            seen.add(kind)
+            cands.append(self._pub_row(r))
+        if not want:
+            cands += self.versions(ctx, limit=1)
+        if not cands:
             return None
-        r = rows[0]
+        if len(cands) == 1:
+            return cands[0]
+        # Several kinds of thing are published (the shot's cut, the
+        # source it came from ...): the shot is the short one.
+        cut = self.shot_info(ctx)
+        frames = cut.get("sg_cut_duration")
+        if not frames and cut.get("sg_cut_in") is not None \
+                and cut.get("sg_cut_out") is not None:
+            frames = int(cut["sg_cut_out"]) - int(cut["sg_cut_in"]) + 1
+        on_disk = [c for c in cands if c["path"] and os.path.exists(c["path"])]
+        best, why = pick_the_shot(on_disk or cands, frames or None)
+        if why:
+            best = dict(best, why=why)
+        return best
+
+    def _pub_row(self, r):
         raw = publish_local_path(self.cfg, r.get("path"))
-        return {"name": r.get("code") or r.get("name"),
-                "path": readable_input(raw), "raw_path": raw,
-                "version": r.get("version_number"), "id": r["id"]}
+        return {"name": r.get("code") or r.get("name") or "",
+                "type": self._text(r.get("published_file_type")),
+                "task": self._text(r.get("task")),
+                "version": r.get("version_number"),
+                "path": readable_input(raw) if raw else "",
+                "raw_path": raw or "", "id": r["id"]}
+
+    def versions(self, ctx, limit=10):
+        """The shot's Versions that have media on disk (frames or a
+        movie), newest first -- where a shot's cut often lives."""
+        if not ctx.get("shot"):
+            return []
+        try:
+            rows = self._find(
+                "Version", [["entity", "is", self._shot_entity(ctx)]],
+                ["code", "sg_path_to_frames", "sg_path_to_movie", "sg_task",
+                 "created_at"],
+                order=[{"field_name": "created_at", "direction": "desc"}],
+                limit=max(limit, 1) * 4)
+        except Exception:
+            return []
+        out = []
+        for r in rows:
+            raw = publish_local_path(self.cfg, r.get("sg_path_to_frames")
+                                     or r.get("sg_path_to_movie"))
+            if not raw:
+                continue
+            out.append({"name": r.get("code") or "", "type": "Version",
+                        "task": self._text(r.get("sg_task")), "version": None,
+                        "path": readable_input(raw), "raw_path": raw,
+                        "id": r["id"]})
+        return out[:limit]
 
     def publishes(self, ctx, limit=60):
         """Every Published File on the shot, whatever its task or type,
@@ -792,16 +904,7 @@ class ShotgunBackend:
              "published_file_type", "task"],
             order=[{"field_name": "created_at", "direction": "desc"}],
             limit=limit)
-        out = []
-        for r in rows:
-            raw = publish_local_path(self.cfg, r.get("path"))
-            out.append({"name": r.get("code") or r.get("name") or "",
-                        "type": self._text(r.get("published_file_type")),
-                        "task": self._text(r.get("task")),
-                        "version": r.get("version_number"),
-                        "path": readable_input(raw) if raw else "",
-                        "raw_path": raw or "", "id": r["id"]})
-        return out
+        return [self._pub_row(r) for r in rows] + self.versions(ctx, 10)
 
     CUT_FIELDS = ("sg_cut_in", "sg_cut_out", "sg_cut_duration",
                   "sg_head_in", "sg_tail_out", "sg_working_duration")
