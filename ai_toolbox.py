@@ -19534,6 +19534,14 @@ def cs_convert(a, src, dst):
             return np.maximum(arr_0to1, 0) * max(scale, 1e-6)
         return np.power(np.maximum(arr_0to1, 0), 2.2) * max(scale, 1e-6)
 
+    # The folder every module's output sits in, beside the input. "ADW"
+    # is the AI-Toolbox name; the Studio Toolbox editions write
+    # "StudioToolbox" (and still recognise an ADW folder from before).
+    OUT_ROOT = "StudioToolbox" if APP_NAME.startswith("Studio") else "ADW"
+    OUT_ROOTS = (OUT_ROOT,) + tuple(n for n in ("StudioToolbox", "ADW")
+                                    if n != OUT_ROOT)
+    PAINT_OUT = "Paint" if APP_NAME.startswith("Studio") else "ADW" + "-Paint"
+
     def _adw_output_root(self, input_folder):
         """The shared 'ADW' folder every module's named output
         subdirectory lives inside, created next to the input files --
@@ -19556,11 +19564,12 @@ def cs_convert(a, src, dst):
         input folder creates a new ADW sibling."""
         input_folder = os.path.abspath(input_folder)
         parts = input_folder.split(os.sep)
-        if "ADW" in parts:
-            idx = parts.index("ADW")
-            return os.sep.join(parts[:idx+1]) or os.sep
+        for name in self.OUT_ROOTS:          # (an older run's folder too)
+            if name in parts:
+                idx = parts.index(name)
+                return os.sep.join(parts[:idx+1]) or os.sep
         parent = os.path.dirname(input_folder)
-        return os.path.join(parent, "ADW")
+        return os.path.join(parent, self.OUT_ROOT)
 
     def _adw_module_output_dir(self, input_folder, module_name):
         """The actual output directory a module should render into:
@@ -29555,7 +29564,7 @@ def cs_convert(a, src, dst):
         out_dir = getattr(self, "_sm_save_dir", None)
         if not out_dir or not os.path.isdir(out_dir):
             out_dir = self._adw_versioned_output_dir(
-                self.sm_folder, "ADW-Paint", reuse_latest=True)
+                self.sm_folder, self.PAINT_OUT, reuse_latest=True)
             self._sm_save_dir = out_dir
         base = self.sm_frames[self.sm_idx]
         name, _ = os.path.splitext(base)
@@ -29636,7 +29645,7 @@ def cs_convert(a, src, dst):
                   if im is not None}
         # Each Run writes a fresh version so renders never overwrite one
         # another: ADW-Paint_v01, then v02, v03 ...
-        out_dir = self._adw_versioned_output_dir(self.sm_folder, "ADW-Paint")
+        out_dir = self._adw_versioned_output_dir(self.sm_folder, self.PAINT_OUT)
         # Say what the EXRs hold, so the next module reads them the way
         # they were written. An Output colour other than the source's
         # own means every frame is re-encoded, not copied.
@@ -54737,7 +54746,7 @@ print("EXR write complete")
         except Exception:
             return shots
         for n in names:
-            if n.startswith(".") or n == "ADW":
+            if n.startswith(".") or n in cls.OUT_ROOTS:
                 continue
             d = os.path.join(root, n)
             if os.path.isdir(d) and cls._batch_count_frames(d):
