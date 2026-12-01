@@ -24511,6 +24511,13 @@ def cs_convert(a, src, dst):
             selectbackground=BD, activestyle="none")
         self.ff_list.pack(fill="x", pady=(6, 0))
         self.ff_list.bind("<<ListboxSelect>>", self._ff_goto_fault)
+        # The little box at the start of a row: ticked = Fix rebuilds
+        # this one, unticked = it is left as it is.
+        self.ff_list.bind("<Button-1>", self._ff_list_click, add="+")
+        tk.Label(c_res, text="Ticked frames are rebuilt by Fix. Untick one "
+                 "to leave it as it is; click a row to see its frame.",
+                 font=FSM, bg=S, fg="#666666", anchor="w", justify="left",
+                 wraplength=320).pack(fill="x", pady=(4, 0))
 
         c_out = self._card(lf, "Output")
         tk.Label(c_out, text="Written beside the input with an FF_ prefix "
@@ -24540,9 +24547,9 @@ def cs_convert(a, src, dst):
                  anchor="w").pack(side="left")
         # A scan is a suggestion: a flash or a hard cut can look like a
         # fault. These take markers off so Fix leaves those frames be.
-        self._mkbtn(_hdr, "Clear all in range", self._ff_clear_range
+        self._mkbtn(_hdr, "Remove all in timeline", self._ff_clear_range
                     ).pack(side="right", padx=(4, 0))
-        self._mkbtn(_hdr, "Clear selected frame", self._ff_clear_current
+        self._mkbtn(_hdr, "Remove selected", self._ff_remove_selected
                     ).pack(side="right")
         _row2 = tk.Frame(_fftb, bg=BG); _row2.pack(fill="x")
 
@@ -24551,16 +24558,14 @@ def cs_convert(a, src, dst):
             glance instead of only as a list of numbers."""
             for fa in self.ff_faults:
                 if fa["first"] <= i <= fa["last"]:
-                    return self._ff_kind_color(fa["kind"])
+                    # an unticked one stays visible, greyed: not fixed
+                    return (self._ff_kind_color(fa["kind"])
+                            if fa.get("on", True) else self.FF_OFF_COLOR)
             return None
         self.ff_frame_cb = self._timeline(_row2,
             lambda i: self._ff_show_frame(i), fill=True,
             get_frame_color=_ff_frame_color, taller=True,
             show_numbers=True)
-        # Right-click a marked frame -> Clear marker. Button-2 and
-        # Ctrl-click as well: a Mac trackpad's "right click" is either.
-        for _ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
-            self.ff_frame_cb.canvas.bind(_ev, self._ff_timeline_menu)
 
         _lf = tk.Frame(rf, bg=S2, highlightthickness=1,
                        highlightbackground=BD)
@@ -24977,12 +24982,73 @@ def cs_convert(a, src, dst):
             # Numbered as the timeline boxes are (from 1).
             span = (f"{fa['first'] + 1}" if fa["first"] == fa["last"]
                     else f"{fa['first'] + 1}\u2013{fa['last'] + 1}")
-            self.ff_list.insert("end", f"{fa['kind']:9s} {span}")
+            on = fa.get("on", True)
+            self.ff_list.insert(
+                "end", f"{self.FF_TICK_ON if on else self.FF_TICK_OFF} "
+                       f"{fa['kind']:9s} {span}")
             try:
-                c = self._ff_kind_color(fa["kind"])
+                c = self._ff_kind_color(fa["kind"]) if on else self.FF_OFF_COLOR
                 self.ff_list.itemconfig("end", fg=c, selectforeground=c)
             except Exception:
                 pass
+
+    # ── ticking a found frame on and off ─────────────────────────────
+    FF_TICK_ON, FF_TICK_OFF = "\u2611", "\u2610"
+    FF_OFF_COLOR = "#5A5A5A"
+    FF_TICK_WIDTH = 20              # px from the row's left edge = the box
+
+    def _ff_active_faults(self):
+        """The markers Fix will rebuild: the ticked ones."""
+        return [fa for fa in self.ff_faults
+                if not isinstance(fa, dict) or fa.get("on", True)]
+
+    def _ff_toggle_fault(self, i):
+        """Tick / untick row i of the Found list."""
+        if self._ff_busy or not 0 <= i < len(self.ff_faults):
+            return False
+        fa = self.ff_faults[i]
+        fa["on"] = not fa.get("on", True)
+        self._ff_list_refresh()
+        try:
+            self.ff_list.selection_clear(0, "end")
+            self.ff_list.selection_set(i)
+            self.ff_list.see(i)
+        except Exception:
+            pass
+        self._ff_redraw()
+        return True
+
+    def _ff_list_click(self, e):
+        """A click on the little box at the start of a row ticks it;
+        anywhere else on the row selects it as before."""
+        try:
+            i = self.ff_list.nearest(e.y)
+            box = self.ff_list.bbox(i)
+        except Exception:
+            return None
+        if not box or not (box[1] <= e.y <= box[1] + box[3]):
+            return None
+        if e.x <= self.FF_TICK_WIDTH:
+            self._ff_toggle_fault(i)
+            self._ff_goto_fault()
+            return "break"
+        return None
+
+    def _ff_remove_selected(self):
+        """Button: take the selected marker off -- the row selected in
+        the Found list (the whole of it), else the marker on the frame
+        being shown."""
+        sel = ()
+        try:
+            sel = self.ff_list.curselection()
+        except Exception:
+            pass
+        if sel and 0 <= sel[0] < len(self.ff_faults):
+            fa = self.ff_faults[sel[0]]
+            what = (f" on frame {fa['first'] + 1}" if fa["first"] == fa["last"]
+                    else f" on frames {fa['first'] + 1}\u2013{fa['last'] + 1}")
+            return self._ff_clear_markers(fa["first"], fa["last"], what)
+        return self._ff_clear_current()
 
     def _ff_scan_done(self):
         self._ff_scan_reset()
@@ -25065,39 +25131,26 @@ def cs_convert(a, src, dst):
                 return fa
         return None
 
-    def _ff_timeline_menu(self, e):
-        """Right-click on the timeline: Clear marker, for a marked
-        frame. Nothing pops up on an unmarked one."""
-        try:
-            i = self.ff_frame_cb.hit(e.x)
-        except Exception:
-            return "break"
-        fa = self._ff_fault_at(i)
-        if fa is None:
-            return "break"
-        m = tk.Menu(self, tearoff=0)
-        m.add_command(label=f"Clear marker (frame {i + 1}, {fa['kind']})",
-                      command=lambda: self._ff_clear_markers(
-                          i, i, f" on frame {i + 1}"))
-        if fa["last"] > fa["first"]:
-            m.add_command(
-                label=f"Clear whole marker (frames {fa['first'] + 1}"
-                      f"\u2013{fa['last'] + 1})",
-                command=lambda: self._ff_clear_markers(
-                    fa["first"], fa["last"],
-                    f" on frames {fa['first'] + 1}\u2013{fa['last'] + 1}"))
-        try:
-            m.tk_popup(e.x_root, e.y_root)
-        finally:
-            m.grab_release()
-        return "break"
-
     def _ff_goto_fault(self, _e=None):
         sel = self.ff_list.curselection()
         if not sel:
             return
         fa = self.ff_faults[sel[0]]
-        self._ff_show_frame(fa["first"])
+        i = fa["first"]
+        # The timeline goes there too: the box is selected, and brought
+        # into view if the range slider had it out of sight.
+        try:
+            v0, v1 = self.ff_range_bar.get_range()
+            if v1 > v0 and not (v0 <= i < v1):
+                self.ff_range_bar.set_n(len(self.ff_names))
+                self.ff_frame_cb.set_view(0, len(self.ff_names))
+        except Exception:
+            pass
+        try:
+            self.ff_frame_cb.select(i)
+        except Exception:
+            pass
+        self._ff_show_frame(i)
 
     def _ff_show_frame(self, i):
         from PIL import Image, ImageTk
@@ -25185,7 +25238,12 @@ def cs_convert(a, src, dst):
             return
         if not self.ff_faults:
             self.log(self.ff_log_txt,
-                     "Nothing to fix — scan first.", "err")
+                     "Nothing to fix \u2014 scan first.", "err")
+            return
+        if not self._ff_active_faults():
+            self.log(self.ff_log_txt,
+                     "Nothing is ticked in the Found list \u2014 nothing to "
+                     "fix.", "err")
             return
         if not self._vace_key():
             self.log(self.ff_log_txt,
@@ -25548,10 +25606,11 @@ def cs_convert(a, src, dst):
                           w=(phase == "queue"): (
                     self.ff_bar.set(f, L), self.ff_bar.pulse(w)))
 
-            for fi, fa in enumerate(self.ff_faults):
+            todo = self._ff_active_faults()      # the ticked ones only
+            for fi, fa in enumerate(todo):
                 if self._ip_vace_cancel:
                     break
-                _log(f"Fault {fi + 1} of {len(self.ff_faults)}: "
+                _log(f"Fault {fi + 1} of {len(todo)}: "
                      f"{fa['kind']} {fa['first']}\u2013{fa['last']}")
 
                 # RIFE first, for the one case it is unambiguously the
@@ -26448,9 +26507,14 @@ def cs_convert(a, src, dst):
         (a second wait, started here)."""
         st = self._pipeline_state
         if not getattr(self, "ff_faults", None):
-            self._pipeline_log("  no faults found — passed through")
+            self._pipeline_log("  no faults found \u2014 passed through")
             return folder
-        self._pipeline_log(f"  {len(self.ff_faults)} fault span(s) — fixing")
+        if not self._ff_active_faults():
+            self._pipeline_log("  every found frame is unticked \u2014 "
+                               "passed through")
+            return folder
+        self._pipeline_log(f"  {len(self._ff_active_faults())} fault span(s) "
+                           "\u2014 fixing")
         self._ff_fix_start()
         if not self._ff_busy:
             raise RuntimeError("the fix did not start (fal.ai key?)")
