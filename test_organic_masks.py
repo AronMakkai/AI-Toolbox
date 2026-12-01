@@ -11854,7 +11854,7 @@ class TestFixFramesRepairProgress(unittest.TestCase):
         body = self._src(App._ff_fix_worker)
         self.assertIn("_fal_panel_begin(\n"
                      "                    self.ff_fal_panel,", body)
-        i = body.index("for fi, fa in enumerate(self.ff_faults):")
+        i = body.index("for fi, fa in enumerate(todo):")
         self.assertLess(i, body.index("_fal_panel_begin("))
 
     def test_the_repair_worker_drives_the_bar_through_phases(self):
@@ -21141,14 +21141,15 @@ class TestFixFramesMarkers(unittest.TestCase):
         ui = inspect.getsource(App._tab_fixframes)
         self.assertIn("_kc = self._ff_kind_color(_kind)", ui)
         self.assertIn("fg=_kc", ui)
-        self.assertIn("return self._ff_kind_color(fa[\"kind\"])", ui)
+        self.assertIn("return (self._ff_kind_color(fa[\"kind\"])", ui)
         self.assertNotIn('"#AA44CC"', ui)                 # no second table
         self.assertIn("itemconfig", inspect.getsource(App._ff_list_refresh))
-        for s in ('"Clear all in range", self._ff_clear_range',
-                  '"Clear selected frame", self._ff_clear_current',
-                  '"<Button-3>", "<Button-2>", "<Control-Button-1>"',
-                  "self._ff_timeline_menu"):
+        for s in ('"Remove all in timeline", self._ff_clear_range',
+                  '"Remove selected", self._ff_remove_selected',
+                  'self.ff_list.bind("<Button-1>", self._ff_list_click'):
             self.assertIn(s, ui)
+        self.assertNotIn("_ff_timeline_menu", ui)         # no right-click menu
+        self.assertFalse(hasattr(App, "_ff_timeline_menu"))
 
     def test_unmarking_trims_and_splits(self):
         F = lambda k, a, b: {"kind": k, "first": a, "last": b}
@@ -21193,31 +21194,73 @@ class TestFixFramesMarkers(unittest.TestCase):
         app._ff_busy = True
         self.assertEqual(app._ff_clear_current(), 0)
 
-    def test_right_click_menu_only_on_a_marked_frame(self):
-        import unittest.mock as um
+    def test_ticks_remove_selected_and_the_timeline_follows_the_list(self):
         app = self._app()
+        class LB:
+            def __init__(self): self.sel, self.rows = (), []
+            def curselection(self): return self.sel
+            def selection_clear(self, a, b): self.sel = ()
+            def selection_set(self, i): self.sel = (i,)
+            def see(self, i): pass
+            def nearest(self, y): return y // 10
+            def bbox(self, i): return (0, i * 10, 100, 10) if i < 3 else None
+        app.ff_list = LB()
+        app.ff_result_lbl = type("L", (), {"configure": lambda s, **k: None})()
+        # every found frame starts ticked; unticking leaves it listed
+        self.assertEqual(len(app._ff_active_faults()), 3)
+        E = type("E", (), {})
+        e = E(); e.x, e.y = 5, 14                          # the box of row 1
+        shown = []
+        app._ff_show_frame = lambda i: shown.append(i)
         class CB:
-            def __init__(self, i): self.i = i
-            def hit(self, x): return self.i
-        made = []
-        class M:
-            def __init__(self, *a, **k): self.items = []; made.append(self)
-            def add_command(self, label, command): self.items.append((label, command))
-            def tk_popup(self, x, y): pass
-            def grab_release(self): pass
-        E = type("E", (), {"x": 5, "x_root": 0, "y_root": 0})
-        with um.patch.object(ai_toolbox.tk, "Menu", M):
-            app.ff_frame_cb = CB(3)
-            self.assertEqual(app._ff_timeline_menu(E()), "break")
-            self.assertEqual(made, [])
-            app.ff_frame_cb = CB(22)
-            app._ff_timeline_menu(E())
-        labels = [l for l, _c in made[0].items]
-        self.assertEqual(labels, ["Clear marker (frame 23, held)",
-                                  "Clear whole marker (frames 22–24)"])
-        made[0].items[1][1]()
+            picked = []
+            def select(self, i): self.picked.append(i)
+            def set_view(self, a, b): self.view = (a, b)
+        class RB:
+            n = None
+            def get_range(self): return (0, 10)            # frame 14 is out of view
+            def set_n(self, n): self.n = n
+        app.ff_frame_cb, app.ff_range_bar = CB(), RB()
+        self.assertEqual(app._ff_list_click(e), "break")
+        self.assertFalse(app.ff_faults[1]["on"])
+        self.assertEqual([f["kind"] for f in app._ff_active_faults()],
+                         ["missing", "held"])
+        self.assertEqual(len(app.ff_faults), 3)
+        self.assertEqual((shown, CB.picked), ([14], [14])) # the timeline went there
+        self.assertEqual((app.ff_range_bar.n, app.ff_frame_cb.view), (40, (0, 40)))
+        e.x = 60                                           # the row itself: no toggle
+        self.assertIsNone(app._ff_list_click(e))
+        self.assertFalse(app.ff_faults[1]["on"])
+        e.x = 5
+        app._ff_list_click(e)
+        self.assertTrue(app.ff_faults[1]["on"])            # and back on
+        app._ff_busy = True
+        self.assertFalse(app._ff_toggle_fault(0))
+        app._ff_busy = False
+        # Remove selected: the row selected in the list, whole.
+        app.ff_list.sel = (2,)
+        self.assertEqual(app._ff_remove_selected(), 3)     # frames 22-24
         self.assertEqual([f["kind"] for f in app.ff_faults], ["missing", "black"])
-
+        app.ff_list.sel = ()
+        app._ff_idx = 8                                    # nothing selected: the frame shown
+        self.assertEqual(app._ff_remove_selected(), 1)
+        self.assertEqual([f["kind"] for f in app.ff_faults], ["black"])
+        # the rows wear a box
+        rows = []
+        app2 = self._app()
+        app2.ff_faults[0]["on"] = False
+        app2.ff_result_lbl = app.ff_result_lbl
+        class L2:
+            def delete(self, a, b): rows.clear()
+            def insert(self, where, text): rows.append(text)
+            def itemconfig(self, *a, **k): pass
+        app2.ff_list = L2()
+        App._ff_list_refresh(app2)
+        self.assertTrue(rows[0].startswith(App.FF_TICK_OFF + " missing"))
+        self.assertTrue(rows[1].startswith(App.FF_TICK_ON + " black"))
+        import inspect as _insp
+        self.assertIn("todo = self._ff_active_faults()",
+                      _insp.getsource(App._ff_fix_worker))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
