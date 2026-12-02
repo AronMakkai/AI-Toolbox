@@ -2127,7 +2127,7 @@ class NodeGraphUI:
              fg="#66CC66")
         link(top, "Publish workfile", lambda e: self.publish_workfile(),
              fg=COL_EXR)
-        link(top, "Save as\u2026", lambda e: self.save(ask=True))
+        link(top, "Save as\u2026", lambda e: self.save_as())
         link(top, "Load", lambda e: self.load_latest())
         link(top, "New", lambda e: self.new())
         link(top, "Run on shots\u2026", lambda e: self.run_on_shots(),
@@ -3306,9 +3306,10 @@ class NodeGraphUI:
 
     def _project_menu(self, e):
         m = tk.Menu(self.app, tearoff=0)
-        m.add_command(label="Save Project", command=self.app._project_save)
-        m.add_command(label="Save Version", command=self.app._project_save_version)
-        m.add_command(label="Load Project", command=self.app._project_load)
+        m.add_command(label="Save Project", command=self.project_save)
+        m.add_command(label="Save Version",
+                      command=lambda: self.project_save(version=True))
+        m.add_command(label="Load Project", command=self.project_load)
         m.add_separator()
         m.add_command(label="Shots setup (storage & ShotGrid)\u2026",
                       command=self.open_shots_setup)
@@ -3316,6 +3317,56 @@ class NodeGraphUI:
             m.tk_popup(e.x_root, e.y_root + 12)
         finally:
             m.grab_release()
+
+    # ── saying which file was saved or loaded ────────────────────────
+    def confirm(self, title, text, err=False):
+        """A pop-up naming the file a Save or a Load used (the line
+        under the graph is easy to miss)."""
+        self.say(" ".join(text.split())[:240], err=err)
+        try:
+            (messagebox.showwarning if err else messagebox.showinfo)(
+                title, text, parent=self.app)
+        except Exception:
+            pass
+
+    def save_as(self):
+        p = self.save(ask=True)
+        if p:
+            self.confirm("Saved", f"Saved the script:\n\n{os.path.basename(p)}"
+                                  f"\n\nin  {os.path.dirname(p)}")
+        return p
+
+    def project_save(self, version=False):
+        """Project \u25be Save Project / Save Version, then say which file."""
+        import time
+        app = self.app
+        t0 = time.time() - 1
+        if version:
+            app._project_save_version()
+        else:
+            app._project_save()
+        p = getattr(app, "_project_current_path", None)
+        try:
+            fresh = p and os.path.getmtime(p) >= t0
+        except Exception:
+            fresh = False
+        if fresh:
+            self.confirm("Project saved",
+                         f"Saved the project:\n\n{os.path.basename(p)}"
+                         f"\n\nin  {os.path.dirname(p)}")
+
+    def project_load(self):
+        app = self.app
+        p = filedialog.askopenfilename(
+            title="Load Project",
+            filetypes=[("Toolbox Project", "*.adwproj")])
+        if not p:
+            return
+        app._project_load(p)
+        if getattr(app, "_project_current_path", None) == p:
+            self.confirm("Project loaded",
+                         f"Loaded the project:\n\n{os.path.basename(p)}"
+                         f"\n\nfrom  {os.path.dirname(p)}")
 
     # ── editing ──────────────────────────────────────────────────────
     def say(self, text, err=False):
@@ -3810,7 +3861,13 @@ class NodeGraphUI:
         import shot_tracker
         ctx, cfg = self.shot(), self.cfg()
         if not ctx or not shot_tracker.uses_shotgrid(cfg):
-            return
+            return self.confirm(
+                "Saved", f"Saved the script:\n\n{os.path.basename(p)}\n\n"
+                         f"in  {os.path.dirname(p)}\n\n"
+                         + ("Not published: ShotGrid is not set up (Setup)."
+                            if ctx else
+                            "Not published: no sequence, beat or shot is "
+                            "chosen at the top."))
         ctx = dict(ctx)
         name = os.path.splitext(os.path.basename(p))[0]
         where = shot_tracker.shot_label(dict(ctx, task=""))
@@ -3818,12 +3875,18 @@ class NodeGraphUI:
 
         def done(res, err):
             if err:
-                return self.say(f"Saved {p} \u2014 but not published to "
-                                f"ShotGrid: {err}", err=True)
+                return self.confirm(
+                    "Saved \u2014 not published",
+                    f"Saved the script:\n\n{os.path.basename(p)}\n\n"
+                    f"in  {os.path.dirname(p)}\n\n"
+                    f"But it was NOT published to ShotGrid:\n{err}", err=True)
             if res:
-                self.say(f"Saved, and published to ShotGrid as "
-                         f"{res['type']} v{res['version']:03d} on {where}  "
-                         f"({os.path.basename(res['path'])}).")
+                self.confirm(
+                    "Saved and published",
+                    f"Saved and published to ShotGrid as {res['type']} "
+                    f"v{res['version']:03d} on {where}:\n\n"
+                    f"{os.path.basename(res['path'])}\n\n"
+                    f"in  {os.path.dirname(res['path'])}")
         self._bg(lambda: shot_tracker.backend(cfg).publish_workfile(
             ctx, p, name, notes), done)
 
@@ -3837,7 +3900,7 @@ class NodeGraphUI:
         if self.app._pipeline_state is not None:
             return self.say("Wait for the run to finish.", err=True)
         if not ctx or not ctx.get("sequence") or not cfg.get("storage"):
-            return self.load()
+            return self._load_and_tell()
         if not self._offer_work_save():
             return
         ctx = dict(ctx)
@@ -3855,16 +3918,28 @@ class NodeGraphUI:
                     folder = shot_tracker.work_dir(cfg, ctx)
                 except Exception:
                     pass
-                return self.load(start=folder)
+                return self._load_and_tell(start=folder)
             if not self.load(res["path"], keep_context=(ctx, preview)):
                 return
             v = f" v{int(res['version']):03d}" if res.get("version") else ""
             note = " ".join(str(res.get("notes") or "").split())
             note = note.replace("Studio Toolbox script", "").strip(" \u2014")
-            self.say(f"Loaded{v} of {where} from {res['from']}: "
-                     f"{os.path.basename(res['path'])}"
-                     + (f"  \u2014  \u201c{note[:90]}\u201d" if note else ""))
+            self.confirm(
+                "Loaded",
+                f"Loaded the latest work file{v} of {where} "
+                f"(from {res['from']}):\n\n{os.path.basename(res['path'])}"
+                f"\n\nin  {os.path.dirname(res['path'])}"
+                + (f"\n\nNotes: \u201c{note[:300]}\u201d" if note else ""))
         self._bg(lambda: shot_tracker.latest_workfile(cfg, ctx), done)
+
+    def _load_and_tell(self, start=None):
+        """Load from the file browser, then say which file it was."""
+        if not self.load(start=start):
+            return False
+        self.confirm("Loaded",
+                     f"Loaded the script:\n\n{os.path.basename(self.path)}"
+                     f"\n\nfrom  {os.path.dirname(self.path)}")
+        return True
 
     def load(self, path=None, start=None, keep_context=None):
         if not path:
