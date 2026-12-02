@@ -1427,6 +1427,16 @@ def node_signature(script, nid, input_path, work=None, stamp=None):
 
 def _sig(st, nid):
     script = st["script"]
+    # A run from the window: the window's own fingerprint, so what the
+    # run records is exactly what the graph looks up when it colours a
+    # node (the two once disagreed about a shot's work files, and a
+    # node that had run stayed "not cached").
+    ask = getattr(st.get("cache"), "sig_of", None)
+    if ask is not None and getattr(st.get("cache"), "script", None) is script:
+        try:
+            return ask(nid)
+        except Exception:
+            pass
     work = {}
     for n in script["nodes"]:
         if n["type"] in SHOT_SPECIFIC and is_upstream(script, n["id"], nid):
@@ -2073,6 +2083,7 @@ class NodeGraphUI:
         self._outputs = {}               # node id -> last run's output
         # node id -> {"sig", "path"}, with its index on disk
         self._cache = NodeCache(cache_root(self._cfg_quiet()))
+        self._cache.sig_of = self._sig_now
         try:
             self._cache.prune()
         except Exception:
@@ -4029,6 +4040,7 @@ class NodeGraphUI:
                 last = outputs[out["id"]]
                 self.say(f"✓ Done — {last}")
         try:
+            self._cache.script = self.script
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
                        on_node=on_node, cache=self._cache)
         except Exception as ex:
@@ -4132,8 +4144,18 @@ class NodeGraphUI:
                 except Exception:
                     pass
         try:
+            self._cache.script = self.script
+            # On what the Input holds right now -- the preview shot, or
+            # the shot's file as it was read -- not a fresh look-up of
+            # "the latest publish" (with a beat or a sequence chosen
+            # there is none, and the run never started).
+            inp = the(self.script, "input")
+            have = inp.get("path") if inp.get("path") and os.path.exists(
+                str(inp.get("path"))) else None
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
-                       on_node=on_node, upto=nid, cache=self._cache)
+                       on_node=on_node, upto=nid, cache=self._cache,
+                       input_override=have,
+                       shot=inp.get("shot") if have else None)
         except Exception as ex:
             self.say(str(ex), err=True)
 

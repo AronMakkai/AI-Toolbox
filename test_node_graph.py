@@ -882,6 +882,19 @@ class TestTheCache(unittest.TestCase):
         self.assertEqual(ng.input_format(m), ("MOV", "Movie file."))
         self.assertEqual(ng.input_format(os.path.join(self.tmp, "no")), ("", ""))
 
+    def test_a_window_run_records_the_windows_own_fingerprint(self):
+        """What the run records is what the graph looks up: a node that
+        ran is never left "not cached" because the two worked the
+        fingerprint out differently."""
+        sc, (nid,) = chain("fixframes", path="/shots/a/plate")
+        c = ng.NodeCache(self.root)
+        c.sig_of, c.script = (lambda i: "window:" + i), sc
+        st = {"script": sc, "cache": c, "root_input": "/shots/a/plate"}
+        self.assertEqual(ng._sig(st, nid), "window:" + nid)
+        other, (oid,) = chain("fixframes", path="/shots/a/plate")
+        st2 = {"script": other, "cache": c, "root_input": "/shots/a/plate"}
+        self.assertNotEqual(ng._sig(st2, oid), "window:" + oid)  # not its script
+
     def test_clearing_empties_it(self):
         c = ng.NodeCache(self.root)
         d = self.frames("s", "Lens_v01")
