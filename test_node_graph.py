@@ -778,5 +778,105 @@ class TestColourAtTheEnds(unittest.TestCase):
         self.assertNotEqual(ng.node_signature(s, n, "/a/plate"), sig)
 
 
+class TestTheCache(unittest.TestCase):
+    """The nodes' in-between results live in a cache folder away from
+    the footage, found again by fingerprint."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = os.path.join(self.tmp, "cache")
+
+    def frames(self, *parts, n=2):
+        d = os.path.join(self.root, *parts)
+        os.makedirs(d, exist_ok=True)
+        for i in range(n):
+            with open(os.path.join(d, f"f.{i:04d}.exr"), "wb") as fh:
+                fh.write(b"x")
+        return d
+
+    def test_one_folder_per_input_and_a_runs_own(self):
+        a = ng.session_dir(self.root, "/shots/a/plate")
+        self.assertEqual(a, ng.session_dir(self.root, "/shots/a/plate"))
+        self.assertNotEqual(a, ng.session_dir(self.root, "/shots/b/plate"))
+        self.assertTrue(a.startswith(self.root))
+        t = ng.session_dir(self.root, "/shots/a/plate", tmp=True)
+        self.assertTrue(t.startswith(a + ".run"))
+
+    def test_setup_can_move_the_cache(self):
+        self.assertEqual(ng.cache_root({}), ng.CACHE_DIR)
+        self.assertEqual(ng.cache_root({"cache_dir": self.root}), self.root)
+
+    def test_a_changed_input_is_a_different_fingerprint(self):
+        src = os.path.join(self.tmp, "plate")
+        os.makedirs(src)
+        open(os.path.join(src, "f.0001.exr"), "wb").write(b"x")
+        one = ng.input_stamp(src)
+        open(os.path.join(src, "f.0002.exr"), "wb").write(b"xy")
+        two = ng.input_stamp(src)
+        self.assertNotEqual(one, two)
+        sc, (nid,) = chain("organic", path=src)
+        self.assertNotEqual(ng.node_signature(sc, nid, src, None, one),
+                            ng.node_signature(sc, nid, src, None, two))
+        self.assertIsNone(ng.input_stamp(os.path.join(self.tmp, "nope")))
+
+    def test_a_result_is_found_again_after_a_restart(self):
+        c = ng.NodeCache(self.root)
+        d = self.frames("s", "Lens_v01")
+        c.put("n3", "sigA", d)
+        self.assertEqual(ng.cache_hit(c, "n3", "sigA"), d)
+        again = ng.NodeCache(self.root)          # the app, opened again
+        self.assertEqual(len(again), 0)
+        self.assertEqual(ng.cache_hit(again, "n9", "sigA"), d)
+        self.assertIsNone(ng.cache_hit(again, "n9", "sigB"))
+
+    def test_running_a_node_again_drops_its_old_result(self):
+        c = ng.NodeCache(self.root)
+        v1, v2 = self.frames("s", "Lens_v01"), self.frames("s", "Lens_v02")
+        c.put("n3", "sigA", v1)
+        c.put("n3", "sigB", v2)
+        self.assertFalse(os.path.exists(v1))
+        self.assertIsNone(ng.cache_hit(c, "n3", "sigA"))
+        self.assertEqual(ng.cache_hit(c, "n3", "sigB"), v2)
+
+    def test_a_folder_two_nodes_stand_on_is_kept(self):
+        c = ng.NodeCache(self.root)
+        v1, v2 = self.frames("s", "Lens_v01"), self.frames("s", "FF_v01")
+        c.put("n3", "sigA", v1)
+        c.put("n4", "sigF", v1)                  # a node that passed it on
+        c.put("n4", "sigG", v2)
+        self.assertTrue(os.path.exists(v1))
+
+    def test_nothing_outside_the_cache_is_ever_deleted(self):
+        c = ng.NodeCache(self.root)
+        mine = os.path.join(self.tmp, "footage")
+        os.makedirs(mine)
+        open(os.path.join(mine, "f.0001.exr"), "wb").write(b"x")
+        c.put("n1", "sigA", mine)
+        c.put("n1", "sigB", self.frames("s", "input"))
+        self.assertTrue(os.path.exists(mine))
+        c.wipe()
+        self.assertTrue(os.path.exists(mine))
+
+    def test_clearing_empties_it(self):
+        c = ng.NodeCache(self.root)
+        d = self.frames("s", "Lens_v01")
+        c.put("n3", "sigA", d)
+        self.assertEqual(c.wipe(), 1)
+        self.assertFalse(os.path.exists(d))
+        self.assertIsNone(ng.cache_hit(c, "n3", "sigA"))
+
+    def test_old_inputs_are_pruned(self):
+        c = ng.NodeCache(self.root)
+        old, new = self.frames("old", "x"), self.frames("new", "x")
+        c.put("a", "s1", old)
+        c.put("b", "s2", new)
+        past = 1_000_000
+        os.utime(os.path.join(self.root, "old"), (past, past))
+        c.prune(days=7)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
+        self.assertNotIn("s1", c.index)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

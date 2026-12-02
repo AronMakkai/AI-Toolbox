@@ -55,6 +55,7 @@ DEFAULTS = {
     "sg_password": "",
     "sg_project": "",             # default project name
     "sg_publish_type": "",        # only publishes of this type (blank = any)
+    "cache_dir": "",              # where the nodes' in-between results are kept
     "sg_workfile_type":           # the publish type a saved script is registered as
         "Expansion Workfile",
     "sg_beat_field": "",          # the Shot field that holds its beat (blank = find it)
@@ -124,7 +125,8 @@ def load_site(path=None):
 # templates, the ShotGrid site and the path mapping are set once per
 # show. What is this machine's or this person's own never comes from it.
 SHOW_FILE = "studio_toolbox_settings.json"
-LOCAL_ONLY = ("storage", "show_settings", "sg_login", "sg_password")
+LOCAL_ONLY = ("storage", "show_settings", "sg_login", "sg_password",
+              "cache_dir")
 SETTINGS_KIND = "studio-toolbox-settings"
 
 
