@@ -857,6 +857,31 @@ class TestTheCache(unittest.TestCase):
         c.wipe()
         self.assertTrue(os.path.exists(mine))
 
+    def test_another_inputs_result_is_not_dropped(self):
+        c = ng.NodeCache(self.root)
+        a, b = self.frames("shotA", "Lens_v01"), self.frames("shotB", "Lens_v01")
+        c.put("n3", "sigA", a)
+        c.put("n3", "sigB", b)                   # the same node, another shot
+        self.assertTrue(os.path.exists(a))
+        self.assertEqual(ng.cache_hit(c, "n3", "sigA"), a)
+
+    def test_the_input_says_what_format_it_is(self):
+        d = os.path.join(self.tmp, "plate")
+        os.makedirs(d)
+        for i in range(3):
+            with open(os.path.join(d, f"f.{i:04d}.exr"), "wb") as fh:
+                fh.write(b"x")
+        self.assertEqual(ng.input_format(d)[0], "EXR")
+        self.assertIn("3 frame", ng.input_format(d)[1])
+        with open(os.path.join(d, "f.0003.png"), "wb") as fh:
+            fh.write(b"x")
+        self.assertEqual(ng.input_format(d)[0], "EXR + PNG")
+        m = os.path.join(self.tmp, "clip.mov")
+        with open(m, "wb") as fh:
+            fh.write(b"x")
+        self.assertEqual(ng.input_format(m), ("MOV", "Movie file."))
+        self.assertEqual(ng.input_format(os.path.join(self.tmp, "no")), ("", ""))
+
     def test_clearing_empties_it(self):
         c = ng.NodeCache(self.root)
         d = self.frames("s", "Lens_v01")

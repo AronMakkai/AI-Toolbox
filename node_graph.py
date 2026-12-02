@@ -812,6 +812,9 @@ def force_working_colour(app, module, raw=False):
     if raw and module != "exr":
         want_in = getattr(app, "_ng_in_colour", None) or auto
     if module == "exr":
+        # an SDR movie is held to black..white as it is converted, so
+        # no node downstream takes codec overshoot for an HDR plate
+        app.m2e_legal_sdr = True
         want_in = getattr(app, "_ng_in_colour", None) or auto
         want_out = (getattr(app, "CS_NAMES", {}) or {}).get(WORKING_CS)
     for name, want in zip(pair, (want_in, want_out)):
@@ -1212,7 +1215,30 @@ def work_stamp(folder):
 # is still cached today. A run over many shots, and a run without the
 # window, use a folder of their own and remove it when they finish.
 CACHE_DIR = os.path.expanduser("~/.ai_toolbox/cache")
+CACHE_RULES = 2          # raise when a node starts writing different values
 CACHE_DAYS = 7                    # an input's folder untouched this long is dropped
+
+
+def input_format(path):
+    """What the Input is, in two pieces: a short name ("EXR", "MOV",
+    "PNG", "EXR + PNG"; "" when the path is not there) and a line
+    about it ("Image sequence \u2014 48 frames.")."""
+    p = str(path or "")
+    if os.path.isdir(p):
+        names = frame_files(p)
+        count = {}
+        for f in names:
+            e = os.path.splitext(f)[1].lstrip(".").upper() or "?"
+            count[e] = count.get(e, 0) + 1
+        kinds = sorted(count, key=lambda e: -count[e])
+        if not kinds:
+            return "no frames", "This folder holds no image frames."
+        return (" + ".join(kinds),
+                f"Image sequence \u2014 {len(names)} frame(s).")
+    if os.path.isfile(p):
+        e = os.path.splitext(p)[1].lstrip(".").upper() or "file"
+        return e, "Movie file."
+    return "", ""
 
 
 def cache_root(cfg=None):
@@ -1281,6 +1307,14 @@ class NodeCache(dict):
         except Exception:
             return False
 
+    def _session(self, path):
+        """The input's folder (first level under the cache) a path is in."""
+        try:
+            rel = os.path.relpath(os.path.abspath(path), self.root)
+        except Exception:
+            return None
+        return None if rel.startswith("..") else rel.split(os.sep)[0]
+
     def put(self, nid, sig, path):
         """Node `nid` now has this result. The one it had before is
         deleted, when nothing else stands on it: a node run again after
@@ -1289,7 +1323,10 @@ class NodeCache(dict):
         old = self.get(nid)
         self[nid] = {"sig": sig, "path": path}
         self.index[sig] = path
-        if old and old.get("path") and old["path"] != path:
+        if old and old.get("path") and old["path"] != path \
+                and self._session(old["path"]) == self._session(path):
+            # (another input's result stays: going back to that input
+            # finds it again)
             self.index.pop(old.get("sig"), None)
             used = {c["path"] for c in self.values()} | set(self.index.values())
             if old["path"] not in used and self._inside(old["path"]):
@@ -1382,7 +1419,7 @@ def node_signature(script, nid, input_path, work=None, stamp=None):
                           (work or {}).get(i)])
     walk(nid)
     inp = the(script, "input") or {}
-    blob = json.dumps([os.path.abspath(str(input_path)),
+    blob = json.dumps([CACHE_RULES, os.path.abspath(str(input_path)),
                        inp.get("colour") or "", stamp, chain],
                       sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
@@ -2437,6 +2474,7 @@ class NodeGraphUI:
                 lin = app._cs_to_lin709(arr[:, :, :3], st.get("key") or "linear")
                 return Image.fromarray(app._e2m_exposed_display(lin))
             app._m2e_src_transfer = st.get("transfer") or ""
+            app.m2e_legal_sdr = True          # as the MOV -> EXR node writes it
             m = app._m2e_frame_values(
                 p, the(self.script, "input").get("colour") or app.CS_AUTO,
                 app.CS_NAMES[WORKING_CS], "16-bit half",
@@ -2588,12 +2626,14 @@ class NodeGraphUI:
             p = n.get("path")
             if p:
                 line(c, str(p), at.W)
+                kind, detail = input_format(p)
+                if kind:
+                    line(c, "Format:  " + kind, at.W)
                 if os.path.isdir(p):
-                    line(c, f"Frame folder \u2014 {len(frame_files(p))} frame(s). "
-                            "Gold wire.")
+                    line(c, detail + "  Gold wire.")
                 elif os.path.isfile(p):
-                    line(c, "Movie \u2014 converted by a MOV \u2192 EXR node. "
-                            "Red wire.")
+                    line(c, detail + "  Converted by a MOV \u2192 EXR node. "
+                                  "Red wire.")
                 else:
                     line(c, "This path is not there (storage not mounted?).",
                          "#FF6666")
