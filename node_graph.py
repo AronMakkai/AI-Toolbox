@@ -4031,10 +4031,13 @@ class NodeGraphUI:
             note = " ".join(str(res.get("notes") or "").split())
             note = note.replace("Studio Toolbox script", "").strip(" \u2014")
             self.confirm(
-                "Loaded",
-                f"Loaded the latest work file{v} of {where} "
-                f"(from {res['from']}):\n\n{os.path.basename(res['path'])}"
-                f"\n\nin  {os.path.dirname(res['path'])}"
+                "Workfile loaded",
+                "The latest published workfile was loaded.\n\n"
+                f"Version:   {v.strip() or 'not numbered'}\n"
+                f"Target:    {where}\n"
+                f"From:      {res['from']}\n\n"
+                f"File:   {os.path.basename(res['path'])}\n"
+                f"in  {os.path.dirname(res['path'])}"
                 + (f"\n\nNotes: \u201c{note[:300]}\u201d" if note else ""))
         self._bg(lambda: shot_tracker.latest_workfile(cfg, ctx), done)
 
@@ -4042,9 +4045,14 @@ class NodeGraphUI:
         """Load from the file browser, then say which file it was."""
         if not self.load(start=start):
             return False
-        self.confirm("Loaded",
-                     f"Loaded the script:\n\n{os.path.basename(self.path)}"
-                     f"\n\nfrom  {os.path.dirname(self.path)}")
+        import re as _re
+        m = _re.search(r"_v(\d+)$", os.path.splitext(
+            os.path.basename(self.path))[0])
+        self.confirm("Workfile loaded",
+                     "The workfile you chose was loaded.\n\n"
+                     + (f"Version:   v{int(m.group(1)):03d}\n" if m else "")
+                     + f"File:   {os.path.basename(self.path)}\n"
+                     f"in  {os.path.dirname(self.path)}")
         return True
 
     def load(self, path=None, start=None, keep_context=None):
