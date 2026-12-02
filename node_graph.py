@@ -3983,11 +3983,15 @@ class NodeGraphUI:
                     f"in  {os.path.dirname(p)}\n\n"
                     f"But it was NOT published to ShotGrid:\n{err}", err=True)
             if res:
+                task = (ctx.get("shot") and self.cfg().get("out_task")) or ""
                 self.confirm(
-                    "Saved and published",
-                    f"Saved and published to ShotGrid as {res['type']} "
-                    f"v{res['version']:03d} on {where}:\n\n"
-                    f"{os.path.basename(res['path'])}\n\n"
+                    "Workfile published",
+                    "The workfile was saved and published to ShotGrid.\n\n"
+                    f"Version:   v{res['version']:03d}\n"
+                    f"Target:    {where}"
+                    + (f"  \u00b7  task {task}" if task else "") + "\n"
+                    f"Type:      {res['type']}\n\n"
+                    f"File:   {os.path.basename(res['path'])}\n"
                     f"in  {os.path.dirname(res['path'])}")
         self._bg(lambda: shot_tracker.backend(cfg).publish_workfile(
             ctx, p, name, notes), done)
