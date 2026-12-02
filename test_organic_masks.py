@@ -5751,6 +5751,25 @@ class TestFixFramesPreviewColour(unittest.TestCase):
         self.assertEqual(int(self.app._ff_to_display(a, "p.exr")[0, 0, 0]),
                          int(App._organic_linear_to_display(a)[0, 0, 0]))
 
+    def test_auto_shows_a_tagged_acescg_folder_as_acescg(self):
+        """A folder MOV -> EXR wrote as ACEScg, viewed on Auto, was
+        shown as if it were Rec.709: washed out next to the Input."""
+        import json
+        import tempfile
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, App.ADW_CS_SIDECAR), "w") as fh:
+            json.dump({"colorspace": "scene-linear", "primaries": "acescg"}, fh)
+        self.app.ff_input = d
+        self.app.ff_scan_folder = None
+        red709 = np.array([[[0.5, 0.02, 0.02]]], np.float32)
+        a = App._cs_from_lin709(red709, "acescg").astype(np.float32)
+        shown = self.app._ff_to_display(a, "p.0001.exr")[0, 0]
+        want = App._organic_linear_to_display(red709)[0, 0]
+        self.assertTrue(np.all(np.abs(shown.astype(int) - want.astype(int)) <= 1),
+                        (shown, want))
+        wrong = App._organic_linear_to_display(a)[0, 0]
+        self.assertGreater(int(wrong[1]) - int(want[1]), 10)
+
     def test_the_curve_is_srgb_not_a_naive_power(self):
         """A pure 1/2.2 power has no linear segment near black, so
         shadows lift: linear 0.002 came out at 15 instead of 7."""
