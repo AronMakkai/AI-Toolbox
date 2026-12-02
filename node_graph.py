@@ -2341,16 +2341,28 @@ class NodeGraphUI:
             shown[module] = key
             rb = getattr(app, self.RANGE_BARS.get(module, ""), None)
 
+            ours = {"set": None}
+
             def frame_it():
-                # (a module that loads on a thread resets its slider to
-                # the 22-frame default when it lands: put it right then
-                # too, but leave alone a range the user has set since)
+                # The whole shot in view, whatever the slider held for
+                # the clip before. A module that loads on a thread
+                # resets its slider to the 22-frame default when the
+                # clip lands, so this is done again a few times -- but
+                # a range the user has set since is left alone.
                 try:
-                    if rb is None:
-                        return tl.set_view(0, tl.frame_count())
+                    if shown.get(module) != key:
+                        return                   # another clip since
                     m = tl.frame_count()
-                    if rb.get_range() == (0, min(m, 22)) and m > 22:
-                        rb.set_view(0, m)        # the whole shot in view
+                    if not m:
+                        return
+                    if rb is None:
+                        return tl.set_view(0, m)
+                    cur = tuple(rb.get_range())
+                    if ours["set"] is None or cur == ours["set"] \
+                            or cur == (0, min(m, 22)):
+                        if cur != (0, m):
+                            rb.set_view(0, m)
+                        ours["set"] = (0, m)
                 except Exception:
                     pass
             frame_it()
@@ -2435,6 +2447,10 @@ class NodeGraphUI:
             if fresh:
                 self._view_tl.set_frames(
                     st["names"] or [f"frame {i + 1}" for i in range(st["n"])])
+                try:                         # the whole shot in view
+                    self._view_tl.set_view(0, st["n"])
+                except Exception:
+                    pass
             # the frame the user is on, wherever they were last
             self._view_idx = min(max(0, int(self._frame)), st["n"] - 1)
             self._view_tl.select(self._view_idx)
@@ -3473,6 +3489,21 @@ class NodeGraphUI:
         self._loaded_preview.clear()
         self.redraw()
         self._block_refresh()
+        self._reload_open()
+
+    def _reload_open(self):
+        """The Input changed (another preview shot): the node that is
+        open shows the new clip, its timeline and range slider set to
+        the clip's full length."""
+        n = node(self.script, self.sel) if self.sel else None
+        module = _MODULE.get(n["type"]) if n else None
+        if not module or self.app._pipeline_state is not None:
+            return
+        try:
+            self._preview(n, module)
+            self._follow_frame(module)
+        except Exception:
+            pass
 
     def choose_output(self):
         if self._shot_locked("output") and self.cfg().get("storage"):
