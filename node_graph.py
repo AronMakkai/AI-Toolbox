@@ -6009,16 +6009,42 @@ class NodeGraphUI:
                     pass
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
                          "succeeded. Log has the list.", err=good < len(results))
-                if pub and good and done_pub < good:
-                    why = next((v for v in pub.values()
-                                if not v.startswith("\u2713")), "")
-                    self.confirm(
-                        "Not everything was published",
-                        f"{good} shot(s) rendered, but only {done_pub} "
-                        "published to ShotGrid.\n\n"
-                        + (why.lstrip("\u2716 ") + "\n\n" if why else "")
-                        + "The frames are on storage; the Log has every "
-                          "shot.", err=True)
+                # One pop-up at the end: every shot, the version it
+                # was written as, and whether ShotGrid has it.
+                rows = []
+                for sh, ok, out in results:
+                    name = sh.get("shot") or shot_tracker.context_name(sh)
+                    line = pub.get(shot_tracker.shot_label(sh), "")
+                    if not ok or not out:
+                        rows.append(f"\u2716  {name}   failed \u2014 see the Log")
+                        continue
+                    try:
+                        ver = f"v{int(shot_tracker.output_version(out)):03d}"
+                    except Exception:
+                        ver = os.path.basename(str(out).rstrip(os.sep))
+                    if line.startswith("\u2713"):
+                        state = "published to ShotGrid"
+                    elif line:
+                        state = "rendered, NOT published to ShotGrid"
+                    else:
+                        state = "written to storage"
+                    mark = "\u2713" if (not line or line.startswith("\u2713")) \
+                        else "\u2716"
+                    rows.append(f"{mark}  {name}   {ver}   {state}")
+                why = next((v for v in pub.values()
+                            if not v.startswith("\u2713")), "")
+                task = self.cfg().get("out_task") or ""
+                bad = good < len(results) or (pub and done_pub < good)
+                self.confirm(
+                    "Run on shots \u2014 finished",
+                    f"{good} of {len(results)} shot(s) rendered"
+                    + (f", {done_pub} published to ShotGrid" if pub else "")
+                    + (f" under {task}" if task else "") + ".\n\n"
+                    + "\n".join(rows[:40])
+                    + (f"\n\u2026 and {len(rows) - 40} more (see the Log)"
+                       if len(rows) > 40 else "")
+                    + (("\n\n" + why.lstrip("\u2716 ")) if why else ""),
+                    err=bool(bad))
                 return self.show_log() if good < len(results) else None
             ctx = queue.pop(0)
             self.status.clear()
