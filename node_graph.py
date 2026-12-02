@@ -5976,6 +5976,31 @@ class NodeGraphUI:
         except Exception:
             pass
 
+        # The progress bar under the timeline shows the whole job: every
+        # module's own progress is folded into "shot 2 of 5".
+        app = self.app
+        total = max(1, len(queue))
+        plain = type(app).progress.__get__(app)
+        now = {"ctx": None}
+
+        def overall(value=None, label=""):
+            try:
+                i = len(results)
+                steps = max(1, len(self.script["nodes"]))
+                k = sum(1 for v in self.status.values()
+                        if v in ("done", "skipped", "cached"))
+                inner = float(value) if isinstance(value, (int, float)) \
+                    and 0.0 <= value <= 1.0 else 0.0
+                frac = (i + min(1.0, (k + inner) / steps)) / total
+                name = (now["ctx"] or {}).get("shot") or ""
+                plain(min(1.0, frac),
+                      f"Shot {min(i + 1, total)}/{total}"
+                      + (f"  \u00b7  {name}" if name else "")
+                      + (f"  \u00b7  {label}" if label else ""))
+            except Exception:
+                pass
+        app.progress = overall
+
         def follow(ctx):
             """The preview is the shot being run -- and so, at the end,
             the last one."""
@@ -6007,6 +6032,12 @@ class NodeGraphUI:
                     if pub.get(shot_tracker.shot_label(s)):
                         self.log_lines.append(
                             "      " + pub[shot_tracker.shot_label(s)])
+                try:
+                    del app.progress              # the modules' own again
+                except Exception:
+                    pass
+                app.progress(1.0, f"Run on shots done \u2014 {good} of "
+                                  f"{len(results)} shot(s)")
                 done_pub = sum(1 for v in pub.values() if v.startswith("\u2713"))
                 if pub:
                     self.log_lines.append(
@@ -6061,6 +6092,8 @@ class NodeGraphUI:
             ctx = queue.pop(0)
             self.status.clear()
             self.redraw()
+            now["ctx"] = ctx
+            overall(0.0, "starting")
 
             def on_log(msg):
                 self.log_lines.append(msg)
@@ -6074,6 +6107,9 @@ class NodeGraphUI:
             def on_node(nid, status):
                 self.status[nid] = status
                 self.redraw()
+                n_ = node(self.script, nid)
+                overall(0.0, (_LABEL[n_["type"]] if n_ else "") + " "
+                        + str(status))
 
             def on_done(ok, outputs):
                 out = outputs.get(the(self.script, "output")["id"])
