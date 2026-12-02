@@ -1678,9 +1678,8 @@ def _start_output(app, st, n, cur):
         # published and why.
         if not shot_tracker.uses_shotgrid(cfg):
             if shot:
-                app._pipeline_log("  \u2716 NOT published to ShotGrid: ShotGrid "
-                                  "is not set up (Setup). The files are in "
-                                  "the folder above.")
+                app._pipeline_log("  (ShotGrid is not set up: the files in "
+                                  "the folder above are the publish)")
         elif not (shot or {}).get("shot"):
             app._pipeline_log("  \u2716 NOT published to ShotGrid: this run was "
                               "not for a shot.")
@@ -5997,10 +5996,11 @@ class NodeGraphUI:
                         self.log_lines.append(
                             "      " + pub[shot_tracker.shot_label(s)])
                 done_pub = sum(1 for v in pub.values() if v.startswith("\u2713"))
-                self.log_lines.append(
-                    f"Published to ShotGrid: {done_pub} of {good} rendered "
-                    "shot(s).")
-                nlines = 2 + len(results) + len(pub)
+                if pub:
+                    self.log_lines.append(
+                        f"Published to ShotGrid: {done_pub} of {good} "
+                        "rendered shot(s).")
+                nlines = 1 + len(results) + len(pub) + bool(pub)
                 for line in self.log_lines[-nlines:]:
                     self._block_log_add(line)
                 try:
@@ -6009,7 +6009,7 @@ class NodeGraphUI:
                     pass
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
                          "succeeded. Log has the list.", err=good < len(results))
-                if good and done_pub < good:
+                if pub and good and done_pub < good:
                     why = next((v for v in pub.values()
                                 if not v.startswith("\u2713")), "")
                     self.confirm(
