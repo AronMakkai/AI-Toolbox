@@ -1092,18 +1092,35 @@ class ShotgunBackend:
             if task:
                 data["sg_task"] = task
             ver = self.sg.create("Version", data)
-            pdata = {"project": proj, "code": code, "name": name,
-                     "entity": shot, "version_number": int(version),
-                     "path": {"local_path": pattern},
-                     "description": description,
-                     "version": {"type": "Version", "id": ver["id"]}}
-            if task:
-                pdata["task"] = task
-            pub = self.sg.create("PublishedFile", pdata)
         except Exception as ex:
             raise TrackerError(f"ShotGrid publish failed: {ex}")
-        return {"version_id": ver["id"], "publish_id": pub["id"], "code": code,
-                "task": ctx.get("task") if task else None}
+        out = {"version_id": ver["id"], "publish_id": None, "code": code,
+               "task": ctx.get("task") if task else None, "warning": ""}
+        pdata = {"project": proj, "code": code, "name": name,
+                 "entity": shot, "version_number": int(version),
+                 "path": {"local_path": pattern},
+                 "description": description,
+                 "version": {"type": "Version", "id": ver["id"]}}
+        if task:
+            pdata["task"] = task
+        try:
+            out["publish_id"] = self.sg.create("PublishedFile", pdata)["id"]
+        except Exception as first:
+            # ShotGrid takes a local path only under one of the site's
+            # Local File Storages. Outside them the path is stored as a
+            # link instead, so the publish is still there to be found.
+            try:
+                pdata["path"] = {"url": "file://" + pattern,
+                                 "name": os.path.basename(pattern)}
+                out["publish_id"] = self.sg.create("PublishedFile", pdata)["id"]
+                out["warning"] = (
+                    "the path is stored as a link: ShotGrid has no Local "
+                    f"File Storage covering {folder} ({first})")
+            except Exception as ex:
+                out["warning"] = (
+                    "the Version was made but the Published File was "
+                    f"refused: {ex}")
+        return out
 
 
 def backend(cfg=None, connection=None):

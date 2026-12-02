@@ -216,6 +216,48 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertEqual(pub["version_number"], 3)
         self.assertEqual(pub["version"], {"type": "Version", "id": ver["id"]})
 
+    def _out(self, root):
+        out = os.path.join(root, "out", "v003")
+        os.makedirs(out)
+        open(os.path.join(out, "StudioToolbox.0001.exr"), "w").close()
+        return out
+
+    def test_a_path_outside_shotgrids_storages_is_published_as_a_link(self):
+        """ShotGrid refuses a local path outside its Local File
+        Storages; the publish is then made with the path as a link."""
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        plain = sg.create
+
+        def picky(entity, data):
+            if entity == "PublishedFile" and "local_path" in data["path"]:
+                raise RuntimeError("path is not in any local storage")
+            return plain(entity, data)
+        sg.create = picky
+        r = be.publish(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
+                       self._out(root), "StudioToolbox", 3)
+        pub = sg.created[-1]
+        self.assertEqual(pub["type"], "PublishedFile")
+        self.assertTrue(pub["path"]["url"].startswith("file://"))
+        self.assertTrue(r["publish_id"])
+        self.assertIn("Local File Storage", r["warning"])
+
+    def test_a_refused_published_file_still_reports_the_version(self):
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        plain = sg.create
+
+        def no_pub(entity, data):
+            if entity == "PublishedFile":
+                raise RuntimeError("no permission")
+            return plain(entity, data)
+        sg.create = no_pub
+        r = be.publish(stk.shot_context("SHOWA", "sq01", "sh010", "plate"),
+                       self._out(root), "StudioToolbox", 3)
+        self.assertTrue(r["version_id"])
+        self.assertIsNone(r["publish_id"])
+        self.assertIn("refused", r["warning"])
+
     def test_a_missing_library_is_explained(self):
         be = stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x",
                                      sg_script="s", sg_key="k"))

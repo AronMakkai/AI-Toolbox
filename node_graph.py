@@ -1674,8 +1674,21 @@ def _start_output(app, st, n, cur):
         # Registered in ShotGrid when Setup (or this Output) says so.
         # A failed publish does not fail the render: the frames are
         # on storage either way, and the log says what happened.
-        if shot and (n.get("publish") or cfg.get("sg_publish")) \
-                and shot_tracker.uses_shotgrid(cfg):
+        # Either way the log says so in one line: published, or NOT
+        # published and why.
+        if not shot_tracker.uses_shotgrid(cfg):
+            if shot:
+                app._pipeline_log("  \u2716 NOT published to ShotGrid: ShotGrid "
+                                  "is not set up (Setup). The files are in "
+                                  "the folder above.")
+        elif not (shot or {}).get("shot"):
+            app._pipeline_log("  \u2716 NOT published to ShotGrid: this run was "
+                              "not for a shot.")
+        elif not (n.get("publish") or cfg.get("sg_publish")):
+            app._pipeline_log("  \u2716 NOT published to ShotGrid: \u201cPublish "
+                              "results to ShotGrid\u201d is switched off in "
+                              "Setup.")
+        else:
             try:
                 r = shot_tracker.backend(cfg).publish(
                     shot, out_dir, name, shot_tracker.output_version(out_dir),
@@ -1683,12 +1696,19 @@ def _start_output(app, st, n, cur):
                                 + str(script.get("name") or ""))
                 if r:
                     st["published"] = r
+                    kinds = "a Version and a Published File" \
+                        if r.get("publish_id") else "a Version only"
                     app._pipeline_log(
-                        f"  published to ShotGrid as {r['code']}"
+                        f"  \u2713 published to ShotGrid: {r['code']} ({kinds})"
                         + (f" under task {r['task']}" if r.get("task")
-                           else " (no task to link it to)"))
+                           else " \u2014 on the shot, no task to link it to"))
+                    if r.get("warning"):
+                        app._pipeline_log("  \u2716 ShotGrid: " + r["warning"])
+                else:
+                    app._pipeline_log("  \u2716 NOT published to ShotGrid: "
+                                      "nothing was registered.")
             except Exception as ex:
-                app._pipeline_log(f"  ShotGrid publish failed: {ex}")
+                app._pipeline_log(f"  \u2716 NOT published to ShotGrid: {ex}")
     t = threading.Thread(target=work, daemon=True)
     t.start()
     st["busy"] = t.is_alive
@@ -5932,6 +5952,7 @@ class NodeGraphUI:
         next one starts. The summary goes to the log."""
         import shot_tracker
         queue, results = list(shots), []
+        pub = {}                     # shot label -> its ShotGrid line
         self.log_lines = [f"Running on {len(queue)} shot(s)"]
         # many shots: it will take a while, and the notice says so
         self.patience(always=True, many=len(queue) > 1)
@@ -5972,7 +5993,15 @@ class NodeGraphUI:
                     self.log_lines.append(
                         ("  ✓ " if ok else "  ✖ ")
                         + shot_tracker.shot_label(s) + (f"  → {out}" if out else ""))
-                for line in self.log_lines[-(len(results) + 1):]:
+                    if pub.get(shot_tracker.shot_label(s)):
+                        self.log_lines.append(
+                            "      " + pub[shot_tracker.shot_label(s)])
+                done_pub = sum(1 for v in pub.values() if v.startswith("\u2713"))
+                self.log_lines.append(
+                    f"Published to ShotGrid: {done_pub} of {good} rendered "
+                    "shot(s).")
+                nlines = 2 + len(results) + len(pub)
+                for line in self.log_lines[-nlines:]:
                     self._block_log_add(line)
                 try:
                     self.block_log.configure(height=6)
@@ -5980,6 +6009,16 @@ class NodeGraphUI:
                     pass
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
                          "succeeded. Log has the list.", err=good < len(results))
+                if good and done_pub < good:
+                    why = next((v for v in pub.values()
+                                if not v.startswith("\u2713")), "")
+                    self.confirm(
+                        "Not everything was published",
+                        f"{good} shot(s) rendered, but only {done_pub} "
+                        "published to ShotGrid.\n\n"
+                        + (why.lstrip("\u2716 ") + "\n\n" if why else "")
+                        + "The frames are on storage; the Log has every "
+                          "shot.", err=True)
                 return self.show_log() if good < len(results) else None
             ctx = queue.pop(0)
             self.status.clear()
@@ -5988,6 +6027,8 @@ class NodeGraphUI:
             def on_log(msg):
                 self.log_lines.append(msg)
                 self._block_log_add(msg)
+                if "published to ShotGrid" in msg:
+                    pub[shot_tracker.shot_label(ctx)] = msg.strip()
                 self.say(f"[{len(results) + 1}/{len(results) + len(queue) + 1}] "
                          + msg.strip().splitlines()[-1][:160],
                          err=msg.startswith("✖"))
