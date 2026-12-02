@@ -645,6 +645,67 @@ def default_output_dir(root_input, name=OUT_NAME):
     return os.path.join(shot, f"{name}_v{v:02d}")
 
 
+def make_preview_movie(app, folder, dst, fps=24.0, key=None, log=None,
+                       max_width=1920):
+    """A review movie of a frame folder: H.264, Rec.709-for-the-screen,
+    at most `max_width` wide. The frames are read as `key` (default:
+    the folder's own colour tag) and shown the way the viewers show
+    them. Returns dst."""
+    import subprocess
+    import numpy as np
+    from PIL import Image
+    names = frame_files(folder)
+    if not names:
+        raise RuntimeError("no frames to make a movie from")
+    if key is None:
+        try:
+            key = app._resolve_input_colour(app.CS_AUTO, folder, names)[0]
+        except Exception:
+            key = "linear"
+
+    def picture(f):
+        a = np.asarray(app._ups_raw_float(os.path.join(folder, f)),
+                       np.float32)[:, :, :3]
+        lin = app._cs_to_lin709(np.nan_to_num(a), key)
+        return np.ascontiguousarray(app._organic_linear_to_display(lin))
+    first = picture(names[0])
+    h, w = first.shape[:2]
+    scale = min(1.0, float(max_width) / w)
+    tw, th = max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2)
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    try:
+        fps = float(fps) or 24.0
+    except Exception:
+        fps = 24.0
+    last = ""
+    for codec in (["-c:v", "libx264", "-crf", "18", "-preset", "medium"],
+                  ["-c:v", "mpeg4", "-q:v", "3"]):   # (an ffmpeg without x264)
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo",
+               "-pix_fmt", "rgb24", "-s", f"{tw}x{th}", "-r", f"{fps:g}",
+               "-i", "-"] + codec + [
+               "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
+               "-color_trc", "bt709", "-colorspace", "bt709",
+               "-movflags", "+faststart", dst]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        try:
+            for i, f in enumerate(names):
+                img = first if i == 0 else picture(f)
+                if img.shape[1] != tw or img.shape[0] != th:
+                    img = np.asarray(Image.fromarray(img).resize(
+                        (tw, th), Image.LANCZOS))
+                p.stdin.write(np.ascontiguousarray(img, np.uint8).tobytes())
+            p.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        last = (p.stderr.read() or b"").decode("utf-8", "replace")[-300:]
+        if p.wait() == 0 and os.path.exists(dst) and os.path.getsize(dst):
+            if log:
+                log(f"  \u2713 preview movie: {dst}")
+            return dst
+    raise RuntimeError("ffmpeg could not write the movie: " + last.strip())
+
+
 def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
                    move=True, log=None, convert=None, half=None):
     """The last node's frames into `out_dir` as <name>.####.<ext>.
@@ -976,7 +1037,7 @@ def _start_input(app, st, n, p):
 
     def work():
         try:
-            box["out"] = to_working(app, p, key, out_dir, app._pipeline_log)
+            box["out"] = to_working(app, p, key, out_dir, _thread_log(st))
         except Exception as ex:
             st["out_err"] = f"could not convert the input: {ex}"
     t = threading.Thread(target=work, daemon=True)
@@ -1622,6 +1683,33 @@ def _tidy(app, st):
         app._pipeline_log(f"  removed {len(gone)} working folder(s)")
 
 
+def _preview_movie(app, st, cfg, out_dir, published, log):
+    """After a publish: a .mov of the result beside its version folder,
+    uploaded to the ShotGrid Version so it plays there. A failure here
+    is logged and nothing more: the frames are published either way."""
+    import shot_tracker
+    if not cfg.get("preview_movie", True) \
+            or not hasattr(app, "_ups_raw_float"):
+        return
+    try:
+        mov = make_preview_movie(
+            app, out_dir,
+            shot_tracker.preview_movie_path(out_dir, published["code"]),
+            fps=cfg.get("preview_fps") or 24, log=log)
+    except Exception as ex:
+        return log(f"  \u2716 no preview movie: {ex}")
+    st["preview_movie"] = mov
+    if not published.get("version_id"):
+        return
+    try:
+        said = shot_tracker.backend(cfg).attach_movie(
+            published["version_id"], mov)
+        if said:
+            log(f"  \u2713 preview movie {said}")
+    except Exception as ex:
+        log(f"  \u2716 preview movie NOT in ShotGrid: {ex}")
+
+
 def _start_output(app, st, n, cur):
     """The Output node: collect in a thread (it is file copying), with
     the same busy/result pair a module gives the poller."""
@@ -1662,11 +1750,13 @@ def _start_output(app, st, n, cur):
         convert = (have, want)
         half = {"16-bit half": True, "32-bit float": False}.get(n.get("depth"))
 
+    tlog = _thread_log(st)        # (a thread must not touch the window)
+
     def work():
         try:
             box["out"] = collect_output(app, cur, out_dir, name, layers,
                                         move=not shared,
-                                        log=app._pipeline_log,
+                                        log=tlog,
                                         convert=convert, half=half)
         except Exception as ex:
             st["out_err"] = str(ex)
@@ -1678,13 +1768,13 @@ def _start_output(app, st, n, cur):
         # published and why.
         if not shot_tracker.uses_shotgrid(cfg):
             if shot:
-                app._pipeline_log("  (ShotGrid is not set up: the files in "
+                tlog("  (ShotGrid is not set up: the files in "
                                   "the folder above are the publish)")
         elif not (shot or {}).get("shot"):
-            app._pipeline_log("  \u2716 NOT published to ShotGrid: this run was "
+            tlog("  \u2716 NOT published to ShotGrid: this run was "
                               "not for a shot.")
         elif not (n.get("publish") or cfg.get("sg_publish")):
-            app._pipeline_log("  \u2716 NOT published to ShotGrid: \u201cPublish "
+            tlog("  \u2716 NOT published to ShotGrid: \u201cPublish "
                               "results to ShotGrid\u201d is switched off in "
                               "Setup.")
         else:
@@ -1697,17 +1787,18 @@ def _start_output(app, st, n, cur):
                     st["published"] = r
                     kinds = "a Version and a Published File" \
                         if r.get("publish_id") else "a Version only"
-                    app._pipeline_log(
+                    tlog(
                         f"  \u2713 published to ShotGrid: {r['code']} ({kinds})"
                         + (f" under task {r['task']}" if r.get("task")
                            else " \u2014 on the shot, no task to link it to"))
                     if r.get("warning"):
-                        app._pipeline_log("  \u2716 ShotGrid: " + r["warning"])
+                        tlog("  \u2716 ShotGrid: " + r["warning"])
+                    _preview_movie(app, st, cfg, out_dir, r, tlog)
                 else:
-                    app._pipeline_log("  \u2716 NOT published to ShotGrid: "
+                    tlog("  \u2716 NOT published to ShotGrid: "
                                       "nothing was registered.")
             except Exception as ex:
-                app._pipeline_log(f"  \u2716 NOT published to ShotGrid: {ex}")
+                tlog(f"  \u2716 NOT published to ShotGrid: {ex}")
     t = threading.Thread(target=work, daemon=True)
     t.start()
     st["busy"] = t.is_alive
@@ -2018,13 +2109,29 @@ def _next(app):
     app.after(400, lambda: _wait(app))
 
 
+def _thread_log(st):
+    """A log for a worker thread: the lines are kept and written to the
+    window's log from the Tk loop (_flush_thread_log, at every poll).
+    Tk is not to be touched from another thread -- it can take the
+    whole app down."""
+    return st.setdefault("tlog", []).append
+
+
+def _flush_thread_log(app, st):
+    box = st.get("tlog") or []
+    while box:
+        app._pipeline_log(box.pop(0))
+
+
 def _wait(app):
     st = app._pipeline_state
     if st is None:
         return
+    _flush_thread_log(app, st)
     try:
         if st["busy"]():
             return app.after(400, lambda: _wait(app))
+        _flush_thread_log(app, st)       # what it said as it ended
         res = st["result"]()
     except Exception as ex:
         return _finish(app, False, str(ex))
@@ -4575,6 +4682,9 @@ class NodeGraphUI:
         ("Task to read", "task",
          "The task whose newest publish the Input reads at the chosen "
          "level.  Normally: Generation", True),
+        ("Preview movie fps", "preview_fps",
+         "Frame rate of the .mov made of each published result for "
+         "review in ShotGrid.  Normally: 24", True),
         ("Cache folder", "cache_dir",
          "Where the nodes' in-between results are kept (they are big: a "
          "fast local disk).  Empty = ~/.ai_toolbox/cache", True),

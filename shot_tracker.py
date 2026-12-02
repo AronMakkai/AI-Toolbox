@@ -60,6 +60,8 @@ DEFAULTS = {
         "Expansion Workfile",
     "sg_beat_field": "",          # the Shot field that holds its beat (blank = find it)
     "sg_publish": True,          # register outputs in ShotGrid
+    "preview_movie": True,       # a .mov of each published result, for review
+    "preview_fps": "24",         # its frame rate
 }
 
 # The templates of before there were levels: a settings file that still
@@ -1121,6 +1123,32 @@ class ShotgunBackend:
                     "the Version was made but the Published File was "
                     f"refused: {ex}")
         return out
+
+
+def preview_movie_path(out_dir, code):
+    """Where a result's review movie goes: beside its version folder
+    (.../studio_toolbox/<code>.mov next to .../studio_toolbox/v003)."""
+    out_dir = str(out_dir).rstrip("/")
+    return os.path.join(os.path.dirname(out_dir), f"{code}.mov")
+
+
+def _attach_movie(self, version_id, movie):
+    """Put a review movie on a Version: uploaded, so ShotGrid plays it
+    in the browser, and its path noted. Returns a sentence."""
+    try:
+        self.sg.update("Version", version_id, {"sg_path_to_movie": movie})
+    except Exception:
+        pass                                  # (a site without that field)
+    try:
+        self.sg.upload("Version", version_id, movie,
+                       field_name="sg_uploaded_movie")
+    except Exception as ex:
+        raise TrackerError(f"the movie could not be uploaded ({ex})")
+    return "uploaded to the Version for review"
+
+
+ShotgunBackend.attach_movie = _attach_movie
+FolderBackend.attach_movie = lambda self, version_id, movie: None
 
 
 def backend(cfg=None, connection=None):

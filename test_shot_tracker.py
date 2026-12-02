@@ -258,6 +258,32 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertIsNone(r["publish_id"])
         self.assertIn("refused", r["warning"])
 
+    def test_the_review_movie_goes_beside_the_version_and_onto_it(self):
+        self.assertEqual(
+            stk.preview_movie_path("/p/sh010/Expansion/studio_toolbox/v003/",
+                                   "sh010_StudioToolbox_v003"),
+            "/p/sh010/Expansion/studio_toolbox/sh010_StudioToolbox_v003.mov")
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        calls = []
+        sg.update = lambda e, i, d: calls.append(("update", e, i, d))
+        sg.upload = lambda e, i, p, field_name=None: calls.append(
+            ("upload", e, i, p, field_name))
+        said = be.attach_movie(41, "/x/a.mov")
+        self.assertIn("uploaded", said)
+        self.assertEqual(calls[0], ("update", "Version", 41,
+                                    {"sg_path_to_movie": "/x/a.mov"}))
+        self.assertEqual(calls[1], ("upload", "Version", 41, "/x/a.mov",
+                                    "sg_uploaded_movie"))
+
+        def refuse(*a, **k):
+            raise RuntimeError("too big")
+        sg.upload = refuse
+        with self.assertRaises(stk.TrackerError):
+            be.attach_movie(41, "/x/a.mov")
+        self.assertIsNone(stk.FolderBackend({"storage": root}).attach_movie(
+            1, "/x/a.mov"))
+
     def test_a_missing_library_is_explained(self):
         be = stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x",
                                      sg_script="s", sg_key="k"))
