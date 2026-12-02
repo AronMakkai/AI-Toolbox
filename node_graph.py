@@ -5643,8 +5643,8 @@ class NodeGraphUI:
         lb.pack(fill="both", expand=True, padx=14, pady=6)
         row = tk.Frame(w, bg=at.BG)
         row.pack(fill="x", padx=14)
-        tk.Label(row, text="Task", font=at.FSM, bg=at.BG, fg=at.G,
-                 width=8, anchor="w").pack(side="left")
+        tk.Label(row, text="Input Source", font=at.FSM, bg=at.BG, fg=at.G,
+                 width=12, anchor="w").pack(side="left")
         task = tk.StringVar(value=(self.shot() or {}).get("task", "")
                             or cfg.get("task") or "")
         tcb = ttk.Combobox(row, textvariable=task, values=[], font=at.FSM,
