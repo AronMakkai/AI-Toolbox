@@ -101,6 +101,24 @@ SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes", "sam": "sam"}
 # that the node is about one shot. (Fix Missing Frames scans by itself
 # and only its hand-cleared markers are per shot, so it is not red.)
 SHOT_ONLY = ("smudge", "sam")
+def is_bypassed(n, shot_mode=True):
+    """Does this node pass its frames straight through? Bypassed by
+    hand (D, or right-click), or a shot-only node (Paint, SAM 3 with
+    hand-placed points: work done on one shot) while Shot Mode is off."""
+    if n is None or n.get("type") in ("input", "output", "merge"):
+        return False
+    if n.get("bypass"):
+        return True
+    if shot_mode or n.get("type") not in SHOT_ONLY:
+        return False
+    if n.get("type") == "sam":
+        # (a SAM 3 node told what to find in words is not one shot's
+        # work: it runs on every shot)
+        text = ((n.get("settings") or {}).get("vars") or {}).get("sam_text_var")
+        return not str(text or "").strip()
+    return True
+
+
 NODE_CACHED = "#3F9A52"       # green box: the node's result is cached
 NODE_UNCACHED = "#BDBDBD"     # light grey box: not cached
 NODE_SELECTED = "#E6C229"     # yellow box: the node that is open
@@ -1397,7 +1415,8 @@ def _link(src, dst):
             shutil.copy2(src, dst)
 
 
-def node_signature(script, nid, input_path, work=None, stamp=None):
+def node_signature(script, nid, input_path, work=None, stamp=None,
+                   shot_mode=True):
     """A fingerprint of everything a node's result depends on: the
     input (its path and `stamp`, see input_stamp), and the type,
     settings and layer name of every node that feeds it (and itself),
@@ -1416,7 +1435,8 @@ def node_signature(script, nid, input_path, work=None, stamp=None):
         if n["type"] != "input":
             chain.append([n["type"], n.get("settings"), n.get("layer"),
                           [list(e[2:]) for e in script["edges"] if e[1] == i],
-                          (work or {}).get(i)])
+                          (work or {}).get(i)]
+                         + (["bypassed"] if is_bypassed(n, shot_mode) else []))
     walk(nid)
     inp = the(script, "input") or {}
     blob = json.dumps([CACHE_RULES, os.path.abspath(str(input_path)),
@@ -1448,7 +1468,7 @@ def _sig(st, nid):
         st["stamp"] = input_stamp(st.get("root_input")) \
             if st.get("session") else None
     return node_signature(script, nid, st.get("root_input"), work,
-                          st["stamp"])
+                          st["stamp"], st.get("shot_mode", True))
 
 
 def cache_hit(cache, nid, sig):
@@ -1521,6 +1541,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     if upto:
         queue = [i for i in queue if is_upstream(script, i, upto)]
     st = dict(queue=queue, upto=upto, cache=cache, outputs={}, on_log=on_log, on_done=on_done,
+              shot_mode=bool(getattr(app, "_ng_shot_mode", True)),
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
               convert_for=None, started=time.time(), made=[], out_err=None,
@@ -1911,6 +1932,14 @@ def _next(app):
     # What the modules key a shot by is the Input as chosen, not the
     # working copy made from it.
     st["input"] = st.get("root_input") or cur
+    if is_bypassed(n, st.get("shot_mode", True)):
+        app._pipeline_log(f"\u2500\u2500 {label}: bypassed \u2014 its frames "
+                          "pass through"
+                          + ("" if n.get("bypass") else " (Shot Mode is off)"))
+        st["outputs"][nid] = cur
+        _mark(st, nid, "skipped")
+        st["queue"].pop(0)
+        return app.after(10, lambda: _next(app))
     if n["type"] != "output" and st.get("cache"):
         hit = cache_hit(st["cache"], nid, _sig(st, nid))
         if hit:
@@ -2159,6 +2188,8 @@ class NodeGraphUI:
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             cv.bind(ev, self._context)
         cv.bind("<Delete>", lambda e: self.delete_selected())
+        for key in ("<Key-d>", "<Key-D>"):
+            cv.bind(key, lambda e: self.toggle_bypass())
         cv.bind("<BackSpace>", lambda e: self.delete_selected())
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
@@ -2952,9 +2983,9 @@ class NodeGraphUI:
         stt = self.status.get(nid)
         outline = {"running": "#DDAA44", "done": "#4A8A4A", "cached": "#4A8A4A",
                    "skipped": "#4A8A4A", "failed": "#C04040"}.get(stt, at.BD)
-        cached = (not block_type(t)) and self.cache_good(nid)
-        shot_only = t in SHOT_ONLY and (self.shot_mode
-                                        or t in self.HIDDEN_WITHOUT_SHOT)
+        bypassed = is_bypassed(n, self.shot_mode)
+        cached = (not block_type(t)) and not bypassed and self.cache_good(nid)
+        shot_only = t in SHOT_ONLY
         asleep = t in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode
         if shot_only and stt is None:
             outline = "#8A3030"
@@ -3032,10 +3063,12 @@ class NodeGraphUI:
             sub = str(n.get("layer") or "layer") if run in (None, "cached",
                                                             "done") else run
         else:
-            sub = run or ("Shot Mode" if asleep else
-                          ("this shot" if w >= 84 else "shot") if shot_only else
-                          "not cached")
-            if run is None and n.get("settings") and n.get("keep_input") \
+            sub = "bypassed" if bypassed else run or (
+                "Shot Mode" if asleep else
+                ("this shot" if w >= 84 else "shot") if shot_only else
+                "not cached")
+            if run is None and not bypassed and n.get("settings") \
+                    and n.get("keep_input") \
                     and t in INPUT_LAYER and nid in self._on_stream:
                 sub = "+layer"          # ready, and hands its input on
         room = max(5, int((w - 14) / 7.4))
@@ -3043,6 +3076,14 @@ class NodeGraphUI:
             sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
         cv.create_text(x + 9, sub_y, anchor="w", text=sub, font=at.FSM,
                        fill=sub_fg)
+        if shot_only:
+            self._draw_gun(x + w - 24, y + 5, name_fg)
+        if bypassed:
+            # a black X over the node: it is out of the chain
+            for x0, y0, x1, y1 in ((x + 5, y + 5, x + w - 5, y + h - 5),
+                                   (x + 5, y + h - 5, x + w - 5, y + 5)):
+                cv.create_line(x0, y0, x1, y1, fill="#000000", width=4,
+                               capstyle="round")
         if t != "input":
             ix, iy = self._port_in(nid)
             src = source_of(self.script, nid)
@@ -3059,6 +3100,43 @@ class NodeGraphUI:
             ox, oy = self._port_out(nid)
             cv.create_oval(ox - PORT_R, oy - PORT_R, ox + PORT_R, oy + PORT_R,
                            fill=self._wire_colour(nid), outline="#0D0D0D")
+
+    def _draw_gun(self, x, y, col):
+        """The Shot Mode hand gun, small, at (x, y): the mark of a node
+        whose work belongs to one shot."""
+        cv = self.cv
+        cv.create_rectangle(x + 2, y + 1, x + 18, y + 5, fill=col, outline="")
+        cv.create_rectangle(x, y + 2, x + 3, y + 4, fill=col, outline="")
+        cv.create_polygon(x + 12, y + 5, x + 18, y + 5, x + 20, y + 12,
+                          x + 15, y + 12, fill=col, outline="")
+        cv.create_arc(x + 7, y + 2, x + 14, y + 10, start=180, extent=180,
+                      style="arc", outline=col, width=1)
+        cv.create_rectangle(x + 16, y - 1, x + 18, y + 1, fill=col, outline="")
+
+    # ── bypass ───────────────────────────────────────────────────────
+    def toggle_bypass(self, nid=None):
+        """Take a node out of the chain (its frames pass through) or put
+        it back. D on the selected node, or right-click."""
+        nid = nid or self.sel
+        n = node(self.script, nid) if nid else None
+        if n is None or n["type"] in ("input", "output", "merge"):
+            return self.say("Click a node first: D bypasses the selected "
+                            "node.", err=True)
+        if self.app._pipeline_state is not None:
+            return self.say("Wait for the run to finish.", err=True)
+        if not n.get("bypass") and is_bypassed(n, self.shot_mode):
+            return self.say(f"{_LABEL[n['type']]} is work on one shot: it is "
+                            "bypassed while Shot Mode is off. Turn Shot Mode "
+                            "on (top right) to use it.", err=True)
+        on = not n.get("bypass")
+        self.set_node(nid, bypass=on)
+        self.status.pop(nid, None)
+        self.__dict__.pop("_hit_memo", None)
+        self._loaded_preview.clear()
+        self.redraw()
+        self.say(f"{_LABEL[n['type']]} is bypassed \u2014 its frames pass "
+                 "straight through. D again to put it back." if on else
+                 f"{_LABEL[n['type']]} is back in the chain.")
 
     # ── hit testing ──────────────────────────────────────────────────
     def _at(self, x, y):
@@ -3238,6 +3316,11 @@ class NodeGraphUI:
                                   command=lambda: self.select(nid))
                 m.add_command(label="Run to Selected",
                               command=lambda: self.execute(nid))
+                if t != "merge":
+                    m.add_command(
+                        label=("Un-bypass  (D)" if n.get("bypass")
+                               else "Bypass  (D)"),
+                        command=lambda: self.toggle_bypass(nid))
                 m.add_command(label="Clear the cache",
                               command=self.clear_cache)
                 if t == "merge":
@@ -4150,7 +4233,8 @@ class NodeGraphUI:
                 except Exception:
                     pass
         return node_signature(self.script, nid, inp.get("path"), work,
-                              self._stamp_now(inp.get("path")))
+                              self._stamp_now(inp.get("path")),
+                              self.shot_mode)
 
     def cache_path(self, nid):
         """The folder holding this node's result, if it is cached and
@@ -5851,6 +5935,33 @@ class NodeGraphUI:
         self.log_lines = [f"Running on {len(queue)} shot(s)"]
         # many shots: it will take a while, and the notice says so
         self.patience(always=True, many=len(queue) > 1)
+        # The log is on screen while it runs: the Input is opened (its
+        # viewer shows the shot being worked on, the log is under it).
+        try:
+            self.select(the(self.script, "input")["id"])
+            self.block_log.configure(height=14)
+            self._block_log_add(self.log_lines[0])
+        except Exception:
+            pass
+
+        def follow(ctx):
+            """The preview is the shot being run -- and so, at the end,
+            the last one."""
+            if self.shot_mode or not ctx.get("shot"):
+                return
+            try:
+                st = self.app._pipeline_state or {}
+                inp = the(self.script, "input")
+                inp["preview"] = ctx["shot"]
+                if st.get("override") and os.path.exists(str(st["override"])):
+                    inp["path"] = st["override"]
+                if getattr(self, "_ctx_vars", None):
+                    self._ctx_vars["shot"].set(ctx["shot"])
+                self._loaded_preview.clear()
+                self.redraw()
+                self._block_refresh()
+            except Exception:
+                pass
 
         def next_shot():
             if not queue:
@@ -5861,6 +5972,12 @@ class NodeGraphUI:
                     self.log_lines.append(
                         ("  ✓ " if ok else "  ✖ ")
                         + shot_tracker.shot_label(s) + (f"  → {out}" if out else ""))
+                for line in self.log_lines[-(len(results) + 1):]:
+                    self._block_log_add(line)
+                try:
+                    self.block_log.configure(height=6)
+                except Exception:
+                    pass
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
                          "succeeded. Log has the list.", err=good < len(results))
                 return self.show_log() if good < len(results) else None
@@ -5886,8 +6003,10 @@ class NodeGraphUI:
             try:
                 run_script(self.app, self.script, shot=ctx, on_log=on_log,
                            on_done=on_done, on_node=on_node)
+                follow(ctx)
             except Exception as ex:
                 self.log_lines.append(f"✖ {shot_tracker.shot_label(ctx)}: {ex}")
+                self._block_log_add(self.log_lines[-1])
                 results.append((ctx, False, None))
                 self.app.after(100, next_shot)
         next_shot()

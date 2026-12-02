@@ -778,6 +778,50 @@ class TestColourAtTheEnds(unittest.TestCase):
         self.assertNotEqual(ng.node_signature(s, n, "/a/plate"), sig)
 
 
+class TestBypass(unittest.TestCase):
+    def test_by_hand(self):
+        sc, (a,) = chain("organic")
+        n = ng.node(sc, a)
+        self.assertFalse(ng.is_bypassed(n))
+        n["bypass"] = True
+        self.assertTrue(ng.is_bypassed(n))
+        self.assertTrue(ng.is_bypassed(n, shot_mode=False))
+
+    def test_the_ends_and_merges_cannot_be(self):
+        sc, _ = chain("organic")
+        for t in ("input", "output"):
+            n = dict(ng.the(sc, t), bypass=True)
+            self.assertFalse(ng.is_bypassed(n))
+        self.assertFalse(ng.is_bypassed({"type": "merge", "bypass": True}))
+
+    def test_shot_work_is_bypassed_outside_shot_mode(self):
+        paint = {"type": "smudge"}
+        self.assertFalse(ng.is_bypassed(paint, shot_mode=True))
+        self.assertTrue(ng.is_bypassed(paint, shot_mode=False))
+        sam = {"type": "sam"}
+        self.assertTrue(ng.is_bypassed(sam, shot_mode=False))
+        words = {"type": "sam",
+                 "settings": {"vars": {"sam_text_var": "person"}}}
+        self.assertFalse(ng.is_bypassed(words, shot_mode=False))
+        self.assertFalse(ng.is_bypassed({"type": "organic"}, shot_mode=False))
+
+    def test_a_bypass_changes_the_fingerprint_downstream(self):
+        sc, (a, b) = chain("organic", "upstudio", path="/x/plate")
+        before = ng.node_signature(sc, b, "/x/plate")
+        ng.node(sc, a)["bypass"] = True
+        after = ng.node_signature(sc, b, "/x/plate")
+        self.assertNotEqual(before, after)
+        ng.node(sc, a).pop("bypass")
+        self.assertEqual(before, ng.node_signature(sc, b, "/x/plate"))
+
+    def test_a_bypassed_node_hands_its_input_on(self):
+        import inspect
+        src = inspect.getsource(ng._next)
+        i = src.index("is_bypassed(n")
+        self.assertLess(i, src.index("cache_hit(st[\"cache\"]"))
+        self.assertIn('st["outputs"][nid] = cur', src[i:i + 500])
+
+
 class TestTheCache(unittest.TestCase):
     """The nodes' in-between results live in a cache folder away from
     the footage, found again by fingerprint."""
