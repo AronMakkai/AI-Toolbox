@@ -36759,6 +36759,18 @@ def cs_convert(a, src, dst):
         """Frame to uint8 for the viewer."""
         import numpy as np
         k = self._ff_in_key()
+        if k is None:
+            # Auto: a folder this app tagged as ACES / ACEScg / PQ is
+            # shown as that, as every other module shows it -- not as
+            # if its values were Rec.709 (washed out).
+            folder = (self.__dict__.get("ff_scan_folder")
+                      or self.__dict__.get("ff_input"))
+            try:
+                tagged = self._cs_tagged_key(folder) if folder else None
+            except Exception:
+                tagged = None
+            if tagged in ("aces", "acescg", "pq"):
+                k = tagged
         if k in ("aces", "acescg", "pq") and os.path.splitext(
                 str(name))[1].lower() in self.FF_LINEAR_EXTS:
             return self._organic_linear_to_display(self._scene_from_raw(arr, k))
