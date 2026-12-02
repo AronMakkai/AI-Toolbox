@@ -7083,6 +7083,17 @@ class App(tk.Tk):
         vf, _mid = cls._m2e_plan(in_key, out_key)
         return vf, cls._cs_is_linear(out_key), out_key == "aces"
 
+    # Set by the node graph: an SDR movie (Rec.709 / sRGB) is held to
+    # its legal range, black to white, as it is converted. What a
+    # codec leaves outside that -- ringing at coloured edges, video
+    # super-white -- otherwise reads downstream as an HDR plate, and
+    # the modules that roll HDR highlights off show the shot darker
+    # than the ones that do not. Off: every value is kept.
+    m2e_legal_sdr = False
+
+    def _m2e_legal_of(self, in_key):
+        return self.m2e_legal_sdr and in_key in ("rec709", "srgb")
+
     def _m2e_frame_values(self, path, csp, out_choice, depth, at=None):
         """One frame of `path` as the conversion would write it: float
         RGB, values untouched (above 1.0 and below 0 included)."""
@@ -7141,7 +7152,8 @@ class App(tk.Tk):
         finally:
             _sh.rmtree(tmp, ignore_errors=True)
         # from what ffmpeg left to what is written, in the app
-        vals = self._cs_convert(lin, mid_key, out_key)
+        vals = self._cs_convert(lin, mid_key, out_key,
+                                legal=self._m2e_legal_of(in_key))
         lin709 = self._cs_to_lin709(vals, out_key)
         return {"vals": vals, "lin709": lin709,
                 "display": self._cs_is_display(out_key),
@@ -9132,9 +9144,13 @@ class App(tk.Tk):
         return lin
 
     @classmethod
-    def _cs_convert(cls, a, src, dst):
+    def _cs_convert(cls, a, src, dst, legal=False):
+        """`legal`: hold the source to 0..1 first (an SDR picture's
+        range), see m2e_legal_sdr."""
+        import numpy as np
+        if legal:
+            a = np.clip(a, 0.0, 1.0)
         if src == dst:
-            import numpy as np
             return np.asarray(a, np.float32)
         return cls._cs_from_lin709(cls._cs_to_lin709(a, src), dst)
 
@@ -10877,7 +10893,8 @@ def cs_convert(a, src, dst):
                     for _k, _f in enumerate(_fs):
                         _p = os.path.join(out, _f)
                         _l = self._cs_convert(self._ff_read_frame(_p),
-                                              mid_key, out_key)
+                                              mid_key, out_key,
+                                              legal=self._m2e_legal_of(in_key))
                         self._exr_write_planes(
                             _p, {c: _l[:, :, ci]
                                  for ci, c in enumerate("RGB")},

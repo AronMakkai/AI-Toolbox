@@ -5695,6 +5695,36 @@ class TestTemporalAnalysisUI(unittest.TestCase):
         self.assertIn("peak_frame", self._src(App._tc_goto))
 
 
+class TestMovToExrLegalRange(unittest.TestCase):
+    """From the node graph an SDR movie is held to black..white as it
+    is converted; elsewhere every value is kept."""
+
+    class _Stub(App):
+        def __init__(self):
+            pass
+
+    def test_off_by_default(self):
+        self.assertFalse(self._Stub()._m2e_legal_of("rec709"))
+
+    def test_on_for_an_sdr_movie_only(self):
+        app = self._Stub()
+        app.m2e_legal_sdr = True
+        self.assertTrue(app._m2e_legal_of("rec709"))
+        self.assertTrue(app._m2e_legal_of("srgb"))
+        for key in ("pq", "linear", "acescg", "aces"):
+            self.assertFalse(app._m2e_legal_of(key))
+
+    def test_the_conversion_holds_the_range_when_asked(self):
+        a = np.array([[[-0.1, 0.5, 1.6]]], np.float32)
+        kept = App._cs_convert(a, "linear", "linear")
+        self.assertTrue(np.array_equal(kept, a))
+        held = App._cs_convert(a, "linear", "linear", legal=True)
+        self.assertEqual(held.tolist(), [[[0.0, 0.5, 1.0]]])
+        cg = App._cs_convert(a, "linear", "acescg", legal=True)
+        self.assertLessEqual(float(cg.max()), 1.0001)
+        self.assertGreaterEqual(float(cg.min()), 0.0)
+
+
 class TestFixFramesPreviewColour(unittest.TestCase):
     """The preview looked milky. Three faults, found one at a time.
 
