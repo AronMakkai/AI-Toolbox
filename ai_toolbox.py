@@ -9493,8 +9493,13 @@ def cs_convert(a, src, dst):
         return (y * 10000.0).astype(np.float32)
 
     @classmethod
-    def _hdr_expand_linear(cls, lin, peak_nits=1000.0, knee=0.60):
+    def _hdr_expand_linear(cls, lin, peak_nits=1000.0, knee=0.60, soft=0.0):
         """Display-referred SDR linear (0..1) to nits.
+
+        `soft` (a fraction of the frame's width, 0 = off) feathers the
+        expansion: the gain is blurred across the picture, so a
+        highlight does not go super-bright right up to a hard edge but
+        falls off around it.
 
         Identity below the knee, progressive above. The anchoring is the
         part that matters: if mid-grey moves, every SDR shot in a
@@ -9512,12 +9517,44 @@ def cs_convert(a, src, dst):
             t = (y[hi] - knee) / max(1e-6, 1.0 - knee)
             boost = float(peak_nits) / cls.HDR_SDR_WHITE
             gain[hi] = 1.0 + (boost - 1.0) * (t * t)
+        gain = cls._hdr_soften_gain(gain, soft)
         return (lin * gain[..., None]) * cls.HDR_SDR_WHITE
+
+    # Softness of the Tone map expansion: how far the gain falls off
+    # around an expanded area, as a fraction of the frame's width (so a
+    # preview and a 4K render look the same).
+    HDR_SOFTS = (("Off  (hard edge)", 0.0), ("Low", 0.004),
+                 ("Medium", 0.012), ("High  (wide fall-off)", 0.03))
+
+    @classmethod
+    def _hdr_soft(cls, label):
+        want = str(label or "").split()[0:1]
+        for name, v in cls.HDR_SOFTS:
+            if want and name.split()[0] == want[0]:
+                return v
+        return 0.0
+
+    @staticmethod
+    def _hdr_soften_gain(gain, soft):
+        """The gain map with a Gaussian fall-off of `soft` x width. Only
+        the gain is blurred -- the picture's own detail is untouched."""
+        import numpy as np
+        try:
+            soft = float(soft or 0.0)
+        except Exception:
+            soft = 0.0
+        g = np.asarray(gain, np.float32)
+        if soft <= 0.0 or g.ndim != 2 or float(g.max()) <= 1.0:
+            return g
+        sigma = max(0.3, soft * g.shape[1])
+        import cv2
+        return cv2.GaussianBlur(g, (0, 0), sigmaX=sigma, sigmaY=sigma,
+                                borderType=cv2.BORDER_REPLICATE)
 
     @classmethod
     def _hdr_expand_frame(cls, rgb_code, peak_nits=1000.0, knee=0.60,
                           to_pq=True, eotf="bt1886", gamut="bt2020",
-                          scale="nits"):
+                          scale="nits", soft=0.0):
         """One SDR frame (0..1 code values) to HDR10.
 
         Returns PQ/BT.2020 code values, or nits in BT.2020 primaries
@@ -9535,7 +9572,7 @@ def cs_convert(a, src, dst):
         import numpy as np
         lin = (cls._srgb_to_linear(rgb_code) if eotf == "srgb"
                else cls._hdr_eotf_1886(rgb_code))
-        nits = cls._hdr_expand_linear(lin, peak_nits, knee)
+        nits = cls._hdr_expand_linear(lin, peak_nits, knee, soft)
         if gamut == "bt2020":
             m = np.array(cls._M_709_TO_2020, np.float32).T
             nits = np.clip(nits @ m, 0.0, None)   # in linear light
@@ -49517,6 +49554,30 @@ print("EXR write complete")
             list(self.HDR_PEAKS), tip=self.USC_PEAK_TIP)
         self.usc_hdr_knee_var = _combo_row(c_dr, "Knee",
             list(self.HDR_KNEES))
+        self.usc_hdr_soft_var = _combo_row(c_dr, "Softness",
+            [n for n, _v in self.HDR_SOFTS],
+            tip="How the expanded area falls off at its edges.\n\n"
+                "Off: every pixel above the knee is expanded on\n"
+                "its own, so a highlight goes bright right up\n"
+                "to a hard edge.\n\n"
+                "Low / Medium / High: the expansion is feathered\n"
+                "around the highlight -- strongest in its middle,\n"
+                "falling away towards and past its edge.")
+
+        def _tm_changed(*_a):
+            # the preview on screen follows the setting at once
+            try:
+                m = self._usc_view_model
+                if m in ("tonemap", "wan_vace"):
+                    self._usc_view(m, explicit=False)
+            except Exception:
+                pass
+        for _v in (self.usc_hdr_peak_var, self.usc_hdr_knee_var,
+                   self.usc_hdr_soft_var):
+            try:
+                _v.trace_add("write", _tm_changed)
+            except Exception:
+                pass
 
         # No separate "AI Expansion" toggle: _usc_ai_on mirrors whether
         # the model Run will render is Wan inpaint, kept in step by
@@ -50944,12 +51005,20 @@ print("EXR write complete")
             return True
         return bool(self._usc_model_cache_hit(m, idx))
 
+    def _usc_soft(self):
+        """Tone map's Softness as a fraction of the frame's width."""
+        v = self.__dict__.get("usc_hdr_soft_var")
+        try:
+            return self._hdr_soft(v.get()) if v is not None else 0.0
+        except Exception:
+            return 0.0
+
     def _usc_analytic(self, code):
         return self._hdr_expand_frame(
             code, self._hdr_peak_nits(self.usc_hdr_peak_var.get()),
             self._hdr_knee(self.usc_hdr_knee_var.get()),
             to_pq=False, eotf=self._usc_eotf(), gamut="bt709",
-            scale="white")
+            scale="white", soft=self._usc_soft())
 
     def _usc_merge_wan(self, base, g, code):
         import numpy as np
@@ -52294,7 +52363,8 @@ print("EXR write complete")
             return topaz_scene[i]
         return self._hdr_expand_frame(code, peak, knee, to_pq=False,
                                       eotf=eotf, gamut="bt709",
-                                      scale="white")
+                                      scale="white",
+                                      soft=self.__dict__.get("_usc_run_soft", 0.0))
 
     def _usc_topaz_expand(self, folder, names, on_log=None, on_frac=None):
         """The whole Expand-mode span through Topaz, once, returned as
@@ -53425,6 +53495,7 @@ print("EXR write complete")
                 _hdr = self._usc_hdr_on()
                 _peak = self._hdr_peak_nits(self.usc_hdr_peak_var.get())
                 _knee = self._hdr_knee(self.usc_hdr_knee_var.get())
+                self._usc_run_soft = self._usc_soft()   # for _usc_scene_for
                 _eotf = self._usc_eotf()
                 # The selection is computed FIRST: the generation below
                 # spans it, so working it out afterwards left the AI

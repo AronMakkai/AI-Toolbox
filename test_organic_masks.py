@@ -5695,6 +5695,54 @@ class TestTemporalAnalysisUI(unittest.TestCase):
         self.assertIn("peak_frame", self._src(App._tc_goto))
 
 
+class TestToneMapSoftness(unittest.TestCase):
+    """Expansion Studio's Tone map: Softness feathers the expanded
+    area instead of letting it go bright up to a hard edge."""
+
+    def _frame(self):
+        lin = np.full((60, 120, 3), 0.2, np.float32)
+        lin[20:40, 40:80] = 1.0                       # a hard-edged highlight
+        return lin
+
+    def test_off_is_exactly_as_before(self):
+        lin = self._frame()
+        a = App._hdr_expand_linear(lin, 1000.0, 0.6)
+        b = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.0)
+        self.assertTrue(np.array_equal(a, b))
+
+    def test_soft_makes_the_edge_fall_off(self):
+        lin = self._frame()
+        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)[30, :, 1]
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.03)[30, :, 1]
+        # just inside the edge: less bright than the hard version
+        self.assertLess(soft[41], hard[41] * 0.8)
+        # the middle is still clearly expanded above SDR white
+        self.assertGreater(soft[60], App.HDR_SDR_WHITE * 2)
+        # inside the highlight it now rises from the edge to the middle
+        self.assertLess(soft[41], soft[50])
+        self.assertLessEqual(soft[50], soft[60] + 1e-3)
+
+    def test_far_from_any_highlight_nothing_moves(self):
+        lin = np.full((60, 400, 3), 0.2, np.float32)
+        lin[20:40, 10:30] = 1.0
+        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.012)
+        self.assertTrue(np.allclose(hard[:, 300:], soft[:, 300:], rtol=1e-3))
+
+    def test_a_frame_with_nothing_to_expand_is_untouched(self):
+        lin = np.full((20, 30, 3), 0.3, np.float32)
+        self.assertTrue(np.array_equal(
+            App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.03),
+            App._hdr_expand_linear(lin, 1000.0, 0.6)))
+
+    def test_the_menu_names_map_to_a_width(self):
+        self.assertEqual(App._hdr_soft("Off  (hard edge)"), 0.0)
+        self.assertEqual(App._hdr_soft(""), 0.0)
+        self.assertLess(App._hdr_soft("Low"), App._hdr_soft("Medium"))
+        self.assertLess(App._hdr_soft("Medium"),
+                        App._hdr_soft("High  (wide fall-off)"))
+
+
 class TestMovToExrLegalRange(unittest.TestCase):
     """From the node graph an SDR movie is held to black..white as it
     is converted; elsewhere every value is kept."""
