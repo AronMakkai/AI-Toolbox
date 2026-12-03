@@ -2468,6 +2468,7 @@ class NodeGraphUI:
         cv.bind("<MouseWheel>", self._wheel)
         self._bind_unlock()
         self.app._tl_pick_hook = self._frame_picked
+        self.app._range_hook = self._range_picked
         self._make_shot_tile()
         self._make_context_bar()
         self._make_block_tab()
@@ -2632,6 +2633,49 @@ class NodeGraphUI:
                   "upstudio": "ups_range_bar", "detail": "det_range_bar"}
     _frame = 0
 
+    # One span for every node, like the playhead: counted in the whole
+    # shot, set by dragging any module's range slider, and back to the
+    # whole shot only when the shot changes. None = the whole shot.
+    _range = None
+
+    def _range_picked(self, bar, v0, v1):
+        """The user dragged a range slider (any module's)."""
+        for module, name in self.RANGE_BARS.items():
+            if getattr(self.app, name, None) is bar:
+                off = self._clip_offset(module)
+                tl = getattr(self.app, self.TIMELINES.get(module, ""), None)
+                try:
+                    m = tl.frame_count()
+                except Exception:
+                    m = 0
+                # the whole of what is shown = no span of the user's own
+                self._range = None if (m and (v0, v1) == (0, m)
+                                       and not off) \
+                    else (int(v0) + off, int(v1) + off)
+                return
+
+    def _apply_range(self, module):
+        """Put the shared span on a module's slider: the part of it the
+        module's clip holds (all of the clip when they do not meet)."""
+        app = self.app
+        tl = getattr(app, self.TIMELINES.get(module, ""), None)
+        rb = getattr(app, self.RANGE_BARS.get(module, ""), None)
+        try:
+            m = tl.frame_count()
+            if not m:
+                return
+            off = self._clip_offset(module)
+            lo, hi = self._range or (0, 10 ** 9)
+            a, b = max(0, lo - off), min(m, hi - off)
+            if b - a < 1:
+                a, b = 0, m
+            if rb is None:
+                return tl.set_view(a, b)
+            if tuple(rb.get_range()) != (a, b):
+                rb.set_view(a, b)
+        except Exception:
+            pass
+
     def _clip_offset(self, module):
         """Where the clip a module shows starts in the shot: 0, or the
         first frame of a run on a few frames."""
@@ -2679,35 +2723,16 @@ class NodeGraphUI:
         key = (self._loaded_preview.get(module), n)
         if shown.get(module) != key:             # a clip new to this module
             shown[module] = key
-            rb = getattr(app, self.RANGE_BARS.get(module, ""), None)
 
-            ours = {"set": None}
-
-            def frame_it():
-                # The whole shot in view, whatever the slider held for
-                # the clip before. A module that loads on a thread
-                # resets its slider to the 22-frame default when the
-                # clip lands, so this is done again a few times -- but
-                # a range the user has set since is left alone.
-                try:
-                    if shown.get(module) != key:
-                        return                   # another clip since
-                    m = tl.frame_count()
-                    if not m:
-                        return
-                    if rb is None:
-                        return tl.set_view(0, m)
-                    cur = tuple(rb.get_range())
-                    if ours["set"] is None or cur == ours["set"] \
-                            or cur == (0, min(m, 22)):
-                        if cur != (0, m):
-                            rb.set_view(0, m)
-                        ours["set"] = (0, m)
-                except Exception:
-                    pass
-            frame_it()
+            def again():
+                # (a module that loads on a thread resets its slider to
+                # a 22-frame default when the clip lands: put the span
+                # back a few times)
+                if shown.get(module) == key:
+                    self._apply_range(module)
             for ms in (400, 1000, 2000):
-                app.after(ms, frame_it)
+                app.after(ms, again)
+        self._apply_range(module)
         want = min(max(0, int(self._frame) - self._clip_offset(module)), n - 1)
         try:
             if tl.current() != want:
@@ -3929,6 +3954,8 @@ class NodeGraphUI:
         file is marked manual so a run does not swap it for the latest
         publish."""
         inp = the(self.script, "input")
+        if inp.get("path") != path:
+            self._range = None            # another shot: its whole length
         inp["path"] = path
         inp.pop("picked", None)
         if not keep_shot and inp.get("shot"):
