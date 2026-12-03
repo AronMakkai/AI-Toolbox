@@ -12482,7 +12482,17 @@ def cs_convert(a, src, dst):
                     p.set_view(st["v0"], st["v1"])
             if on_change:
                 on_change(st["v0"], st["v1"])
+            # One listener for every range slider in the app
+            # (_range_hook(slider, v0, v1)) -- how one span is kept
+            # across the modules. Only the user's own drags get here.
+            hook = self.__dict__.get("_range_hook")
+            if hook and box.get("proxy") is not None and not st.get("quiet"):
+                try:
+                    hook(box["proxy"], st["v0"], st["v1"])
+                except Exception:
+                    pass
 
+        box = {"proxy": None}
         cv.bind("<Button-1>",        _press)
         cv.bind("<B1-Motion>",       _drag)
         cv.bind("<ButtonRelease-1>", lambda e:(st.update(drag=None),
@@ -12493,7 +12503,12 @@ def cs_convert(a, src, dst):
         class _RangeProxy:
             def set_n(_self, n):
                 st.update(n=n, v0=0, v1=min(n, 22))
-                _apply(); _draw(); cv.after(120, _draw)
+                st["quiet"] = True       # (a clip loading is not a drag)
+                try:
+                    _apply()
+                finally:
+                    st["quiet"] = False
+                _draw(); cv.after(120, _draw)
             def set_view(_self, v0, v1):
                 """Programmatic range set (e.g. mirroring another
                 module) -- updates the proxied timelines and redraws,
@@ -12509,7 +12524,8 @@ def cs_convert(a, src, dst):
                         p.set_view(st["v0"], st["v1"])
                 _draw()
             def get_range(_self): return st["v0"], st["v1"]
-        return _RangeProxy()
+        box["proxy"] = _RangeProxy()
+        return box["proxy"]
 
     def _combo(self, parent, label, options, default=None, tip=None,
                wide=False, width=20):
