@@ -38,6 +38,7 @@ tabs' own buttons use -- so a node renders exactly what its tab would.
 """
 import json
 import os
+import re
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -1015,6 +1016,11 @@ def _start_input(app, st, n, p):
         _link(p, link)
         st["staged"] = link
         return False
+    if st.get("frames"):
+        lo, hi = st["frames"]
+        app._pipeline_log(f"  frames {lo + 1}\u2013{hi} only "
+                          f"({hi - lo} of {len(frame_files(p))})")
+        p = link_frames(app, p, os.path.join(session, "pick"), st["frames"])
     names = frame_files(p)
     if not names:
         return False
@@ -1064,6 +1070,15 @@ def _open_session(st, p):
     root = getattr(cache, "root", None) or cache_root(st.get("cfg"))
     st["session"] = session_dir(root, p, tmp=not keep)
     st["keep"] = keep
+    if st.get("frames"):
+        # A run on a few frames has a folder of its own beside the
+        # input's. A frame folder is cut down to those frames at once
+        # (the whole run lives there); a movie is converted whole, in
+        # the input's folder, and cut down after.
+        st["wsession"] = st["session"] + window_tag(st["frames"])
+        os.makedirs(st["wsession"], exist_ok=True)
+        if os.path.isdir(p):
+            st["session"] = st["wsession"]
     os.makedirs(st["session"], exist_ok=True)
     try:
         os.utime(st["session"], None)             # in use: not to be pruned
@@ -1320,6 +1335,106 @@ def input_format(path):
     return "", ""
 
 
+# ── a run on a few frames ───────────────────────────────────────────
+# Run to Selected renders the frames around the playhead, not the whole
+# shot: FRAME_PAD each side. A model that cannot work on so few widens
+# the span to its own floor; work keyed to the whole clip's frames by
+# hand (SAM 3 points, Fix Missing Frames markers) runs on every frame.
+FRAME_PAD = 5
+MODEL_MIN_FRAMES = {"wan_vace": 81,     # App.VACE_MIN_GEN: it generates no fewer
+                    "topaz": 17, "seedvr": 17, "flashvsr": 17}   # video models
+FIXFRAMES_MIN = 25                      # a fault is judged against its neighbours
+
+
+def min_frames(n):
+    """The fewest frames this node can sensibly be run on."""
+    t = n.get("type")
+    if t == "fixframes":
+        return FIXFRAMES_MIN
+    models = ((n.get("settings") or {}).get("state") or {}).get("models") or {}
+    need = 1
+    if isinstance(models, dict):
+        for m, on in models.items():
+            if on:
+                need = max(need, MODEL_MIN_FRAMES.get(m, 1))
+    return need
+
+
+def run_window(script, nid, frame, count, shot_mode=True, pad=FRAME_PAD,
+               whole=lambda n: False):
+    """The frames a Run to Selected at `frame` (index into the Input's
+    `count` frames) renders: ((lo, hi) -- hi not included -- , why), or
+    (None, why) for every frame. `whole(n)`: a node that must see the
+    whole clip (it has hand work saved against the clip's frames)."""
+    if not count or count <= 0:
+        return None, "the Input's length is not known"
+    need, why = 2 * int(pad) + 1, ""
+    for i in order(script):
+        if not is_upstream(script, i, nid):
+            continue
+        n = node(script, i)
+        if n is None or is_bypassed(n, shot_mode):
+            continue
+        if n["type"] == "sam" or whole(n):
+            return None, (f"{_LABEL[n['type']]} works on the whole clip "
+                          "(its marks are placed on the clip's own frames)")
+        m = min_frames(n)
+        if m > need:
+            need, why = m, f"{_LABEL[n['type']]} needs at least {m} frames"
+    if need >= count:
+        return None, why or "the shot is no longer than that"
+    lo = max(0, min(int(frame) - need // 2, count - need))
+    return (lo, lo + need), why
+
+
+def window_tag(window):
+    return f".f{int(window[0])}-{int(window[1])}" if window else ""
+
+
+_WINDOW_RE = re.compile(r"\.f(\d+)-(\d+)(?:\.run\d+)?(?:[\\/]|$)")
+
+
+def window_of_path(path):
+    """(lo, hi) when a cache path belongs to a run on a few frames."""
+    m = _WINDOW_RE.search(str(path or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def windows_on_disk(root, input_path):
+    """The frame spans this input has results for in the cache."""
+    base = os.path.basename(session_dir(root, input_path))
+    out = []
+    try:
+        for d in os.listdir(root):
+            if d.startswith(base + ".f"):
+                w = window_of_path(d)
+                if w and w not in out:
+                    out.append(w)
+    except Exception:
+        pass
+    return out
+
+
+def link_frames(app, src, dst, window=None):
+    """A folder of links to `src`'s frames (those of `window` only),
+    with its colour note. Returns dst."""
+    import shutil
+    names = frame_files(src)
+    if window:
+        names = names[int(window[0]):int(window[1])]
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(dst, exist_ok=True)
+    for f in names:
+        _link(os.path.join(src, f), os.path.join(dst, f))
+    side = getattr(app, "ADW_CS_SIDECAR", None)
+    if side and os.path.isfile(os.path.join(src, side)):
+        try:
+            shutil.copy2(os.path.join(src, side), os.path.join(dst, side))
+        except Exception:
+            pass
+    return dst
+
+
 def cache_root(cfg=None):
     d = str((cfg or {}).get("cache_dir") or "").strip()
     return os.path.abspath(os.path.expanduser(d)) if d else CACHE_DIR
@@ -1477,7 +1592,7 @@ def _link(src, dst):
 
 
 def node_signature(script, nid, input_path, work=None, stamp=None,
-                   shot_mode=True):
+                   shot_mode=True, window=None):
     """A fingerprint of everything a node's result depends on: the
     input (its path and `stamp`, see input_stamp), and the type,
     settings and layer name of every node that feeds it (and itself),
@@ -1500,8 +1615,16 @@ def node_signature(script, nid, input_path, work=None, stamp=None,
                          + (["bypassed"] if is_bypassed(n, shot_mode) else []))
     walk(nid)
     inp = the(script, "input") or {}
-    blob = json.dumps([CACHE_RULES, os.path.abspath(str(input_path)),
-                       inp.get("colour") or "", stamp, chain],
+    # A result of a run on a few frames is not the result of the whole
+    # shot. (A movie's Input and its MOV -> EXR are always whole: the
+    # frames are picked after the conversion.)
+    if window and os.path.isfile(str(input_path)) \
+            and (node(script, nid) or {}).get("type") in ("input", "exr"):
+        window = None
+    blob = json.dumps(([CACHE_RULES] if not window else
+                       [CACHE_RULES, "frames", int(window[0]), int(window[1])])
+                      + [os.path.abspath(str(input_path)),
+                         inp.get("colour") or "", stamp, chain],
                       sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
@@ -1529,7 +1652,8 @@ def _sig(st, nid):
         st["stamp"] = input_stamp(st.get("root_input")) \
             if st.get("session") else None
     return node_signature(script, nid, st.get("root_input"), work,
-                          st["stamp"], st.get("shot_mode", True))
+                          st["stamp"], st.get("shot_mode", True),
+                          st.get("frames"))
 
 
 def cache_hit(cache, nid, sig):
@@ -1563,7 +1687,7 @@ def has_work(folder):
 
 def run_script(app, script, input_override=None, on_log=None, on_done=None,
                on_node=None, output_override=None, shot=None, cfg=None,
-               upto=None, cache=None):
+               upto=None, cache=None, frames=None):
     """Run every node that hangs off an Input, in order(). Asynchronous,
     on the Tk loop. on_node(node_id, status) with status "running",
     "done", "skipped" or "failed"; on_done(ok, {node_id: output path}).
@@ -1603,6 +1727,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         queue = [i for i in queue if is_upstream(script, i, upto)]
     st = dict(queue=queue, upto=upto, cache=cache, outputs={}, on_log=on_log, on_done=on_done,
               shot_mode=bool(getattr(app, "_ng_shot_mode", True)),
+              frames=tuple(frames) if frames else None,
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
               convert_for=None, started=time.time(), made=[], out_err=None,
@@ -1666,6 +1791,8 @@ def _tidy(app, st):
         if not st.get("keep"):
             import shutil
             shutil.rmtree(st["session"], ignore_errors=True)
+            if st.get("wsession"):
+                shutil.rmtree(st["wsession"], ignore_errors=True)
             app._pipeline_log("  the run's working folder is removed")
         return
     outs = [n for n in script["nodes"]
@@ -1923,10 +2050,19 @@ def _start_hand_work(app, st, n, cur):
         app._smudge_load_folder(cur)
         if not app.sm_frames:
             raise RuntimeError("did not accept the input")
+        if st.get("frames"):
+            # (paint is kept by the clip's frame: here the clip is a few)
+            lo, hi = st["frames"]
+            edits = {i - lo: e for i, e in edits.items() if lo <= i < hi}
+            if not edits:
+                app._pipeline_log("  no paint on these frames")
+                return "skip"
         app.sm_edits = {i: e for i, e in edits.items()
                         if i < len(app.sm_frames)}
         # every frame, not the 22 the range slider opens on
-        app._pipeline_whole_range("sm_range_bar", len(app.sm_frames))
+        whole = getattr(app, "_pipeline_whole_range", None)
+        if whole:
+            whole("sm_range_bar", len(app.sm_frames))
         app._smudge_run()
         if not getattr(app, "_sm_running", False):
             raise RuntimeError("did not start")
@@ -2041,6 +2177,15 @@ def _next(app):
     cur = st["outputs"].get(src)
     if not cur:
         return _finish(app, False, f"{label}: nothing arrived from the node before it")
+    if st.get("frames") and os.path.isdir(cur) and st.get("wsession") \
+            and not os.path.abspath(cur).startswith(
+                os.path.abspath(st["wsession"]) + os.sep):
+        # (a movie's converted frames: from here on, only the few)
+        lo, hi = st["frames"]
+        app._pipeline_log(f"  frames {lo + 1}\u2013{hi} only "
+                          f"({hi - lo} of {len(frame_files(cur))})")
+        cur = link_frames(app, cur, os.path.join(st["wsession"], "input"),
+                          st["frames"])
     # What the modules key a shot by is the Input as chosen, not the
     # working copy made from it.
     st["input"] = st.get("root_input") or cur
@@ -2486,9 +2631,33 @@ class NodeGraphUI:
                   "upstudio": "ups_range_bar", "detail": "det_range_bar"}
     _frame = 0
 
-    def _frame_picked(self, _timeline, i):
-        """The user moved a playhead (any module's, or the Input's)."""
-        self._frame = int(i)
+    def _clip_offset(self, module):
+        """Where the clip a module shows starts in the shot: 0, or the
+        first frame of a run on a few frames."""
+        w = window_of_path(self._loaded_preview.get(module))
+        return w[0] if w else 0
+
+    def _frame_picked(self, timeline, i):
+        """The user moved a playhead (any module's, or the Input's).
+        The shared frame is counted in the whole shot: a module showing
+        a few rendered frames starts part-way in."""
+        off = 0
+        for module, name in self.TIMELINES.items():
+            if getattr(self.app, name, None) is timeline:
+                off = self._clip_offset(module)
+                break
+        f = int(i) + off
+        if f != self._frame:
+            self._frame = f
+            # the boxes are green for the frame in view: look again
+            if not self.__dict__.get("_recolour_due"):
+                self._recolour_due = True
+
+                def again():
+                    self._recolour_due = False
+                    if self.app._pipeline_state is None:
+                        self.redraw()
+                self.app.after(250, again)
 
     def _follow_frame(self, module, tries=12):
         """Bring the module being shown onto the shared frame, once its
@@ -2538,7 +2707,7 @@ class NodeGraphUI:
             frame_it()
             for ms in (400, 1000, 2000):
                 app.after(ms, frame_it)
-        want = min(max(0, int(self._frame)), n - 1)
+        want = min(max(0, int(self._frame) - self._clip_offset(module)), n - 1)
         try:
             if tl.current() != want:
                 tl.go(want)
@@ -3199,6 +3368,11 @@ class NodeGraphUI:
                     and n.get("keep_input") \
                     and t in INPUT_LAYER and nid in self._on_stream:
                 sub = "+layer"          # ready, and hands its input on
+            if cached and self.app._pipeline_state is None:
+                # cached for the whole shot, or for a few frames only
+                win = window_of_path(self.cache_path(nid))
+                sub = (f"fr {win[0] + 1}\u2013{win[1]}" if win
+                       else "all frames")
         room = max(5, int((w - 14) / 7.4))
         if len(sub) > room:
             sub = sub[:max(2, room - 4)] + "\u2026" + sub[-3:]
@@ -3442,8 +3616,12 @@ class NodeGraphUI:
                 if _MODULE.get(t):
                     m.add_command(label="Edit settings",
                                   command=lambda: self.select(nid))
-                m.add_command(label="Run to Selected",
+                m.add_command(label="Run to Selected  (frames around "
+                                    "the playhead)",
                               command=lambda: self.execute(nid))
+                m.add_command(label="Run to Selected  (all frames)",
+                              command=lambda: self.execute(nid,
+                                                           all_frames=True))
                 if t != "merge":
                     m.add_command(
                         label=("Un-bypass  (D)" if n.get("bypass")
@@ -4339,6 +4517,7 @@ class NodeGraphUI:
                 self.say(f"✓ Done — {last}")
         try:
             self._cache.script = self.script
+            self._run_window = None               # a Run Chain: every frame
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
                        on_node=on_node, cache=self._cache)
         except Exception as ex:
@@ -4363,7 +4542,13 @@ class NodeGraphUI:
         self._stamp_memo = (path, time.time(), v)
         return v
 
+    _run_window = None        # the frames the run in hand is on (None: all)
+
     def _sig_now(self, nid):
+        """The fingerprint the run in hand records its results under."""
+        return self._sig_for(nid, self._run_window)
+
+    def _sig_for(self, nid, window=None):
         inp = the(self.script, "input")
         work = {}
         for n in self.script["nodes"]:
@@ -4374,35 +4559,78 @@ class NodeGraphUI:
                     pass
         return node_signature(self.script, nid, inp.get("path"), work,
                               self._stamp_now(inp.get("path")),
-                              self.shot_mode)
+                              self.shot_mode, window)
+
+    def _windows_here(self):
+        """The frame spans in the cache that hold the playhead's frame
+        (asked of the disk at most every couple of seconds)."""
+        import time
+        path = the(self.script, "input").get("path")
+        memo = self.__dict__.get("_win_memo")
+        if not (memo and memo[0] == path and time.time() - memo[1] < 2.0):
+            memo = (path, time.time(),
+                    windows_on_disk(self._cache.root, path) if path else [])
+            self._win_memo = memo
+        f = int(self._frame)
+        return [w for w in memo[2] if w[0] <= f < w[1]]
 
     def cache_path(self, nid):
-        """The folder holding this node's result, if it is cached and
-        still good -- else None."""
+        """The folder holding this node's result for the frame the
+        playhead is on, if it is cached and still good -- else None.
+        A result of the whole shot first, then one of a run on a few
+        frames that include this one."""
         import time
+        wins = [None] + self._windows_here()
         try:
-            sig = self._sig_now(nid)
+            sigs = [self._sig_for(nid, w) for w in wins]
         except Exception:
             return None
         memo = self.__dict__.setdefault("_hit_memo", {})
         m = memo.get(nid)
-        if m and m[0] == sig and time.time() - m[1] < 2.0:
+        if m and m[0] == sigs and time.time() - m[1] < 2.0:
             return m[2]
-        try:
-            p = cache_hit(self._cache, nid, sig)
-        except Exception:
-            p = None
-        memo[nid] = (sig, time.time(), p)
+        p = None
+        for sig in sigs:
+            try:
+                p = cache_hit(self._cache, nid, sig)
+            except Exception:
+                p = None
+            if p:
+                break
+        memo[nid] = (sigs, time.time(), p)
         return p
+
+    def frame_count(self):
+        """How many frames the Input holds (None: not known yet)."""
+        p = the(self.script, "input").get("path")
+        if not p:
+            return None
+        if os.path.isdir(str(p)):
+            return len(frame_files(p)) or None
+        st = self.__dict__.get("_view_state") or {}
+        return int(st.get("n") or 0) or None if st.get("path") == p else None
+
+    def _whole_clip_node(self, n):
+        """A Fix Missing Frames with markers saved for this shot: they
+        are placed on the clip's own frames, so it runs on all of it."""
+        if n["type"] != "fixframes" or not self.shot_mode:
+            return False
+        try:
+            return bool(load_ff_work(self.work_folder(n)))
+        except Exception:
+            return False
 
     def cache_good(self, nid):
         return bool(self.cache_path(nid))
 
-    def execute(self, nid=None):
+    def execute(self, nid=None, all_frames=False):
         """Run the script as far as one node and keep what it wrote:
         the nodes after it then open on that result, and a later Run
         does not do the work again. A change to the node, to anything
-        before it, or to the Input makes the cache stale."""
+        before it, or to the Input makes the cache stale.
+
+        Only the frames around the playhead are rendered (run_window)
+        -- `all_frames` for the whole shot."""
         nid = nid or self.sel
         n = node(self.script, nid) if nid else None
         if n is None or n["type"] in ("input", "output"):
@@ -4451,10 +4679,36 @@ class NodeGraphUI:
             inp = the(self.script, "input")
             have = inp.get("path") if inp.get("path") and os.path.exists(
                 str(inp.get("path"))) else None
+            window, why = None, ""
+            if not all_frames and have:
+                count = self.frame_count()
+                window, why = run_window(
+                    self.script, nid, self._frame, count, self.shot_mode,
+                    whole=self._whole_clip_node)
+                if window:
+                    # A span already rendered that holds this frame is
+                    # used again: what is cached in it is not redone.
+                    size = window[1] - window[0]
+                    self.__dict__.pop("_win_memo", None)
+                    held = [w for w in self._windows_here()
+                            if w[1] - w[0] >= size]
+                    if held:
+                        window = min(held, key=lambda w: w[1] - w[0])
+                if window:
+                    on_log(f"Run to Selected \u2014 frames {window[0] + 1}"
+                           f"\u2013{window[1]} of {count}"
+                           + (f"  ({why})" if why else "")
+                           + ".  Right-click \u2192 all frames for the "
+                             "whole shot.")
+                elif why:
+                    on_log(f"Run to Selected \u2014 every frame: {why}.")
+            self._run_window = window
+            self.__dict__.pop("_win_memo", None)
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
                        on_node=on_node, upto=nid, cache=self._cache,
                        input_override=have,
-                       shot=inp.get("shot") if have else None)
+                       shot=inp.get("shot") if have else None,
+                       frames=window)
         except Exception as ex:
             self.say(str(ex), err=True)
 

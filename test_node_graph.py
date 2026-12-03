@@ -778,6 +778,116 @@ class TestColourAtTheEnds(unittest.TestCase):
         self.assertNotEqual(ng.node_signature(s, n, "/a/plate"), sig)
 
 
+class TestRunOnAFewFrames(unittest.TestCase):
+    """Run to Selected renders the frames around the playhead; a model
+    with a floor widens the span; hand work on the clip takes all."""
+
+    def test_five_each_side_of_the_playhead(self):
+        sc, (a,) = chain("organic")
+        self.assertEqual(ng.run_window(sc, a, 20, 100)[0], (15, 26))
+
+    def test_held_inside_the_shot_at_its_ends(self):
+        sc, (a,) = chain("organic")
+        self.assertEqual(ng.run_window(sc, a, 0, 100)[0], (0, 11))
+        self.assertEqual(ng.run_window(sc, a, 99, 100)[0], (89, 100))
+
+    def test_a_short_shot_is_simply_run_whole(self):
+        sc, (a,) = chain("organic")
+        self.assertIsNone(ng.run_window(sc, a, 3, 11)[0])
+        self.assertIsNone(ng.run_window(sc, a, 3, 0)[0])
+        self.assertIsNone(ng.run_window(sc, a, 3, None)[0])
+
+    def test_a_model_with_a_floor_widens_it(self):
+        sc, (a, b) = chain("organic", "upscale")
+        ng.node(sc, b)["settings"] = {"state": {"models": {
+            "tonemap": True, "wan_vace": True}}}
+        w, why = ng.run_window(sc, b, 200, 400)
+        self.assertEqual(w[1] - w[0], 81)
+        self.assertTrue(w[0] <= 200 < w[1])
+        self.assertIn("81", why)
+        # only as far as the node that is run to
+        self.assertEqual(ng.run_window(sc, a, 200, 400)[0], (195, 206))
+        # tone map alone works on any frame
+        ng.node(sc, b)["settings"]["state"]["models"]["wan_vace"] = False
+        self.assertEqual(ng.run_window(sc, b, 200, 400)[0], (195, 206))
+
+    def test_fix_missing_frames_gets_its_neighbours(self):
+        sc, (a,) = chain("fixframes")
+        w, _why = ng.run_window(sc, a, 50, 100)
+        self.assertEqual(w[1] - w[0], ng.FIXFRAMES_MIN)
+
+    def test_hand_work_on_the_clip_takes_every_frame(self):
+        sc, (a, b) = chain("sam", "organic")
+        w, why = ng.run_window(sc, b, 50, 100)
+        self.assertIsNone(w)
+        self.assertIn("SAM", why)
+        # ... unless it is out of the chain
+        ng.node(sc, a)["bypass"] = True
+        self.assertEqual(ng.run_window(sc, b, 50, 100)[0], (45, 56))
+        sc2, (c,) = chain("fixframes")
+        self.assertIsNone(ng.run_window(sc2, c, 50, 100,
+                                        whole=lambda n: True)[0])
+
+    def test_a_few_frames_are_not_the_whole_shots_result(self):
+        sc, (a,) = chain("organic", path="/x/plate")
+        full = ng.node_signature(sc, a, "/x/plate")
+        self.assertNotEqual(full, ng.node_signature(sc, a, "/x/plate",
+                                                    window=(15, 26)))
+        self.assertNotEqual(
+            ng.node_signature(sc, a, "/x/plate", window=(15, 26)),
+            ng.node_signature(sc, a, "/x/plate", window=(16, 27)))
+        self.assertEqual(full, ng.node_signature(sc, a, "/x/plate",
+                                                 window=None))
+
+    def test_a_movie_is_converted_whole_whatever_the_frames(self):
+        tmp = tempfile.mkdtemp()
+        mov = os.path.join(tmp, "a.mov")
+        with open(mov, "wb") as fh:
+            fh.write(b"x")
+        sc, (e, a) = chain("exr", "organic", path=mov)
+        inp = ng.the(sc, "input")["id"]
+        for nid in (inp, e):
+            self.assertEqual(ng.node_signature(sc, nid, mov),
+                             ng.node_signature(sc, nid, mov, window=(15, 26)))
+        self.assertNotEqual(ng.node_signature(sc, a, mov),
+                            ng.node_signature(sc, a, mov, window=(15, 26)))
+
+    def test_the_span_is_read_back_from_a_cache_path(self):
+        self.assertEqual(ng.window_tag((15, 26)), ".f15-26")
+        self.assertEqual(ng.window_tag(None), "")
+        self.assertEqual(ng.window_of_path(
+            "/c/0a1b2c3d4e5f.f15-26/StudioToolbox/Lens_v01"), (15, 26))
+        self.assertEqual(ng.window_of_path("/c/0a1b2c3d4e5f.f15-26"), (15, 26))
+        self.assertIsNone(ng.window_of_path("/c/0a1b2c3d4e5f/input"))
+        self.assertIsNone(ng.window_of_path("/shots/a.f1-2x/plate"))
+
+    def test_the_spans_an_input_has_are_found_on_disk(self):
+        root = tempfile.mkdtemp()
+        base = ng.session_dir(root, "/x/plate")
+        for d in (base, base + ".f15-26", base + ".f40-65",
+                  ng.session_dir(root, "/y/plate") + ".f1-12"):
+            os.makedirs(d)
+        self.assertEqual(sorted(ng.windows_on_disk(root, "/x/plate")),
+                         [(15, 26), (40, 65)])
+
+    def test_the_few_frames_are_linked_with_their_colour_note(self):
+        class A:
+            ADW_CS_SIDECAR = "_adw_colorspace.json"
+        tmp = tempfile.mkdtemp()
+        src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
+        os.makedirs(src)
+        for i in range(10):
+            with open(os.path.join(src, f"p.{1001 + i}.exr"), "wb") as fh:
+                fh.write(b"x")
+        with open(os.path.join(src, A.ADW_CS_SIDECAR), "w") as fh:
+            fh.write("{}")
+        ng.link_frames(A(), src, dst, (3, 6))
+        self.assertEqual(ng.frame_files(dst),
+                         ["p.1004.exr", "p.1005.exr", "p.1006.exr"])
+        self.assertTrue(os.path.isfile(os.path.join(dst, A.ADW_CS_SIDECAR)))
+        self.assertEqual(len(ng.frame_files(src)), 10)        # untouched
+
+
 class TestBypass(unittest.TestCase):
     def test_by_hand(self):
         sc, (a,) = chain("organic")
