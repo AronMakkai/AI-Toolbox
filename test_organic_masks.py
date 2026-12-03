@@ -5734,6 +5734,59 @@ class TestAChainRunsEveryFrame(unittest.TestCase):
             self.assertIn(bar, src)
 
 
+class TestWanOnAShortShot(unittest.TestCase):
+    """A shot shorter than the model's 81 frames is filled by playing
+    it forward and back, not refused; only its own frames are kept."""
+
+    def test_a_long_enough_clip_is_sent_as_it_is(self):
+        self.assertEqual(App._vace_fill(81, 81), list(range(81)))
+        self.assertEqual(App._vace_fill(120, 81), list(range(120)))
+
+    def test_a_short_clip_goes_forward_and_back(self):
+        order = App._vace_fill(22, 81)
+        self.assertEqual(len(order), 81)
+        self.assertEqual(order[:22], list(range(22)))     # the clip, first
+        self.assertEqual(order[22:25], [20, 19, 18])      # then back
+        # never a jump: neighbours are neighbours
+        self.assertTrue(all(abs(a - b) == 1
+                            for a, b in zip(order, order[1:])))
+        self.assertTrue(all(0 <= i < 22 for i in order))
+
+    def test_one_frame_and_none(self):
+        self.assertEqual(App._vace_fill(1, 81), [0] * 81)
+        self.assertEqual(App._vace_fill(0, 81), [])
+
+    def test_the_filled_length_is_what_is_checked_and_sent(self):
+        import inspect
+        body = inspect.getsource(App._usc_ai_generate)
+        i = body.index("_order = self._vace_fill(_frames_n, self.VACE_MIN_GEN)")
+        seg = body[i:]
+        self.assertIn("self._vace_clip_problem(len(_order))", seg)
+        self.assertIn("self._vace_build_mask_clip(_sent,", seg)
+        self.assertIn("count=_frames_n)", seg)
+
+    def test_only_the_clips_own_frames_are_kept(self):
+        import tempfile
+
+        class _Stub(App):
+            def __init__(self):
+                pass
+
+            def _usc_ai_cache_key(self, folder, name, *a):
+                return os.path.join(folder, "kept_" + name)
+        gen, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for k in range(81):
+            with open(os.path.join(gen, f"{k:05d}.png"), "wb") as fh:
+                fh.write(b"x")
+        names = [f"p.{1001 + i}.exr" for i in range(40)]
+        n = _Stub()._usc_ai_store(dst, names, 5, gen, 0.96, count=22)
+        self.assertEqual(n, 22)
+        kept = sorted(os.listdir(dst))
+        self.assertEqual(kept[0], "kept_p.1006.exr")
+        self.assertEqual(kept[-1], "kept_p.1027.exr")
+        self.assertEqual(len(kept), 22)
+
+
 class TestDarkTabs(unittest.TestCase):
     """Expansion Studio's Shadows / Highlights tabs are drawn in the
     app's colours, not as a system notebook (a light box on macOS)."""
@@ -9243,12 +9296,11 @@ class TestUpscaleRangeBar(unittest.TestCase):
         self.assertIn("frame(s)", inspect.getsource(App._usc_range_changed))
 
     def test_it_warns_when_the_range_is_short_for_ai(self):
-        """Below the model's minimum the generation cannot be served,
-        and that is worth knowing before pressing Run rather than after
-        the upload."""
+        """Below the model's minimum the clip is filled up to it (and
+        billed as that), which is worth knowing before pressing Run."""
         body = self._src(App._usc_range_changed)
         self.assertIn("VACE_MIN_GEN", body)
-        self.assertIn("AI needs", body)
+        self.assertIn("AI fills it to", body)
 
     def test_paid_previews_say_so_before_generating(self):
         """With Topaz or Wan selected, Preview is not a quick look: each
