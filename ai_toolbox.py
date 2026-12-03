@@ -37165,6 +37165,14 @@ def cs_convert(a, src, dst):
                       "upscale": "_usc_frames"}[key]
             if not getattr(self, frames, None):
                 raise RuntimeError(f"{self._pipeline_label(key)} did not accept the input")
+            # A chain runs on every frame it is handed. Loading a clip
+            # sets Expansion Studio's range slider to its first 80
+            # frames (a default for working by hand), and Run renders
+            # the slider's span: a longer shot came out cut short.
+            self._pipeline_whole_range(
+                {"upstudio": "ups_range_bar", "detail": "det_range_bar",
+                 "upscale": "usc_range_bar"}[key],
+                len(getattr(self, frames)))
             run()
             if not getattr(self, flag):
                 raise RuntimeError(f"{self._pipeline_label(key)} did not start")
@@ -37175,6 +37183,9 @@ def cs_convert(a, src, dst):
             self._organic_load_folder(cur)
             if not self.organic_frames:
                 raise RuntimeError("Lens Studio did not accept the input")
+            # (Lens Studio's slider opens on the first 22 frames)
+            self._pipeline_whole_range("organic_range_bar",
+                                       len(self.organic_frames))
             self._organic_run()
             if not self._organic_running:
                 raise RuntimeError("Lens Studio did not start")
@@ -37184,6 +37195,16 @@ def cs_convert(a, src, dst):
         else:
             raise RuntimeError(f"unknown step {key}")
         return None
+
+    def _pipeline_whole_range(self, bar_name, n):
+        """Open a module's range slider over all `n` frames."""
+        bar = self.__dict__.get(bar_name)
+        try:
+            if bar is not None and n:
+                bar.set_n(n)
+                bar.set_view(0, n)
+        except Exception:
+            pass
 
     def _pipeline_exr_out(self, movie):
         out = os.path.join(os.path.dirname(movie), "EXR")

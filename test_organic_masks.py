@@ -5695,6 +5695,45 @@ class TestTemporalAnalysisUI(unittest.TestCase):
         self.assertIn("peak_frame", self._src(App._tc_goto))
 
 
+class TestAChainRunsEveryFrame(unittest.TestCase):
+    """A chain step renders all the frames it is handed, not the span
+    a module's range slider opens on (Lens 22, Expansion 80)."""
+
+    class _Bar:
+        def __init__(self):
+            self.n, self.view = 0, (0, 22)
+
+        def set_n(self, n):
+            self.n = n
+
+        def set_view(self, a, b):
+            self.view = (a, b)
+
+    class _Stub(App):
+        def __init__(self):
+            pass
+
+    def test_the_slider_is_opened_over_the_whole_clip(self):
+        app = self._Stub()
+        app.organic_range_bar = self._Bar()
+        app._pipeline_whole_range("organic_range_bar", 140)
+        self.assertEqual(app.organic_range_bar.view, (0, 140))
+        self.assertEqual(app.organic_range_bar.n, 140)
+        app._pipeline_whole_range("no_such_bar", 5)      # no slider: no error
+
+    def test_every_ranged_module_does_it_before_its_run(self):
+        import inspect
+        src = inspect.getsource(App._pipeline_launch)
+        i = src.index("self._organic_load_folder(cur)")
+        self.assertLess(src.index('_pipeline_whole_range("organic_range_bar"', i),
+                        src.index("self._organic_run()", i))
+        j = src.index("\n            accept(cur)")
+        self.assertLess(src.index("_pipeline_whole_range(", j),
+                        src.index("\n            run()", j))
+        for bar in ("ups_range_bar", "det_range_bar", "usc_range_bar"):
+            self.assertIn(bar, src)
+
+
 class TestToneMapSoftness(unittest.TestCase):
     """Expansion Studio's Tone map: Softness feathers the expanded
     area instead of letting it go bright up to a hard edge."""
