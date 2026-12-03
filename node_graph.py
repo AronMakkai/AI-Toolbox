@@ -2770,6 +2770,31 @@ class NodeGraphUI:
             new[0].pack(fill="x", pady=(0, 4), before=old[0])
         return bar
 
+    # Each module's own "Run" (render the whole clip from this tab).
+    # In the graph a node is run by Run to Selected, Run Chain or Run
+    # on shots -- a second way to render, from inside the node, wrote
+    # outside the cache and the publish. Preview buttons stay.
+    RUN_BUTTONS = ("eb", "sm_run_btn", "organic_run_btn", "ff_fix_btn",
+                   "sam_btn", "usc_run_btn", "ups_run_btn", "det_run_btn")
+
+    def _hide_run_buttons(self):
+        for name in self.RUN_BUTTONS:
+            b = getattr(self.app, name, None)
+            if b is None:
+                continue
+            try:
+                for forget in (b.pack_forget, b.grid_forget, b.place_forget):
+                    try:
+                        forget()
+                    except Exception:
+                        pass
+                # (a module that shows its button again -- after a scan,
+                # on a mode change -- finds nothing happens)
+                b.pack = b.pack_configure = b.grid = b.place = \
+                    lambda *a, **k: None
+            except Exception:
+                pass
+
     def _uniform_tabs(self):
         app = self.app
         try:
@@ -2781,6 +2806,7 @@ class NodeGraphUI:
                 self.BLOCK_TAB, lambda: self._view_tl)
         except Exception:
             self._view_rb = None
+        self._hide_run_buttons()
         # one heading over every timeline
         def walk(w):
             for c in w.winfo_children():
