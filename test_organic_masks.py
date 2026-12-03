@@ -20,6 +20,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 
@@ -5733,6 +5734,54 @@ class TestAChainRunsEveryFrame(unittest.TestCase):
                         src.index("\n            run()", j))
         for bar in ("ups_range_bar", "det_range_bar", "usc_range_bar"):
             self.assertIn(bar, src)
+
+
+class TestLoggingFromAWorker(unittest.TestCase):
+    """A line logged from a worker thread is written by the Tk loop,
+    not by the thread."""
+
+    class _W:
+        def __init__(self):
+            self.calls = []
+
+        def configure(self, **k):
+            self.calls.append(("configure", threading.current_thread().name))
+
+        def insert(self, *a):
+            self.calls.append(("insert", a[1]))
+
+        def see(self, *a):
+            pass
+
+    def _app(self):
+        handed = []
+
+        class _Stub(App):
+            def __init__(self):
+                pass
+
+            def after(self, ms, fn):
+                handed.append(fn)
+        return _Stub(), handed
+
+    def test_the_main_thread_writes_at_once(self):
+        app, handed = self._app()
+        w = self._W()
+        app.log(w, "hello")
+        self.assertEqual(handed, [])
+        self.assertTrue(any(c[0] == "insert" for c in w.calls))
+
+    def test_a_worker_hands_the_line_over(self):
+        app, handed = self._app()
+        w = self._W()
+        t = threading.Thread(target=lambda: app.log(w, "from a worker"))
+        t.start()
+        t.join()
+        self.assertEqual(w.calls, [])                 # nothing touched there
+        self.assertEqual(len(handed), 1)
+        handed[0]()                                   # the Tk loop's turn
+        self.assertTrue(any(c[0] == "insert" and "from a worker" in c[1]
+                            for c in w.calls))
 
 
 class TestWanOnAShortShot(unittest.TestCase):
