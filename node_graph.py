@@ -1312,7 +1312,8 @@ def work_stamp(folder):
 # is still cached today. A run over many shots, and a run without the
 # window, use a folder of their own and remove it when they finish.
 CACHE_DIR = os.path.expanduser("~/.ai_toolbox/cache")
-CACHE_RULES = 2          # raise when a node starts writing different values
+CACHE_RULES = 3          # raise when a node starts writing different values
+#                          (3: Lens / Expansion no longer stop at 22 / 80 frames)
 CACHE_DAYS = 7                    # an input's folder untouched this long is dropped
 
 
