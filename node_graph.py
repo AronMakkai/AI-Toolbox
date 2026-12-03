@@ -2472,6 +2472,7 @@ class NodeGraphUI:
         self._make_shot_tile()
         self._make_context_bar()
         self._make_block_tab()
+        self._uniform_tabs()
         self._make_holders()
         self._lock_inputs()
         self._hide_colour_rows()
@@ -2583,7 +2584,7 @@ class NodeGraphUI:
                                       get_frame_color=self._view_frame_colour)
         self._view_cv.bind("<Configure>", lambda _e: self._view_draw())
         self._view_state = {"path": None, "n": 0, "token": 0, "img": None}
-        self.block_log = app._logw(rf, "Script log")
+        self.block_log = app._logw(rf, "Activity Log")
         self._block_for = None
 
     # ── the Input's viewer ───────────────────────────────────────────
@@ -2597,7 +2598,7 @@ class NodeGraphUI:
                 self.block_view.pack(fill="both", expand=True,
                                      before=log_label)
                 log_frame.pack_configure(expand=False)
-                self.block_log.configure(height=6)
+                self._small_log(self.block_log)
             elif not on and self.block_view.winfo_manager():
                 self.block_view.pack_forget()
                 log_frame.pack_configure(expand=True)
@@ -2630,7 +2631,125 @@ class NodeGraphUI:
                  "upstudio": "_ups_tl_proxy", "detail": "_det_tl_proxy"}
     RANGE_BARS = {"smudge": "sm_range_bar", "organic": "organic_range_bar",
                   "fixframes": "ff_range_bar", "upscale": "usc_range_bar",
-                  "upstudio": "ups_range_bar", "detail": "det_range_bar"}
+                  "upstudio": "ups_range_bar", "detail": "det_range_bar",
+                  "exr": "exr_range_bar", "sam": "sam_range_bar"}
+
+    # ── every node looks like the next one ───────────────────────────
+    # The modules were built one at a time and each grew its own bottom
+    # strip. As nodes of one graph they get the same three things in
+    # the same place: a range slider, a numbered full-width timeline
+    # (App.UNIFORM_TABS draws them alike) under one "Frames" heading,
+    # and a small Activity Log.
+    LOG_LINES = 5
+    LOG_PX = 150                   # the log's pane, where a divider sets it
+    LOGS = {"exr": "elog", "smudge": "sm_log_txt",
+            "organic": "organic_log_txt", "fixframes": "ff_log_txt",
+            "sam": "sam_log_txt", "upscale": "usc_log",
+            "upstudio": "ups_log", "detail": "det_log"}
+    OWN_BARS = ("exr", "sam")      # sliders this class adds (and sizes)
+
+    def _add_range_bar(self, key, timeline):
+        """A range slider at the top of a timeline strip that has none.
+        `timeline()` -> the timeline it spans."""
+        app = self.app
+        host = app._tl_frames[key]
+        old = list(host.winfo_children())
+        bar = app._maya_range_bar(host, lambda: [timeline()])
+        new = [c for c in host.winfo_children() if c not in old]
+        if new and old:
+            new[0].pack_forget()
+            new[0].pack(fill="x", pady=(0, 4), before=old[0])
+        return bar
+
+    def _uniform_tabs(self):
+        app = self.app
+        try:
+            for key in self.OWN_BARS:
+                name = self.TIMELINES[key]
+                setattr(app, self.RANGE_BARS[key], self._add_range_bar(
+                    key, lambda name=name: getattr(app, name, None)))
+            self._view_rb = self._add_range_bar(
+                self.BLOCK_TAB, lambda: self._view_tl)
+        except Exception:
+            self._view_rb = None
+        # one heading over every timeline
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Label) and str(c.cget("text")) in (
+                        "Analysed frames", "Input frames", "Work frames"):
+                    c.configure(text="Frames")
+                walk(c)
+        for host in app._tl_frames.values():
+            try:
+                walk(host)
+            except Exception:
+                pass
+        # Fix Missing Frames' log has no heading
+        try:
+            box = app.ff_log_txt.master
+            tk.Label(box.master, text="Activity Log", font=self.at.FSM,
+                     bg=self.at.BG, fg=self.at.G).pack(
+                anchor="w", padx=16, pady=(6, 2), before=box)
+        except Exception:
+            pass
+        # Lens Studio's log is a fold-away called "Log"
+        try:
+            for c in app._organic_log_arrow.master.winfo_children():
+                if isinstance(c, tk.Label) and str(c.cget("text")) == "Log":
+                    c.configure(text="Activity Log")
+        except Exception:
+            pass
+
+    def _small_log(self, w):
+        """A log whose box is as tall as its scrollbar asks for, not as
+        its lines: hold the box itself to LOG_LINES."""
+        try:
+            from tkinter import font as tkfont
+            line = tkfont.Font(font=w.cget("font")).metrics("linespace")
+            w.configure(height=self.LOG_LINES)
+            box = w.master
+            box.pack_propagate(False)
+            box.configure(height=self.LOG_LINES * line + 16)
+        except Exception:
+            pass
+
+    def _uniform_log(self, module):
+        """The module's Activity Log at the one small size: LOG_LINES
+        where it has a height of its own, LOG_PX where a divider under
+        the viewer sets it."""
+        app = self.app
+        w = getattr(app, self.LOGS.get(module, ""), None)
+        if w is None:
+            return
+        try:
+            if module == "organic" and not getattr(app, "_organic_log_open",
+                                                   True):
+                app._organic_log_arrow.event_generate("<Button-1>")
+            if str(w.pack_info().get("expand")) in ("0", "False"):
+                w.configure(height=self.LOG_LINES)
+                return
+            if module == "organic":
+                self._small_log(w)
+            child, pw = w, w.master
+            while pw is not None and pw.winfo_class() not in (
+                    "Panedwindow", "TPanedwindow"):
+                child, pw = pw, pw.master
+            if pw is None or str(pw.cget("orient")) != "vertical":
+                return
+            panes = [str(p) for p in pw.panes()]
+            if str(child) not in panes or panes[-1] != str(child) \
+                    or len(panes) < 2:
+                return
+            h = pw.winfo_height()
+            if h < self.LOG_PX + 200:
+                return
+            i = len(panes) - 2
+            if pw.winfo_class() == "TPanedwindow":
+                pw.sashpos(i, h - self.LOG_PX)
+            else:
+                pw.sash_place(i, 1, h - self.LOG_PX)
+        except Exception:
+            pass
     _frame = 0
 
     # One span for every node, like the playhead: counted in the whole
@@ -2640,6 +2759,10 @@ class NodeGraphUI:
 
     def _range_picked(self, bar, v0, v1):
         """The user dragged a range slider (any module's)."""
+        if bar is self.__dict__.get("_view_rb"):
+            m = self._view_tl.frame_count()
+            self._range = None if (v0, v1) == (0, m) else (int(v0), int(v1))
+            return
         for module, name in self.RANGE_BARS.items():
             if getattr(self.app, name, None) is bar:
                 off = self._clip_offset(module)
@@ -2671,6 +2794,29 @@ class NodeGraphUI:
                 a, b = 0, m
             if rb is None:
                 return tl.set_view(a, b)
+            if module in self.OWN_BARS:
+                sized = self.__dict__.setdefault("_bar_n", {})
+                if sized.get(module) != m:
+                    rb.set_n(m)
+                    sized[module] = m
+            if tuple(rb.get_range()) != (a, b):
+                rb.set_view(a, b)
+        except Exception:
+            pass
+
+    def _apply_view_range(self):
+        """The shared span on the Input's own slider."""
+        try:
+            rb, m = self._view_rb, self._view_tl.frame_count()
+            if rb is None or not m:
+                return
+            if self.__dict__.get("_view_rb_n") != m:
+                rb.set_n(m)
+                self._view_rb_n = m
+            lo, hi = self._range or (0, m)
+            a, b = max(0, lo), min(m, hi)
+            if b - a < 1:
+                a, b = 0, m
             if tuple(rb.get_range()) != (a, b):
                 rb.set_view(a, b)
         except Exception:
@@ -2753,6 +2899,7 @@ class NodeGraphUI:
             self._view_idx = 0
             self._view_tl.set_frames([])
             self._view_draw()
+        self._apply_view_range()
         if not p or not os.path.exists(p):
             self._view_info.configure(
                 text="Nothing to show: no input is loaded." if not p else
@@ -2812,10 +2959,7 @@ class NodeGraphUI:
             if fresh:
                 self._view_tl.set_frames(
                     st["names"] or [f"frame {i + 1}" for i in range(st["n"])])
-                try:                         # the whole shot in view
-                    self._view_tl.set_view(0, st["n"])
-                except Exception:
-                    pass
+                self._apply_view_range()     # the shared span on it
             # the frame the user is on, wherever they were last
             self._view_idx = min(max(0, int(self._frame)), st["n"] - 1)
             self._view_tl.select(self._view_idx)
@@ -4040,6 +4184,8 @@ class NodeGraphUI:
             self.app.show(module)
             self._preview(n, module)
             self._follow_frame(module)
+            self._uniform_log(module)
+            self.app.after(300, lambda m=module: self._uniform_log(m))
             if n["type"] in SHOT_SPECIFIC and not again:
                 self._ff_edited = False
                 self._load_work(n)
@@ -6494,7 +6640,7 @@ class NodeGraphUI:
                 for line in self.log_lines[-nlines:]:
                     self._block_log_add(line)
                 try:
-                    self.block_log.configure(height=6)
+                    self.block_log.configure(height=self.LOG_LINES)
                 except Exception:
                     pass
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
