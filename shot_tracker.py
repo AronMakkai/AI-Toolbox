@@ -39,8 +39,13 @@ DEFAULTS = {
     "map_to": "",                 # ... and what it is on this machine
     # {context} is the show, down to whatever level is chosen:
     # SHOW, SHOW/SEQ, SHOW/SEQ/BEAT or SHOW/SEQ/BEAT/SHOT.
+    # {shot_path} is SHOW/SEQ/SHOT for a shot (no beat folder) and the
+    # context for any other level; {task_l} is the task in lower case.
+    #   MOMR/Go-Kart/SH0120/expansion/v001/SH0120_expansion_v001.0951.exr
     "output_template":
-        "{storage}/{context}/{task}/studio_toolbox/v{version:03d}",
+        "{storage}/{shot_path}/{task_l}/v{version:03d}",
+    "output_name":                # a shot's files, and its publish's name
+        "{shot}_{task_l}_v{version:03d}",
     "work_template":
         "{storage}/{context}/studio_toolbox/work",
     "plate_template":             # FolderBackend: where a task's publishes are
@@ -55,6 +60,9 @@ DEFAULTS = {
     "sg_password": "",
     "sg_project": "",             # default project name
     "sg_publish_type": "",        # only publishes of this type (blank = any)
+    "sg_output_type": "Expansion EXR",   # the publish type of a result
+    "sg_latest_field":            # the Shot field that points at its newest result
+        "sg_latest_expansion",
     "cache_dir": "",              # where the nodes' in-between results are kept
     "sg_workfile_type":           # the publish type a saved script is registered as
         "Expansion Workfile",
@@ -68,8 +76,9 @@ DEFAULTS = {
 # The templates of before there were levels: a settings file that still
 # holds one of these has not set a template, it only wrote the default.
 OLD_DEFAULTS = {
-    "output_template":
+    "output_template": (
         "{storage}/{project}/{sequence}/{shot}/{task}/studio_toolbox/v{version:03d}",
+        "{storage}/{context}/{task}/studio_toolbox/v{version:03d}"),
     "work_template": "{storage}/{project}/{sequence}/{shot}/studio_toolbox/work",
     "plate_template": "{storage}/{project}/{sequence}/{shot}/{task}",
 }
@@ -202,13 +211,20 @@ def _read_local(path=None):
         return {}
 
 
+def is_old_default(k, v):
+    """Is this value only a built-in default of an earlier version,
+    written out by a save? (Then it is no one's choice.)"""
+    old = OLD_DEFAULTS.get(k)
+    return v == old or (isinstance(old, tuple) and v in old)
+
+
 def _local_counts(k, v, site, show):
     """Does this value in the user's own file override what is shared?
     Blank does not, and neither does a value that is only the built-in
     default written out by an earlier save."""
     if v in ("", None):
         return not (k in site or k in show or DEFAULTS.get(k))
-    if OLD_DEFAULTS.get(k) == v:
+    if is_old_default(k, v):
         return False
     if k in show and v == DEFAULTS.get(k):
         return False
@@ -222,11 +238,15 @@ def load_config(path=None, site=None, project=None, show=None):
     site = load_site() if site is None else site
     local = _read_local(path)
     cfg = dict(DEFAULTS)
+    site = {k: v for k, v in site.items() if not is_old_default(k, v)}
     cfg.update(site)
     if show is None:
         first = dict(cfg)
         first.update({k: v for k, v in local.items() if v not in ("", None)})
         show = load_show(first, project)
+    # (a show's file exported by an earlier version carries that
+    # version's built-in templates: they are not the show's choice)
+    show = {k: v for k, v in show.items() if not is_old_default(k, v)}
     cfg.update(show)
     cfg.update({k: v for k, v in local.items()
                 if _local_counts(k, v, site, show)})
@@ -368,7 +388,11 @@ def fill(template, cfg, ctx, **extra):
             "beat": _safe(ctx.get("beat")),
             "shot": _safe(ctx.get("shot")),
             "context": "/".join(context_parts(ctx)),
+            "shot_path": "/".join(
+                [_safe(ctx.get(k)) for k in ("project", "sequence", "shot")
+                 if ctx.get(k)] if ctx.get("shot") else context_parts(ctx)),
             "task": _safe(ctx.get("task")) or "main",
+            "task_l": (_safe(ctx.get("task")) or "main").lower(),
             "version": 1}
     vals.update(extra)
     out = str(template).format(**vals)
@@ -399,6 +423,42 @@ def output_dir(cfg, ctx):
     while os.path.exists(fill(tpl, cfg, ctx, version=v)):
         v += 1
     return fill(tpl, cfg, ctx, version=v)
+
+
+def output_name(cfg, ctx, version):
+    """What a shot's result is called -- its files (<name>.0951.exr)
+    and its publish: SH0120_expansion_v001. None when this is not a
+    shot (the Output node's own name is used)."""
+    if not ctx or not ctx.get("shot"):
+        return None
+    tpl = str(cfg.get("output_name") or "").strip()
+    if not tpl:
+        return None
+    try:
+        return os.path.basename(fill(tpl, cfg, out_context(cfg, ctx),
+                                     version=int(version)))
+    except Exception:
+        return None
+
+
+def frames_pattern(folder):
+    """(pattern, first, last, count) of a frame folder:
+    .../SH0120_expansion_v001.%04d.exr, 951, 1127, 177."""
+    frames = sorted(f for f in os.listdir(folder)
+                    if os.path.splitext(f)[1].lower() in FRAME_EXTS)
+    if not frames:
+        return os.path.join(folder, "%04d.exr"), None, None, 0
+    nums = []
+    for f in frames:
+        m = re.search(r"(\d+)(\.[^.]+)$", f)
+        if m:
+            nums.append(int(m.group(1)))
+    m = re.search(r"^(.*?)(\d+)(\.[^.]+)$", frames[0])
+    if not m:
+        return os.path.join(folder, frames[0]), None, None, len(frames)
+    pat = f"{m.group(1)}%0{len(m.group(2))}d{m.group(3)}"
+    return (os.path.join(folder, pat), min(nums) if nums else None,
+            max(nums) if nums else None, len(frames))
 
 
 def output_version(path):
@@ -910,7 +970,8 @@ class ShotgunBackend:
                 "task": self._text(r.get("task")),
                 "version": r.get("version_number"),
                 "path": readable_input(raw) if raw else "",
-                "raw_path": raw or "", "id": r["id"]}
+                "raw_path": raw or "", "id": r["id"],
+                "entity": "PublishedFile"}
 
     def versions(self, ctx, limit=10):
         """The shot's Versions that have media on disk (frames or a
@@ -935,7 +996,7 @@ class ShotgunBackend:
             out.append({"name": r.get("code") or "", "type": "Version",
                         "task": self._text(r.get("sg_task")), "version": None,
                         "path": readable_input(raw), "raw_path": raw,
-                        "id": r["id"]})
+                        "id": r["id"], "entity": "Version"})
         return out[:limit]
 
     def publishes(self, ctx, limit=60):
@@ -1019,7 +1080,8 @@ class ShotgunBackend:
             if p:
                 out.append({"path": p, "version": r.get("version_number"),
                             "name": r.get("name") or r.get("code") or "",
-                            "notes": r.get("description") or ""})
+                            "notes": r.get("description") or "",
+                            "id": r.get("id"), "entity": "PublishedFile"})
         return out
 
     def publish_workfile(self, ctx, path, name, description=""):
@@ -1072,9 +1134,19 @@ class ShotgunBackend:
         return {"version": version, "path": copy, "publish_id": pub["id"],
                 "code": code, "type": kind}
 
-    def publish(self, ctx, folder, name, version, description=""):
+    def publish(self, ctx, folder, name, version, description="",
+                code=None, upstream=()):
         """Register a finished output: a Version for review and a
-        Published File other tools can pick up. Returns their ids."""
+        Published File other tools can pick up.
+
+        `code`: what both are called (SH0120_expansion_v001; default
+        <shot>_<name>_v###). `upstream`: the Published Files it was made
+        from -- [{"id", "entity"}], the work file and what the Input
+        read. The Version carries the frame range found in the folder;
+        the Published File is of Setup's output type; the task is set
+        to In Progress when it has not been started; the shot's "latest"
+        field is pointed at the result. Returns the ids, and `notes`:
+        what was done and what the site refused, for the log."""
         if not ctx.get("shot"):
             return None                   # only a shot's output is registered
         ctx = out_context(self.cfg, ctx)  # under the output task
@@ -1084,46 +1156,139 @@ class ShotgunBackend:
         except TrackerError:
             task = None                   # published on the shot, unlinked
         proj = {"type": "Project", "id": ctx["project_id"]}
-        code = f"{ctx['shot']}_{name}_v{int(version):03d}"
-        frames = sorted(f for f in os.listdir(folder)
-                        if os.path.splitext(f)[1].lower() in FRAME_EXTS)
-        ext = os.path.splitext(frames[0])[1] if frames else ".exr"
-        pattern = os.path.join(folder, f"{name}.%04d{ext}")
+        code = code or f"{ctx['shot']}_{name}_v{int(version):03d}"
+        pattern, first, last, count = frames_pattern(folder)
+        notes = []
+        data = {"project": proj, "code": code, "entity": shot,
+                "sg_path_to_frames": pattern, "description": description}
+        if task:
+            data["sg_task"] = task
+        frange = {}
+        if first is not None:
+            frange = {"sg_first_frame": first, "sg_last_frame": last,
+                      "frame_count": count, "frame_range": f"{first}-{last}"}
         try:
-            data = {"project": proj, "code": code, "entity": shot,
-                    "sg_path_to_frames": pattern, "description": description}
-            if task:
-                data["sg_task"] = task
-            ver = self.sg.create("Version", data)
+            try:
+                ver = self.sg.create("Version", dict(data, **frange))
+                if frange:
+                    notes.append(f"frames {first}\u2013{last} on the Version")
+            except Exception as ex:
+                if not frange:
+                    raise
+                ver = self.sg.create("Version", data)
+                notes.append("\u2716 the frame range was not taken by the "
+                             f"Version ({ex})")
         except Exception as ex:
             raise TrackerError(f"ShotGrid publish failed: {ex}")
         out = {"version_id": ver["id"], "publish_id": None, "code": code,
-               "task": ctx.get("task") if task else None, "warning": ""}
-        pdata = {"project": proj, "code": code, "name": name,
+               "task": ctx.get("task") if task else None, "warning": "",
+               "notes": notes, "first": first, "last": last}
+        pname = re.sub(r"_v\d+$", "", code)
+        pdata = {"project": proj, "code": code, "name": pname,
                  "entity": shot, "version_number": int(version),
                  "path": {"local_path": pattern},
                  "description": description,
                  "version": {"type": "Version", "id": ver["id"]}}
         if task:
             pdata["task"] = task
-        try:
-            out["publish_id"] = self.sg.create("PublishedFile", pdata)["id"]
-        except Exception as first:
-            # ShotGrid takes a local path only under one of the site's
-            # Local File Storages. Outside them the path is stored as a
-            # link instead, so the publish is still there to be found.
+        kind = str(self.cfg.get("sg_output_type") or "").strip()
+        if kind:
             try:
-                pdata["path"] = {"url": "file://" + pattern,
-                                 "name": os.path.basename(pattern)}
-                out["publish_id"] = self.sg.create("PublishedFile", pdata)["id"]
+                pdata["published_file_type"] = self._publish_type(kind)
+                out["type"] = kind
+            except Exception as ex:
+                notes.append(f"\u2716 no publish type: {ex}")
+        ups = [{"type": "PublishedFile", "id": u["id"]} for u in upstream
+               if u and u.get("id")
+               and u.get("entity", "PublishedFile") == "PublishedFile"]
+
+        def make(extra):
+            try:
+                return self.sg.create("PublishedFile", dict(pdata, **extra))
+            except Exception as first_ex:
+                # ShotGrid takes a local path only under one of the
+                # site's Local File Storages. Outside them the path is
+                # stored as a link instead, so the publish is still
+                # there to be found.
+                linked = dict(pdata, **extra)
+                linked["path"] = {"url": "file://" + pattern,
+                                  "name": os.path.basename(pattern)}
+                made = self.sg.create("PublishedFile", linked)
                 out["warning"] = (
                     "the path is stored as a link: ShotGrid has no Local "
-                    f"File Storage covering {folder} ({first})")
+                    f"File Storage covering {folder} ({first_ex})")
+                return made
+        try:
+            try:
+                pub = make({"upstream_published_files": ups} if ups else {})
+                if ups:
+                    notes.append(f"linked to {len(ups)} upstream publish(es)")
             except Exception as ex:
-                out["warning"] = (
-                    "the Version was made but the Published File was "
-                    f"refused: {ex}")
+                if not ups:
+                    raise
+                pub = make({})
+                notes.append(f"\u2716 not linked to what it was made from ({ex})")
+            out["publish_id"] = pub["id"]
+        except Exception as ex:
+            out["warning"] = ("the Version was made but the Published File "
+                              f"was refused: {ex}")
+        if task:
+            said = self._start_task(task)
+            if said:
+                notes.append(said)
+        said = self._set_latest(shot, out, code)
+        if said:
+            notes.append(said)
         return out
+
+    NOT_STARTED = ("wtg", "rdy", "", None)
+
+    def _start_task(self, task):
+        """A task that has not been started is In Progress once
+        something is published under it. Returns a sentence, or ""."""
+        try:
+            rows = self._find("Task", [["id", "is", task["id"]]],
+                              ["sg_status_list"])
+            if rows and rows[0].get("sg_status_list") in self.NOT_STARTED:
+                self.sg.update("Task", task["id"], {"sg_status_list": "ip"})
+                return "the task is now In Progress"
+        except Exception as ex:
+            return f"\u2716 the task's status was not changed ({ex})"
+        return ""
+
+    def _set_latest(self, shot, out, code):
+        """Point the shot's "latest" field (Setup: sg_latest_field) at
+        this result: the Published File or the Version where the field
+        links to one, else its name. Returns a sentence, or ""."""
+        field = str(self.cfg.get("sg_latest_field") or "").strip()
+        if not field:
+            return ""
+        pub = {"type": "PublishedFile", "id": out["publish_id"]} \
+            if out.get("publish_id") else None
+        ver = {"type": "Version", "id": out["version_id"]}
+        tries = [v for v in (pub, ver, code) if v]
+        try:                              # what the field holds, if it says
+            sch = self.sg.schema_field_read("Shot", field)[field]
+            kind = (sch.get("data_type") or {}).get("value")
+            valid = ((sch.get("properties") or {}).get("valid_types") or {}
+                     ).get("value") or []
+            if kind in ("text", "url"):
+                tries = [code]
+            elif kind in ("entity", "multi_entity"):
+                tries = [v for v in (pub, ver)
+                         if v and (not valid or v["type"] in valid)]
+                if kind == "multi_entity":
+                    tries = [[v] for v in tries]
+        except Exception:
+            pass
+        err = "nothing fits it"
+        for v in tries:
+            try:
+                self.sg.update("Shot", shot["id"], {field: v})
+                return f"the shot's {field} is this result"
+            except Exception as ex:
+                err = str(ex)
+        return f"\u2716 the shot's {field} was not set ({err})"
 
 
 def cut_span(info, count):

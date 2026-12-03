@@ -710,8 +710,29 @@ def make_preview_movie(app, folder, dst, fps=24.0, key=None, log=None,
     raise RuntimeError("ffmpeg could not write the movie: " + last.strip())
 
 
+def input_numbers(root_input, info=None):
+    """The frame numbers of what a run read, for its result to carry:
+    a frame folder's own (951, 952 ...); for a movie, ShotGrid's head
+    in (or cut in) as the first -- `info`: shot_info(). None when
+    neither says."""
+    p = str(root_input or "")
+    if os.path.isdir(p):
+        names = frame_files(p)
+        nums = [frame_number(f, i) for i, f in enumerate(names)]
+        if nums and len(set(nums)) == len(nums):
+            return nums
+        return None
+    for k in ("sg_head_in", "sg_cut_in"):
+        try:
+            return [int((info or {}).get(k))]
+        except Exception:
+            pass
+    return None
+
+
 def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
-                   move=True, log=None, convert=None, half=None):
+                   move=True, log=None, convert=None, half=None,
+                   numbers=None):
     """The last node's frames into `out_dir` as <name>.####.<ext>.
     `layers`: [(layer name, folder)] -- each folder's frames are added
     to the matching final EXR as <layer>.R/G/B, every channel the final
@@ -720,7 +741,10 @@ def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
     Whatever else sits in the final folder (the colourspace note, a
     Rec.709 preview movie) comes along. `convert`: (from key, to key)
     -- the frames leave the working space for the delivery space on
-    the way out (EXR only; `half` as recolour_frame). Returns out_dir."""
+    the way out (EXR only; `half` as recolour_frame). `numbers`: the
+    frame numbers to write (one per frame, or just the first one) --
+    the modules count their own output from 1, the result is numbered
+    like what was read. Returns out_dir."""
     import shutil
     say = log or (lambda m: None)
     frames = frame_files(final_dir)
@@ -741,7 +765,13 @@ def collect_output(app, final_dir, out_dir, name=OUT_NAME, layers=(),
     for i, f in enumerate(frames):
         src = os.path.join(final_dir, f)
         ext = os.path.splitext(f)[1].lower()
-        dst = os.path.join(out_dir, f"{name}.{frame_number(f, i):04d}{ext}")
+        if numbers and len(numbers) == len(frames):
+            num = int(numbers[i])
+        elif numbers:
+            num = int(numbers[0]) + i
+        else:
+            num = frame_number(f, i)
+        dst = os.path.join(out_dir, f"{name}.{num:04d}{ext}")
         cur = src
         if ext == ".exr":
             for lname, folder, lf in usable:
@@ -1732,12 +1762,17 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     # (the show's own shared settings, when the shot names its show)
     cfg = cfg or shot_tracker.load_config(project=(shot or {}).get("project"))
     own = inp is not None and shot is inp.get("shot")
+    # what the Input read, when it was a publish (a result is linked to it)
+    read_pub = (inp or {}).get("publish") or None
+    if not (read_pub or {}).get("id"):
+        read_pub = None
     if shot and not input_override and not (own and inp.get("manual")
                                             and inp.get("path")):
         # The shot's latest publish, looked up now -- not whatever was
         # latest when the shot was picked. A file chosen by hand for
         # the script's own shot stands.
         input_override, _pub = shot_tracker.resolve_input(cfg, shot)
+        read_pub = _pub
     probs = check(script, input_override, upto=upto)
     if probs:
         raise ValueError(" ".join(probs))
@@ -1747,6 +1782,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         queue = [i for i in queue if is_upstream(script, i, upto)]
     st = dict(queue=queue, upto=upto, cache=cache, outputs={}, on_log=on_log, on_done=on_done,
               shot_mode=bool(getattr(app, "_ng_shot_mode", True)),
+              in_publish=read_pub,
               frames=tuple(frames) if frames else None,
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
@@ -1892,6 +1928,14 @@ def _start_output(app, st, n, cur):
     if not out_dir and shot and cfg.get("storage"):
         out_dir = shot_tracker.output_dir(cfg, shot)     # the shot's own folder
     out_dir = out_dir or default_output_dir(st.get("root_input") or cur, name)
+    # A shot's result is called by the show's pattern, not by the
+    # node: SH0120_expansion_v001.0951.exr -- and so is its publish.
+    code = None
+    if shot and cfg.get("storage") and not st.get("out_override") \
+            and not n.get("path"):
+        code = shot_tracker.output_name(
+            cfg, shot, shot_tracker.output_version(out_dir))
+        name = code or name
     if os.path.isfile(cur):
         raise RuntimeError("a movie arrived \u2014 an Output collects frames; "
                            "put a module before it")
@@ -1923,10 +1967,27 @@ def _start_output(app, st, n, cur):
 
     def work():
         try:
+            # numbered like what was read (the Generation), not from 1
+            numbers = None
+            if code:
+                info = {}
+                if not os.path.isdir(str(st.get("root_input") or "")) \
+                        and shot_tracker.uses_shotgrid(cfg):
+                    try:
+                        info = shot_tracker.backend(cfg).shot_info(shot)
+                    except Exception:
+                        info = {}
+                numbers = input_numbers(st.get("root_input"), info)
+                if numbers and len(numbers) > 1 \
+                        and len(numbers) != len(frame_files(cur)):
+                    tlog(f"  \u2716 {len(frame_files(cur))} frame(s) came out "
+                         f"of {len(numbers)} read: numbered from "
+                         f"{numbers[0]} on")
             box["out"] = collect_output(app, cur, out_dir, name, layers,
                                         move=not shared,
                                         log=tlog,
-                                        convert=convert, half=half)
+                                        convert=convert, half=half,
+                                        numbers=numbers)
         except Exception as ex:
             st["out_err"] = str(ex)
             return
@@ -1948,10 +2009,13 @@ def _start_output(app, st, n, cur):
                               "Setup.")
         else:
             try:
+                # made from: the work file, and what the Input read
+                ups = [script.get("workfile"), st.get("in_publish")]
                 r = shot_tracker.backend(cfg).publish(
                     shot, out_dir, name, shot_tracker.output_version(out_dir),
                     description="Studio Toolbox script "
-                                + str(script.get("name") or ""))
+                                + str(script.get("name") or ""),
+                    code=code, upstream=[u for u in ups if u])
                 if r:
                     st["published"] = r
                     kinds = "a Version and a Published File" \
@@ -1962,6 +2026,8 @@ def _start_output(app, st, n, cur):
                            else " \u2014 on the shot, no task to link it to"))
                     if r.get("warning"):
                         tlog("  \u2716 ShotGrid: " + r["warning"])
+                    for note in r.get("notes") or ():
+                        tlog("    " + note)
                     _preview_movie(app, st, cfg, out_dir, r, tlog)
                 else:
                     tlog("  \u2716 NOT published to ShotGrid: "
@@ -4560,6 +4626,10 @@ class NodeGraphUI:
                     f"in  {os.path.dirname(p)}\n\n"
                     f"But it was NOT published to ShotGrid:\n{err}", err=True)
             if res:
+                if res.get("publish_id"):    # results are linked to it
+                    self.script["workfile"] = {
+                        "id": res["publish_id"], "entity": "PublishedFile",
+                        "version": res.get("version")}
                 task = (ctx.get("shot") and self.cfg().get("out_task")) or ""
                 self.confirm(
                     "Workfile published",
@@ -4604,6 +4674,10 @@ class NodeGraphUI:
                 return self._load_and_tell(start=folder)
             if not self.load(res["path"], keep_context=(ctx, preview)):
                 return
+            if res.get("id"):            # results are linked to it
+                self.script["workfile"] = {
+                    "id": res["id"], "entity": "PublishedFile",
+                    "version": res.get("version")}
             v = f" v{int(res['version']):03d}" if res.get("version") else ""
             note = " ".join(str(res.get("notes") or "").split())
             note = note.replace("Studio Toolbox script", "").strip(" \u2014")
@@ -5281,6 +5355,17 @@ class NodeGraphUI:
         ("Task to read", "task",
          "The task whose newest publish the Input reads at the chosen "
          "level.  Normally: Generation", True),
+        ("Result publish type", "sg_output_type",
+         "The ShotGrid publish type a shot's result is registered as.  "
+         "Normally: Expansion EXR", True),
+        ("Shot \u201clatest\u201d field", "sg_latest_field",
+         "The Shot field pointed at its newest result (its code name in "
+         "ShotGrid).  Normally: sg_latest_expansion.  Empty = leave the "
+         "shot alone", True),
+        ("Result name", "output_name",
+         "What a shot's files and publish are called.  Normally: "
+         "{shot}_{task_l}_v{version:03d}  \u2192  SH0120_expansion_v001",
+         True),
         ("Preview movie fps", "preview_fps",
          "Frame rate of the .mov made of each published result for "
          "review in ShotGrid.  Normally: 24", True),
@@ -5873,7 +5958,9 @@ class NodeGraphUI:
             path, pub = res
             inp.pop("manual", None)
             inp["publish"] = {"name": pub.get("name"),
-                              "version": pub.get("version")}
+                              "version": pub.get("version"),
+                              "id": pub.get("id"),
+                              "entity": pub.get("entity")}
             self.set_input(path, keep_shot=True)
             self.say(f"{where}{looking} \u2014 reading "
                      f"{os.path.basename(path)}."
@@ -6629,7 +6716,9 @@ class NodeGraphUI:
             inp["shot"] = dict(ctx)
             inp.pop("manual", None)
             inp["publish"] = {"name": pub.get("name"),
-                              "version": pub.get("version")}
+                              "version": pub.get("version"),
+                              "id": pub.get("id"),
+                              "entity": pub.get("entity")}
             self.set_input(path, keep_shot=True)
             self._work_sig = {}
             self._ctx_sync()                 # (a shot becomes the preview shot)

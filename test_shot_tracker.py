@@ -31,6 +31,10 @@ def storage(shots=("sh010", "sh020"), versions=(1,)):
     return root
 
 
+def first_frame(folder):
+    return os.path.join(folder, ng.frame_files(folder)[0])
+
+
 class FakeSG:
     """shotgun_api3.Shotgun, as far as ShotgunBackend uses it."""
     def __init__(self, root):
@@ -95,9 +99,9 @@ class TestConfigAndTemplates(unittest.TestCase):
         ctx = stk.shot_context("SHOWA", "sq01", "sh010", "comp")
         out = stk.output_dir(cfg, ctx)
         # read from one task (comp), written under the output task
-        self.assertEqual(out, os.path.join(root, "SHOWA/sq01/sh010/Expansion/studio_toolbox/v001"))
+        self.assertEqual(out, os.path.join(root, "SHOWA/sq01/sh010/expansion/v001"))
         self.assertEqual(stk.output_dir(dict(cfg, out_task=""), ctx),
-                         os.path.join(root, "SHOWA/sq01/sh010/comp/studio_toolbox/v001"))
+                         os.path.join(root, "SHOWA/sq01/sh010/comp/v001"))
         self.assertEqual(stk.out_context(cfg, dict(ctx, task_id=7)),
                          dict(ctx, task="Expansion"))
         os.makedirs(out)
@@ -204,7 +208,10 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertEqual(r["code"], "sh010_StudioToolbox_v003")
         # Published under the Expansion task -- made on the shot, as it
         # was not there -- whatever task the shot was read from.
-        task, ver, pub = sg.created
+        task, ver, kind, pub = sg.created
+        self.assertEqual((kind["type"], kind["code"]),
+                         ("PublishedFileType", "Expansion EXR"))
+        self.assertEqual(pub["published_file_type"]["id"], kind["id"])
         self.assertEqual((task["type"], task["content"], task["entity"]),
                          ("Task", "Expansion", {"type": "Shot", "id": 101}))
         self.assertEqual((ver["type"], pub["type"]), ("Version", "PublishedFile"))
@@ -309,6 +316,134 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertIsNone(stk.cut_span(info, 0))
         self.assertIsNone(stk.cut_span(                # the head is not known
             {"sg_cut_in": 1001, "sg_cut_out": 1048}, 64))
+
+    # ── the publish, as the show asks for it ─────────────────────────
+    def _frames(self, root, first=951, n=5, base="SH0120_expansion_v001"):
+        out = os.path.join(root, "SHOWA", "sq01", "sh010", "expansion", "v001")
+        os.makedirs(out)
+        for i in range(n):
+            open(os.path.join(out, f"{base}.{first + i:04d}.exr"), "w").close()
+        return out
+
+    def test_a_shots_result_is_named_and_placed_by_the_shows_pattern(self):
+        cfg = dict(stk.DEFAULTS, storage="/st")
+        ctx = stk.shot_context("MOMR", "Go-Kart", "SH0120", "Generation",
+                               beat="Ending")
+        self.assertEqual(stk.output_dir(cfg, ctx),
+                         "/st/MOMR/Go-Kart/SH0120/expansion/v001")   # no beat
+        self.assertEqual(stk.output_name(cfg, ctx, 1), "SH0120_expansion_v001")
+        self.assertEqual(stk.output_name(cfg, ctx, 12), "SH0120_expansion_v012")
+        # a beat or a sequence has no shot to be named after
+        self.assertIsNone(stk.output_name(
+            cfg, stk.shot_context("MOMR", "Go-Kart", None, "Generation"), 1))
+        self.assertEqual(
+            stk.output_dir(cfg, stk.shot_context("MOMR", "Go-Kart", None,
+                                                 "Generation", beat="Ending")),
+            "/st/MOMR/Go-Kart/Ending/expansion/v001")
+
+    def test_the_frame_range_is_read_from_the_folder(self):
+        root = storage()
+        out = self._frames(root, 951, 177)
+        pat, first, last, count = stk.frames_pattern(out)
+        self.assertTrue(pat.endswith("v001/SH0120_expansion_v001.%04d.exr"))
+        self.assertEqual((first, last, count), (951, 1127, 177))
+
+    def test_the_version_carries_the_range_and_the_publish_its_type(self):
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        sg.updates = []
+        sg.update = lambda e, i, d: sg.updates.append((e, i, d))
+        out = self._frames(root, 951, 5)
+        r = be.publish(stk.shot_context("SHOWA", "sq01", "sh010", "Generation"),
+                       out, "ignored", 1, code="sh010_expansion_v001",
+                       upstream=[{"id": 77, "entity": "PublishedFile"},
+                                 {"id": 55, "entity": "PublishedFile"},
+                                 {"id": 9, "entity": "Version"}, None])
+        ver = [c for c in sg.created if c["type"] == "Version"][0]
+        pub = [c for c in sg.created if c["type"] == "PublishedFile"][0]
+        self.assertEqual(ver["code"], "sh010_expansion_v001")
+        self.assertEqual((ver["sg_first_frame"], ver["sg_last_frame"],
+                          ver["frame_count"], ver["frame_range"]),
+                         (951, 955, 5, "951-955"))
+        self.assertTrue(ver["sg_path_to_frames"].endswith(
+            "sh010_expansion_v001.%04d.exr") or ver["sg_path_to_frames"].endswith(
+            "SH0120_expansion_v001.%04d.exr"))
+        self.assertEqual(pub["code"], "sh010_expansion_v001")
+        self.assertEqual(pub["name"], "sh010_expansion")
+        # linked to the work file and the Generation (a Version is not
+        # a Published File: it cannot be an upstream publish)
+        self.assertEqual(pub["upstream_published_files"],
+                         [{"type": "PublishedFile", "id": 77},
+                          {"type": "PublishedFile", "id": 55}])
+        self.assertEqual((r["first"], r["last"]), (951, 955))
+        # the shot's "latest" field points at it
+        self.assertIn(("Shot", 101, {"sg_latest_expansion":
+                                     {"type": "PublishedFile",
+                                      "id": r["publish_id"]}}), sg.updates)
+        self.assertTrue(any("sg_latest_expansion" in n for n in r["notes"]))
+
+    def test_a_task_not_yet_started_goes_in_progress(self):
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        sg.updates = []
+        sg.update = lambda e, i, d: sg.updates.append((e, i, d))
+        find = sg.find
+        status = {"v": "wtg"}
+
+        def with_status(entity, filters, fields, order=None, limit=0):
+            if entity == "Task" and "sg_status_list" in fields:
+                return [{"type": "Task", "id": filters[0][2],
+                         "sg_status_list": status["v"]}]
+            return find(entity, filters, fields, order=order, limit=limit)
+        sg.find = with_status
+        ctx = stk.shot_context("SHOWA", "sq01", "sh010", "Generation")
+        r = be.publish(ctx, self._frames(root), "x", 1)
+        self.assertTrue(any(e == "Task" and d == {"sg_status_list": "ip"}
+                            for e, _i, d in sg.updates))
+        self.assertIn("the task is now In Progress", r["notes"])
+        # one that is already under way (or approved) is left as it is
+        sg.updates.clear()
+        status["v"] = "apr"
+        be.publish(dict(ctx), self._out(root), "x", 2)
+        self.assertFalse(any(e == "Task" for e, _i, d in sg.updates))
+
+    def test_what_the_site_refuses_is_noted_not_fatal(self):
+        """No frame-range fields, no upstream field, no "latest" field,
+        no update call: the Version and the Published File are still
+        made, and the notes say what was left out."""
+        root = storage()
+        be, sg, _cfg = self._be(root)
+        plain = sg.create
+
+        def strict(entity, data):
+            if entity == "Version" and "sg_first_frame" in data:
+                raise RuntimeError("no field sg_first_frame")
+            if entity == "PublishedFile" and "upstream_published_files" in data:
+                raise RuntimeError("no field upstream_published_files")
+            return plain(entity, data)
+        sg.create = strict
+        r = be.publish(stk.shot_context("SHOWA", "sq01", "sh010", "Generation"),
+                       self._frames(root), "x", 1,
+                       upstream=[{"id": 77, "entity": "PublishedFile"}])
+        self.assertTrue(r["version_id"] and r["publish_id"])
+        notes = " | ".join(r["notes"])
+        self.assertIn("frame range was not taken", notes)
+        self.assertIn("not linked", notes)
+        self.assertIn("was not", notes)                # task / latest field
+
+    def test_an_earlier_versions_templates_in_a_shared_file_do_not_stick(self):
+        old = stk.OLD_DEFAULTS["output_template"]
+        self.assertIsInstance(old, tuple)
+        for tpl in old:
+            self.assertTrue(stk.is_old_default("output_template", tpl))
+            cfg = stk.load_config(os.path.join(tempfile.mkdtemp(), "none.json"),
+                                  site={}, show={"output_template": tpl})
+            self.assertEqual(cfg["output_template"],
+                             stk.DEFAULTS["output_template"])
+        mine = "{storage}/{project}/out/v{version:03d}"
+        cfg = stk.load_config(os.path.join(tempfile.mkdtemp(), "none.json"),
+                              site={}, show={"output_template": mine})
+        self.assertEqual(cfg["output_template"], mine)
 
     def test_a_missing_library_is_explained(self):
         be = stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x",
@@ -457,7 +592,7 @@ class TestShotsThroughAScript(unittest.TestCase):
             self.assertEqual(app.launched[0][1],
                              os.path.join(root, "SHOWA/sq01", sh, "plate/v002"))
             self.assertEqual(out["n2"], os.path.join(
-                root, "SHOWA/sq01", sh, "Expansion/studio_toolbox/v001"))
+                root, "SHOWA/sq01", sh, "expansion/v001"))
             self.assertEqual(len(ng.frame_files(out["n2"])), 3)
         # The plates are untouched and no working folder is left behind.
         self.assertEqual(sorted(os.listdir(os.path.join(root, "SHOWA/sq01/sh010/plate"))),
@@ -481,7 +616,7 @@ class TestShotsThroughAScript(unittest.TestCase):
         app = RunApp(root)
         ok, out = self._run(s, app, cfg=cfg)
         self.assertEqual(app.launched[0][1], v1)                # not swapped for v002
-        self.assertIn("/sh010/Expansion/studio_toolbox/v001", out["n2"])
+        self.assertIn("/sh010/expansion/v001", out["n2"])
         # Not manual: the latest publish is looked up at run time.
         ng.the(s, "input").pop("manual")
         app = RunApp(root)
@@ -540,14 +675,14 @@ class TestShotsThroughAScript(unittest.TestCase):
         ok, out = self._run(s, app, shot=a, cfg=cfg)
         self.assertTrue(ok, app.logs)
         self.assertEqual(app.painted, [[1]])
-        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+        self.assertEqual(open(first_frame(out["n2"])).read(),
                          "painted")
         app = RunApp(root)
         ok, out = self._run(s, app, shot=b, cfg=cfg)            # nothing saved for sh020
         self.assertTrue(ok, app.logs)
         self.assertEqual(app.painted, [])
         self.assertTrue(any("pass through" in m for m in app.logs))
-        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+        self.assertEqual(open(first_frame(out["n2"])).read(),
                          "sh020:v1:1")                          # the plate, as it was
         self.assertEqual(ng.SHOT_SPECIFIC, {"smudge": "paint", "fixframes": "fixframes",
                                             "sam": "sam"})
@@ -582,14 +717,14 @@ class TestShotsThroughAScript(unittest.TestCase):
         self.assertEqual(app.sam_ran[0][0], "car")              # the active object's text
         self.assertEqual(app.sam_ran[0][1][0],
                          ("Car", [(10.0, 20.0, 1), (5.0, 6.0, 0)], (1.0, 2.0, 30.0, 40.0)))
-        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+        self.assertEqual(open(first_frame(out["n2"])).read(),
                          "matte")
         app = RunApp(root)                                      # nothing saved for sh020
         ok, out = self._run(s, app, shot=b, cfg=cfg)
         self.assertTrue(ok, app.logs)
         self.assertEqual(app.sam_ran, [])
         self.assertTrue(any("pass through" in m for m in app.logs))
-        self.assertEqual(open(os.path.join(out["n2"], "StudioToolbox.0001.exr")).read(),
+        self.assertEqual(open(first_frame(out["n2"])).read(),
                          "sh020:v1:1")
         # A text prompt is the node's own setting: it works on any shot.
         app = RunApp(root)
@@ -617,9 +752,11 @@ class TestShotsThroughAScript(unittest.TestCase):
             ok, out = self._run(s, app, shot=dict(ctx), cfg=cfg)   # on by default
             self.assertTrue(ok, app.logs)
         self.assertEqual([c["type"] for c in sg.created],
-                         ["Task", "Version", "PublishedFile"])
-        self.assertEqual(sg.created[1]["code"], "sh010_StudioToolbox_v002")
-        self.assertIn("/sh010/Expansion/studio_toolbox/v002", out["n2"])
+                         ["Task", "Version", "PublishedFileType",
+                          "PublishedFile"])
+        self.assertEqual(sg.created[1]["code"], "sh010_expansion_v002")
+        self.assertEqual(sg.created[3]["code"], "sh010_expansion_v002")
+        self.assertIn("/sh010/expansion/v002", out["n2"])
         self.assertTrue(any("published to ShotGrid" in m and "under task Expansion" in m
                             for m in app.logs))
         # A settings file from before publishing was the default: its
@@ -853,8 +990,12 @@ class TestContextLevels(unittest.TestCase):
                              (level, name))
             self.assertEqual(stk.context_text(ctx), text)
             base = os.path.join(root, *rel.split("/"))
+            # a shot's result sits under its sequence, not its beat
+            out_base = os.path.join(root, *[p for p in rel.split("/")
+                                            if not (level == "shot"
+                                                    and p == "b01")])
             self.assertEqual(stk.output_dir(cfg, ctx),
-                             os.path.join(base, "Expansion", "studio_toolbox", "v001"))
+                             os.path.join(out_base, "expansion", "v001"))
             self.assertEqual(stk.work_dir(cfg, ctx),
                              os.path.join(base, "studio_toolbox", "work"))
         path, pub = stk.resolve_input(cfg, stk.parse_context("SHOWA/sq01", "plate"))
@@ -885,7 +1026,9 @@ class TestContextLevels(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         user = os.path.join(tmp, "u.json")
         with open(user, "w") as fh:                               # saved before levels
-            json.dump(dict(stk.OLD_DEFAULTS, storage="/x"), fh)
+            json.dump(dict({k: (v[0] if isinstance(v, tuple) else v)
+                            for k, v in stk.OLD_DEFAULTS.items()},
+                           storage="/x"), fh)
         cfg = stk.load_config(user, site={})
         self.assertEqual(cfg["output_template"], stk.DEFAULTS["output_template"])
         self.assertIn("{context}", cfg["work_template"])
@@ -919,8 +1062,7 @@ class TestContextLevels(unittest.TestCase):
         app.drain()
         ok, out = done[0]
         self.assertTrue(ok, app.logs)
-        self.assertEqual(out["n2"], os.path.join(root, "SHOWA", "sq01", "Expansion",
-                                                 "studio_toolbox", "v001"))
+        self.assertEqual(out["n2"], os.path.join(root, "SHOWA", "sq01", "expansion", "v001"))
 
 
 class TestDiagnose(unittest.TestCase):
