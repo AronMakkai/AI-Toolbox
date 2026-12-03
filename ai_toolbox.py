@@ -11501,6 +11501,11 @@ def cs_convert(a, src, dst):
         b = int(round(68 + (60 - 68) * m))
         return f"#{r:02X}{g:02X}{b:02X}"
 
+    # True where node_graph.py ships beside this file: the modules are
+    # nodes of one graph there, and are made to look alike.
+    UNIFORM_TABS = os.path.isfile(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "node_graph.py"))
+
     def _timeline(self, parent, on_select, box_col_normal="#4A0A0A",
                   box_col_interp=None, exp=1, fill=False, get_frame_color=None,
                   get_frame_marker=None, taller=False, show_numbers=False,
@@ -11512,7 +11517,13 @@ def cs_convert(a, src, dst):
         taller=True: bigger canvas/boxes (CurveLock/AreaLock style).
         show_numbers=True: draw each frame's 1-based number in white,
         skipped on boxes too narrow to hold it legibly.
+
+        UNIFORM_TABS (the node-graph editions): every module's timeline
+        is drawn the one way -- full width, tall, numbered -- so a node
+        looks like the next one.
         """
+        if self.UNIFORM_TABS:
+            fill = taller = show_numbers = True
         outer = tk.Frame(parent, bg="#0D0D0D",
                          highlightthickness=1, highlightbackground=BD)
         outer.pack(side="left", fill="x", expand=True)
