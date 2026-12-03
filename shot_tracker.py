@@ -562,14 +562,42 @@ def media_length(path):
     return None
 
 
-def pick_the_shot(cands, cut_frames=None, measure=media_length):
+MAX_HANDLES = 24        # frames a head or a tail is taken to be, at most
+
+
+def shot_lengths(info):
+    """(cut, with heads and tails) frame counts from shot_info() --
+    None for what ShotGrid does not say."""
+    def num(k):
+        try:
+            return int(info.get(k))
+        except Exception:
+            return None
+    info = info or {}
+    cut = num("sg_cut_duration")
+    if not cut and None not in (num("sg_cut_in"), num("sg_cut_out")):
+        cut = num("sg_cut_out") - num("sg_cut_in") + 1
+    whole = None
+    if None not in (num("sg_head_in"), num("sg_tail_out")):
+        whole = num("sg_tail_out") - num("sg_head_in") + 1
+    if not whole:
+        whole = num("sg_working_duration")
+    return (cut if cut and cut > 0 else None,
+            whole if whole and whole > 0 else None)
+
+
+def pick_the_shot(cands, cut_frames=None, measure=media_length,
+                  whole_frames=None):
     """Of several things published for a shot, the one that IS the
-    shot: a shot's own cut is short, the source clip it was cut from is
-    long. With the cut's length known (ShotGrid's cut in / out) the one
-    closest to it wins; otherwise the shortest. `cands` are newest
-    first, which settles a tie. Returns (candidate, why) -- why is a
-    sentence when a choice was made, "" when there was nothing to
-    choose between."""
+    shot, WITH its heads and tails: the source clip it was cut from is
+    much longer, a cut-only copy has no handles. With the shot's whole
+    length known (ShotGrid's head in .. tail out: `whole_frames`) the
+    one closest to it wins; with only the cut's length known, the
+    longest that is the cut plus plausible handles (MAX_HANDLES each
+    side), else the one closest to the cut; with nothing known, the
+    shortest. `cands` are newest first, which settles a tie. Returns
+    (candidate, why) -- why is a sentence when a choice was made, ""
+    when there was nothing to choose between."""
     cands = [c for c in cands if c.get("path")]
     if len(cands) <= 1:
         return (cands[0] if cands else None), ""
@@ -579,17 +607,41 @@ def pick_the_shot(cands, cut_frames=None, measure=media_length):
     known = [c for c in cands if c.get("frames")]
     if len(known) <= 1 or len({c["frames"] for c in known}) == 1:
         return (known or cands)[0], ""
-    if cut_frames:
-        best = min(known, key=lambda c: abs(c["frames"] - cut_frames))
+    if whole_frames:
+        best = min(known, key=lambda c: abs(c["frames"] - whole_frames))
+    elif cut_frames:
+        # (never more than the cut again: that is another clip)
+        room = min(2 * MAX_HANDLES, cut_frames)
+        handled = [c for c in known
+                   if cut_frames < c["frames"] <= cut_frames + room]
+        best = max(handled, key=lambda c: c["frames"]) if handled else \
+            min(known, key=lambda c: abs(c["frames"] - cut_frames))
     else:
         best = min(known, key=lambda c: c["frames"])
     longest = max(known, key=lambda c: c["frames"])
     what = lambda c: (c.get("type") or "publish") + (
         f" v{int(c['version']):03d}" if c.get("version") else "")
-    why = (f"read the {best['frames']}-frame {what(best)}"
-           + (f" (the cut is {cut_frames} frames)" if cut_frames else "")
-           + f", not the {longest['frames']}-frame {what(longest)}")
+    other = longest if longest is not best else \
+        min(known, key=lambda c: c["frames"])
+    said = (f" (the shot with heads and tails is {whole_frames} frames)"
+            if whole_frames else
+            f" (the cut is {cut_frames} frames)" if cut_frames else "")
+    why = (f"read the {best['frames']}-frame {what(best)}{said}"
+           f", not the {other['frames']}-frame {what(other)}")
     return best, why
+
+
+def handles_note(frames, info):
+    """A sentence when what was read is shorter than the shot with its
+    heads and tails (so they are not in it), else ""."""
+    cut, whole = shot_lengths(info)
+    if not frames or not whole or frames >= whole:
+        return ""
+    if cut and frames <= cut:
+        return (f"this publish is {frames} frames \u2014 the cut only: the "
+                f"shot with heads and tails is {whole}")
+    return (f"this publish is {frames} frames; the shot with heads and "
+            f"tails is {whole}")
 
 
 # ── backends ─────────────────────────────────────────────────────────
@@ -948,20 +1000,27 @@ class ShotgunBackend:
             cands += self.versions(ctx, limit=1)
         if not cands:
             return None
+        info = self.shot_info(ctx)
         if len(cands) == 1:
-            return cands[0]
-        # Several kinds of thing are published (the shot's cut, the
-        # source it came from ...): the shot is the short one.
-        cut = self.shot_info(ctx)
-        frames = cut.get("sg_cut_duration")
-        if not frames and cut.get("sg_cut_in") is not None \
-                and cut.get("sg_cut_out") is not None:
-            frames = int(cut["sg_cut_out"]) - int(cut["sg_cut_in"]) + 1
-        on_disk = [c for c in cands if c["path"] and os.path.exists(c["path"])]
-        best, why = pick_the_shot(on_disk or cands, frames or None)
-        if why:
-            best = dict(best, why=why)
-        return best
+            best = cands[0]
+        else:
+            # Several kinds of thing are published (the shot with its
+            # heads and tails, a cut-only copy, the source it came
+            # from ...): the shot with its handles is the one to read.
+            cut, whole = shot_lengths(info)
+            on_disk = [c for c in cands
+                       if c["path"] and os.path.exists(c["path"])]
+            best, why = pick_the_shot(on_disk or cands, cut,
+                                      whole_frames=whole)
+            if why:
+                best = dict(best, why=why)
+        # ... and say so when what there is has no heads and tails
+        try:
+            note = handles_note(best.get("frames")
+                                or media_length(best.get("path")), info)
+        except Exception:
+            note = ""
+        return dict(best, note=note) if note else best
 
     def _pub_row(self, r):
         raw = publish_local_path(self.cfg, r.get("path"))

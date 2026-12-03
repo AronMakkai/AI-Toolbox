@@ -1763,6 +1763,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
     cfg = cfg or shot_tracker.load_config(project=(shot or {}).get("project"))
     own = inp is not None and shot is inp.get("shot")
     # what the Input read, when it was a publish (a result is linked to it)
+    read_note = ""
     read_pub = (inp or {}).get("publish") or None
     if not (read_pub or {}).get("id"):
         read_pub = None
@@ -1773,6 +1774,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         # the script's own shot stands.
         input_override, _pub = shot_tracker.resolve_input(cfg, shot)
         read_pub = _pub
+        read_note = _pub.get("note") or ""
     probs = check(script, input_override, upto=upto)
     if probs:
         raise ValueError(" ".join(probs))
@@ -1782,7 +1784,7 @@ def run_script(app, script, input_override=None, on_log=None, on_done=None,
         queue = [i for i in queue if is_upstream(script, i, upto)]
     st = dict(queue=queue, upto=upto, cache=cache, outputs={}, on_log=on_log, on_done=on_done,
               shot_mode=bool(getattr(app, "_ng_shot_mode", True)),
-              in_publish=read_pub,
+              in_publish=read_pub, in_note=read_note,
               frames=tuple(frames) if frames else None,
               on_node=on_node, script=script, override=input_override,
               out_override=output_override, input=None, node=None,
@@ -2261,6 +2263,8 @@ def _next(app):
         p = os.path.abspath(str(st["override"] or n.get("path")))
         st["root_input"] = p
         app._pipeline_log(f"── Input: {p}")
+        if st.get("in_note"):
+            app._pipeline_log("  \u2716 no heads and tails: " + st["in_note"])
         if hasattr(app, "_resolve_input_colour"):
             _open_session(st, p)
         hit = cache_hit(st.get("cache"), nid, _sig(st, nid))
@@ -5992,9 +5996,12 @@ class NodeGraphUI:
                      f"{os.path.basename(path)}."
                      + (f" ShotGrid had several things: {pub['why']}."
                         if pub.get("why") else "")
+                     + (f" \u2716 No heads and tails: {pub['note']}."
+                        if pub.get("note") else "")
                      + (" Run works on every shot of "
                         + shot_tracker.context_name(ctx) + "."
-                        if not self.shot_mode and ctx.get("sequence") else ""))
+                        if not self.shot_mode and ctx.get("sequence") else ""),
+                     err=bool(pub.get("note")))
         self._bg(lambda: shot_tracker.resolve_input(cfg, rctx), done)
 
     # ── what is published for the shot being read ────────────────────
