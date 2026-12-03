@@ -3245,6 +3245,17 @@ class App(tk.Tk):
         return t
 
     def log(self, w, msg, tag="dim"):
+        # Workers log as they go (runcmd reads a process's output on a
+        # thread). Tk is not to be touched from another thread -- it
+        # takes the whole app down, rarely and without a word -- so a
+        # line from a worker is handed to the Tk loop to write.
+        import threading
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self.after(0, lambda: self.log(w, msg, tag))
+                return
+            except Exception:
+                pass                      # (no Tk loop: a test's stand-in)
         w.configure(state="normal")
         w.insert("end", ts() + "  " + msg + "\n", tag)
         w.see("end")
