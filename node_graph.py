@@ -2578,7 +2578,8 @@ class NodeGraphUI:
         trow = tk.Frame(tl, bg=at.BG)
         trow.pack(fill="x")
         self._view_tl = app._timeline(trow, self._view_pick, fill=True,
-                                      taller=True, show_numbers=True)
+                                      taller=True, show_numbers=True,
+                                      get_frame_color=self._view_frame_colour)
         self._view_cv.bind("<Configure>", lambda _e: self._view_draw())
         self._view_state = {"path": None, "n": 0, "token": 0, "img": None}
         self.block_log = app._logw(rf, "Script log")
@@ -4510,6 +4511,7 @@ class NodeGraphUI:
 
         def on_done(ok, outputs):
             self._outputs = outputs
+            self._cache_changed()
             self.redraw()
             out = the(self.script, "output")
             if ok and out and outputs.get(out["id"]):
@@ -4600,6 +4602,58 @@ class NodeGraphUI:
         memo[nid] = (sigs, time.time(), p)
         return p
 
+    FRAME_CACHED = "#9A5A1E"      # a timeline box whose frame is cached
+
+    def cached_frames(self):
+        """Which of the shot's frames have a node's result in the
+        cache: "all", or the spans [(lo, hi), ...] rendered by Run to
+        Selected. Asked of the disk at most every couple of seconds."""
+        import time
+        memo = self.__dict__.get("_cf_memo")
+        if memo and time.time() - memo[0] < 2.0:
+            return memo[1]
+        out = []
+        try:
+            path = the(self.script, "input").get("path")
+            nodes = [n["id"] for n in self.script["nodes"]
+                     if _MODULE.get(n["type"])
+                     and not is_bypassed(n, self.shot_mode)]
+            wins = windows_on_disk(self._cache.root, path) if path else []
+            for w in [None] + wins:
+                if any(cache_hit(self._cache, i, self._sig_for(i, w))
+                       for i in nodes):
+                    if w is None:
+                        out = "all"
+                        break
+                    out.append(w)
+        except Exception:
+            out = []
+        self._cf_memo = (time.time(), out)
+        return out
+
+    def _view_frame_colour(self, i):
+        """The Input's timeline: a cached frame's box is slightly
+        orange (the playhead keeps its own colour)."""
+        try:
+            if i == self._view_tl.current():
+                return None
+            have = self.cached_frames()
+            if have == "all" or any(lo <= i < hi for lo, hi in have):
+                return self.FRAME_CACHED
+        except Exception:
+            pass
+        return None
+
+    def _cache_changed(self):
+        """A run ended, or the cache was cleared: the boxes and the
+        timeline are looked at afresh."""
+        for k in ("_hit_memo", "_win_memo", "_cf_memo"):
+            self.__dict__.pop(k, None)
+        try:
+            self._view_tl.refresh()
+        except Exception:
+            pass
+
     def frame_count(self):
         """How many frames the Input holds (None: not known yet)."""
         p = the(self.script, "input").get("path")
@@ -4655,7 +4709,7 @@ class NodeGraphUI:
 
         def on_done(ok, outputs):
             self._outputs.update(outputs)
-            self.__dict__.pop("_hit_memo", None)
+            self._cache_changed()
             self._loaded_preview.clear()
             self.redraw()
             if not ok:
@@ -4716,7 +4770,7 @@ class NodeGraphUI:
         """Forget every cached result and delete the cache's folders
         (the footage and the Output's results are not in it)."""
         n = self._cache.wipe()
-        self.__dict__.pop("_hit_memo", None)
+        self._cache_changed()
         self._outputs = {}
         self._loaded_preview.clear()
         self.redraw()
