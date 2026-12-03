@@ -647,7 +647,7 @@ def default_output_dir(root_input, name=OUT_NAME):
 
 
 def make_preview_movie(app, folder, dst, fps=24.0, key=None, log=None,
-                       max_width=1920):
+                       max_width=1920, span=None):
     """A review movie of a frame folder: H.264, Rec.709-for-the-screen,
     at most `max_width` wide. The frames are read as `key` (default:
     the folder's own colour tag) and shown the way the viewers show
@@ -656,11 +656,14 @@ def make_preview_movie(app, folder, dst, fps=24.0, key=None, log=None,
     import numpy as np
     from PIL import Image
     names = frame_files(folder)
+    if span:                                  # (lo, hi): those frames only
+        names = names[int(span[0]):int(span[1])]
     if not names:
         raise RuntimeError("no frames to make a movie from")
     if key is None:
         try:
-            key = app._resolve_input_colour(app.CS_AUTO, folder, names)[0]
+            key = app._resolve_input_colour(app.CS_AUTO, folder,
+                                            frame_files(folder))[0]
         except Exception:
             key = "linear"
 
@@ -1818,11 +1821,33 @@ def _preview_movie(app, st, cfg, out_dir, published, log):
     if not cfg.get("preview_movie", True) \
             or not hasattr(app, "_ups_raw_float"):
         return
+    # The movie is the cut alone -- no heads, no tails -- so the shots
+    # can be laid end to end and watched as the sequence.
+    span = None
+    if not cfg.get("preview_handles"):
+        try:
+            count = len(frame_files(out_dir))
+            info = shot_tracker.backend(cfg).shot_info(st.get("shot") or {})
+            cut = shot_tracker.cut_span(info, count)
+            if cut and (cut[1] or cut[2]):
+                span = cut[0]
+                log(f"  preview movie: the cut only, frames {span[0] + 1}"
+                    f"\u2013{span[1]} of {count} ({cut[1]} head and "
+                    f"{cut[2]} tail frame(s) left out)")
+            elif not cut and info:
+                log("  preview movie: ShotGrid's cut in / out do not fit "
+                    f"these {count} frames \u2014 every frame is in it")
+            elif not info:
+                log("  preview movie: ShotGrid has no cut in / out for "
+                    "this shot \u2014 every frame is in it")
+        except Exception as ex:
+            log(f"  preview movie: the cut could not be read ({ex}) "
+                "\u2014 every frame is in it")
     try:
         mov = make_preview_movie(
             app, out_dir,
             shot_tracker.preview_movie_path(out_dir, published["code"]),
-            fps=cfg.get("preview_fps") or 24, log=log)
+            fps=cfg.get("preview_fps") or 24, log=log, span=span)
     except Exception as ex:
         return log(f"  \u2716 no preview movie: {ex}")
     st["preview_movie"] = mov

@@ -284,6 +284,32 @@ class TestShotgunBackend(unittest.TestCase):
         self.assertIsNone(stk.FolderBackend({"storage": root}).attach_movie(
             1, "/x/a.mov"))
 
+    def test_the_cut_is_found_inside_a_clip_with_handles(self):
+        info = {"sg_head_in": 993, "sg_cut_in": 1001, "sg_cut_out": 1048,
+                "sg_tail_out": 1056, "sg_cut_duration": 48}
+        self.assertEqual(stk.cut_span(info, 64), ((8, 56), 8, 8))
+        # the clip is the cut already: nothing to leave out
+        self.assertEqual(stk.cut_span(info, 48), ((0, 48), 0, 0))
+        # a tail shorter than ShotGrid says: the head and the length decide
+        self.assertEqual(stk.cut_span(info, 60), ((8, 56), 8, 4))
+        # no duration field: cut out - cut in + 1
+        short = {k: v for k, v in info.items() if k != "sg_cut_duration"}
+        self.assertEqual(stk.cut_span(short, 64)[0], (8, 56))
+        # only the tail is known
+        self.assertEqual(stk.cut_span(
+            {"sg_cut_in": 1001, "sg_cut_out": 1048, "sg_tail_out": 1056},
+            64)[0], (8, 56))
+
+    def test_no_cut_is_guessed(self):
+        self.assertIsNone(stk.cut_span({}, 64))
+        self.assertIsNone(stk.cut_span({"sg_cut_in": 1001}, 64))
+        info = {"sg_head_in": 993, "sg_cut_in": 1001, "sg_cut_out": 1048,
+                "sg_tail_out": 1056}
+        self.assertIsNone(stk.cut_span(info, 40))     # shorter than the cut
+        self.assertIsNone(stk.cut_span(info, 0))
+        self.assertIsNone(stk.cut_span(                # the head is not known
+            {"sg_cut_in": 1001, "sg_cut_out": 1048}, 64))
+
     def test_a_missing_library_is_explained(self):
         be = stk.ShotgunBackend(dict(stk.DEFAULTS, sg_url="https://x",
                                      sg_script="s", sg_key="k"))

@@ -62,6 +62,7 @@ DEFAULTS = {
     "sg_publish": True,          # register outputs in ShotGrid
     "preview_movie": True,       # a .mov of each published result, for review
     "preview_fps": "24",         # its frame rate
+    "preview_handles": False,    # False: the cut only, heads and tails left out
 }
 
 # The templates of before there were levels: a settings file that still
@@ -1123,6 +1124,39 @@ class ShotgunBackend:
                     "the Version was made but the Published File was "
                     f"refused: {ex}")
         return out
+
+
+def cut_span(info, count):
+    """Where the cut sits in a clip of `count` frames that may carry
+    handles: ((lo, hi), heads, tails) -- hi not included -- or None
+    when ShotGrid's numbers (shot_info) do not say, or do not fit the
+    clip. `info`: sg_head_in / sg_cut_in / sg_cut_out / sg_tail_out,
+    sg_cut_duration."""
+    def num(k):
+        try:
+            return int(info.get(k))
+        except Exception:
+            return None
+    if not info or not count:
+        return None
+    head_in, cut_in = num("sg_head_in"), num("sg_cut_in")
+    cut_out, tail_out = num("sg_cut_out"), num("sg_tail_out")
+    dur = num("sg_cut_duration")
+    if dur is None and cut_in is not None and cut_out is not None:
+        dur = cut_out - cut_in + 1
+    if not dur or dur <= 0 or dur > count:
+        return None
+    if dur == count:
+        return (0, count), 0, 0                 # no handles on it
+    heads = cut_in - head_in if None not in (cut_in, head_in) else None
+    tails = tail_out - cut_out if None not in (tail_out, cut_out) else None
+    if heads is None and tails is not None:
+        heads = count - dur - tails
+    if heads is None or heads < 0 or heads + dur > count:
+        return None
+    # (a clip longer or shorter at its tail than ShotGrid says is cut
+    # by its head and the cut's length, which are what matter)
+    return (heads, heads + dur), heads, count - heads - dur
 
 
 def preview_movie_path(out_dir, code):
