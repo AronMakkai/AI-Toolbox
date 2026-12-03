@@ -1345,8 +1345,21 @@ def input_format(path):
 # the span to its own floor; work keyed to the whole clip's frames by
 # hand (SAM 3 points, Fix Missing Frames markers) runs on every frame.
 FRAME_PAD = 5
-MODEL_MIN_FRAMES = {"wan_vace": 81,     # App.VACE_MIN_GEN: it generates no fewer
-                    "topaz": 17, "seedvr": 17, "flashvsr": 17}   # video models
+MODEL_MIN_FRAMES = {"topaz": 17, "seedvr": 17, "flashvsr": 17}   # video models
+# Models that are given the whole shot, heads and tails too: Wan inpaint
+# generates no fewer than 81 frames and reads the motion around every
+# one, so a node running it gets every frame up to it.
+WHOLE_SHOT_MODELS = {"wan_vace": "Wan inpaint"}
+
+
+def whole_shot_model(n):
+    """The name of a selected model that needs the whole shot, or ""."""
+    models = ((n.get("settings") or {}).get("state") or {}).get("models") or {}
+    if isinstance(models, dict):
+        for m, on in models.items():
+            if on and m in WHOLE_SHOT_MODELS:
+                return WHOLE_SHOT_MODELS[m]
+    return ""
 FIXFRAMES_MIN = 25                      # a fault is judged against its neighbours
 
 
@@ -1382,6 +1395,9 @@ def run_window(script, nid, frame, count, shot_mode=True, pad=FRAME_PAD,
         if n["type"] == "sam" or whole(n):
             return None, (f"{_LABEL[n['type']]} works on the whole clip "
                           "(its marks are placed on the clip's own frames)")
+        if whole_shot_model(n):
+            return None, (f"{whole_shot_model(n)} in {_LABEL[n['type']]} "
+                          "is given the whole shot, heads and tails too")
         m = min_frames(n)
         if m > need:
             need, why = m, f"{_LABEL[n['type']]} needs at least {m} frames"
@@ -2495,6 +2511,7 @@ class NodeGraphUI:
         self._bind_unlock()
         self.app._tl_pick_hook = self._frame_picked
         self.app._range_hook = self._range_picked
+        self._watch_models()
         self._make_shot_tile()
         self._make_context_bar()
         self._make_block_tab()
@@ -2762,6 +2779,38 @@ class NodeGraphUI:
                 pw.sash_place(0, want, 1)
         except Exception:
             pass
+
+    def _watch_models(self):
+        """Expansion Studio's model tiles: when Wan inpaint is switched
+        on while the node holds only a few rendered frames, say what to
+        do (it is given the whole shot)."""
+        app = self.app
+        plain = getattr(app, "_usc_models_changed", None)
+        if plain is None:
+            return
+
+        def changed(*a, **k):
+            out = plain(*a, **k)
+            try:
+                self._whole_shot_hint()
+            except Exception:
+                pass
+            return out
+        app._usc_models_changed = changed
+
+    def _whole_shot_hint(self):
+        app = self.app
+        n = node(self.script, self.sel) if self.sel else None
+        if n is None or n["type"] != "upscale" \
+                or app._pipeline_state is not None:
+            return
+        on = any(getattr(app, "_usc_sel", {}).get(m)
+                 for m in WHOLE_SHOT_MODELS)
+        if on and window_of_path(self._loaded_preview.get("upscale")):
+            self.say("Wan inpaint is given the whole shot, heads and tails "
+                     "too \u2014 this node holds only a few rendered frames. "
+                     "Press Run to Selected: it will render every frame up "
+                     "to here.", err=True)
 
     def _small_log(self, w):
         """A log whose box is as tall as its scrollbar asks for, not as

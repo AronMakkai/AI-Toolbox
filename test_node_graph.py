@@ -797,19 +797,30 @@ class TestRunOnAFewFrames(unittest.TestCase):
         self.assertIsNone(ng.run_window(sc, a, 3, 0)[0])
         self.assertIsNone(ng.run_window(sc, a, 3, None)[0])
 
-    def test_a_model_with_a_floor_widens_it(self):
+    def test_a_model_with_a_floor_widens_it_and_wan_takes_the_shot(self):
         sc, (a, b) = chain("organic", "upscale")
         ng.node(sc, b)["settings"] = {"state": {"models": {
             "tonemap": True, "wan_vace": True}}}
+        # Wan inpaint is given the whole shot, heads and tails too
         w, why = ng.run_window(sc, b, 200, 400)
-        self.assertEqual(w[1] - w[0], 81)
-        self.assertTrue(w[0] <= 200 < w[1])
-        self.assertIn("81", why)
+        self.assertIsNone(w)
+        self.assertIn("Wan inpaint", why)
+        self.assertIn("whole shot", why)
+        # ... and so is anything run through that node
+        sc3, (a3, b3, c3) = chain("organic", "upscale", "upstudio")
+        ng.node(sc3, b3)["settings"] = {"state": {"models": {"wan_vace": True}}}
+        self.assertIsNone(ng.run_window(sc3, c3, 200, 400)[0])
         # only as far as the node that is run to
         self.assertEqual(ng.run_window(sc, a, 200, 400)[0], (195, 206))
         # tone map alone works on any frame
         ng.node(sc, b)["settings"]["state"]["models"]["wan_vace"] = False
         self.assertEqual(ng.run_window(sc, b, 200, 400)[0], (195, 206))
+        # a video upscaler has a floor of its own
+        sc4, (u,) = chain("upstudio")
+        ng.node(sc4, u)["settings"] = {"state": {"models": {"seedvr": True}}}
+        w4, why4 = ng.run_window(sc4, u, 200, 400)
+        self.assertEqual(w4[1] - w4[0], 17)
+        self.assertIn("17", why4)
 
     def test_fix_missing_frames_gets_its_neighbours(self):
         sc, (a,) = chain("fixframes")
