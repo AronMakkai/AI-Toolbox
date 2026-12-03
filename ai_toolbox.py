@@ -32971,12 +32971,22 @@ print("EXR write complete")
             on_log(f"{len(missing)} of {r1 - r0 + 1} frame(s) still to "
                    "generate")
 
-        problem = self._vace_clip_problem(r1 - r0 + 1)
+        # A shot shorter than the model's floor is not refused: it is
+        # played forward and back until it is long enough (_vace_fill),
+        # generated at that length, and only its own frames are kept.
+        _frames_n = r1 - r0 + 1
+        _order = self._vace_fill(_frames_n, self.VACE_MIN_GEN)
+        problem = self._vace_clip_problem(len(_order))
         if problem:
             raise RuntimeError(
                 f"Cannot run AI expansion: {problem}. Point this at a "
                 f"longer sequence.")
-        _frames_n = r1 - r0 + 1
+        if len(_order) > _frames_n and on_log:
+            on_log(f"{_frames_n} frame(s) is fewer than the model's "
+                   f"{self.VACE_MIN_GEN}: the clip is played forward and "
+                   f"back to fill {len(_order)}, and only its own "
+                   f"{_frames_n} are kept (the generation is billed as "
+                   f"{len(_order)})")
         _est, _learned = self._vace_estimate(
             max(self.VACE_MIN_GEN, min(self.VACE_MAX_GEN, _frames_n)))
         self.after(0, lambda: self._fal_panel_begin(
@@ -32993,12 +33003,22 @@ print("EXR write complete")
         os.makedirs(stage, exist_ok=True)
         import cv2 as _cv
         staged = []
-        for k, i in enumerate(range(r0, min(r1 + 1, len(names)))):
-            enc = self._usc_ai_encode(os.path.join(folder, names[i]))
+        _first = {}                      # source offset -> its staged file
+        for k, off in enumerate(_order):
+            i = r0 + off
+            if i >= len(names):
+                break
             fn = f"{k:05d}.png"
-            _cv.imwrite(os.path.join(stage, fn),
-                        _cv.cvtColor(enc, _cv.COLOR_RGB2BGR))
+            if off in _first:            # a frame of the fill: the same picture
+                _sh.copy2(os.path.join(stage, _first[off]),
+                          os.path.join(stage, fn))
+            else:
+                enc = self._usc_ai_encode(os.path.join(folder, names[i]))
+                _cv.imwrite(os.path.join(stage, fn),
+                            _cv.cvtColor(enc, _cv.COLOR_RGB2BGR))
+                _first[off] = fn
             staged.append(fn)
+        _sent = len(staged)
         if on_log:
             on_log(f"staged {len(staged)} frame(s) in "
                    f"{self.HDR_AI_SPACE.upper()}")
@@ -33010,7 +33030,7 @@ print("EXR write complete")
         # cv2.VideoWriter version this replaces wrote all 81 frames at
         # full 4K with mp4v, a codec that fails to open silently and
         # leaves a file that uploads forever.
-        self._vace_build_mask_clip(r1 - r0 + 1, size, msk_mp4, 24.0,
+        self._vace_build_mask_clip(_sent, size, msk_mp4, 24.0,
                                    custom_mask=(brush > 127))
         for _tag, _path in (("source", src_mp4), ("mask", msk_mp4)):
             # Checked before upload: a zero-byte clip is the shape a
@@ -33026,13 +33046,13 @@ print("EXR write complete")
                    f"{os.path.getsize(src_mp4) / 1e6:.1f} MB, mask "
                    f"{os.path.getsize(msk_mp4) / 1e6:.1f} MB")
         n = max(self.VACE_MIN_GEN,
-                min(self.VACE_MAX_GEN, r1 - r0 + 1))
+                min(self.VACE_MAX_GEN, _sent))
         plan = {"ok": True, "reason": "", "d0": r0, "d1": r1,
                 "r0": r0, "r1": r1, "a": r0, "b": r1,
-                "gap": r1 - r0 + 1, "send0": r0, "send1": r1,
-                "send_gap": r1 - r0 + 1, "core_start": 0,
-                "core_end": r1 - r0, "tether_l": 0, "tether_r": 0,
-                "request": n, "pick": self._vace_pick(r1 - r0 + 1, n)}
+                "gap": _sent, "send0": r0, "send1": r1,
+                "send_gap": _sent, "core_start": 0,
+                "core_end": _sent - 1, "tether_l": 0, "tether_r": 0,
+                "request": n, "pick": self._vace_pick(_sent, n)}
         def _payload(urls, prompt_override=None):
             """This tab's own request body.
 
@@ -33105,7 +33125,7 @@ print("EXR write complete")
         out = os.path.join(work, "generated")
         self._vace_decode(mp4, out, plate_size=size, on_log=on_log)
         self._usc_ai_store(folder, names, r0, out, thresh, on_log, _said,
-                           _shadow_t, _shadow_p)
+                           _shadow_t, _shadow_p, count=_frames_n)
         self.after(0, self._usc_refresh_timeline)
         self.after(0, self._usc_sync_cache_button)
         self.after(0, lambda: self._fal_panel_end(
@@ -33156,6 +33176,23 @@ print("EXR write complete")
             return (f"{n_frames} frames; the model will not generate "
                     f"fewer than {cls.VACE_MIN_GEN}")
         return None
+
+    @staticmethod
+    def _vace_fill(n, want):
+        """Which of a clip's n frames to send, in order, so that at
+        least `want` go: the clip itself when it is long enough, else
+        played forward, back, forward ... (no jump cut for the model to
+        explain) until `want` are reached. The first n are always the
+        clip, in order -- what comes back for them is what is kept."""
+        n, want = int(n), int(want)
+        if n <= 0:
+            return []
+        if n >= want:
+            return list(range(n))
+        if n == 1:
+            return [0] * want
+        period = list(range(n)) + list(range(n - 2, 0, -1))
+        return [period[i % len(period)] for i in range(want)]
 
     @classmethod
     def _vace_span_for(cls, idx, total, want=None):
@@ -34342,10 +34379,14 @@ print("EXR write complete")
 
     def _usc_ai_store(self, folder, names, r0, gen_dir, thresh,
                       on_log=None, prompt="", shadow_thresh=None,
-                      shadow_prompt=""):
-        """Copy a decoded generation into the cache, frame by frame."""
+                      shadow_prompt="", count=None):
+        """Copy a decoded generation into the cache, frame by frame.
+        `count`: only the first that many -- the rest of a generation
+        made longer than the clip (_vace_fill) is the fill."""
         import shutil as _sh
         got = sorted(os.listdir(gen_dir)) if gen_dir else []
+        if count is not None:
+            got = got[:max(0, int(count))]
         n = 0
         for k, fn in enumerate(got):
             i = r0 + k
@@ -35520,7 +35561,7 @@ print("EXR write complete")
             count = r1 - r0 + 1
             txt = f"{count} frame(s)  [{r0}\u2013{r1}]"
             if self._usc_ai_on and count < self.VACE_MIN_GEN:
-                txt += f"  \u2014 AI needs {self.VACE_MIN_GEN}"
+                txt += f"  \u2014 AI fills it to {self.VACE_MIN_GEN}"
             self.usc_range_lbl.configure(
                 text=txt,
                 fg=("#DDAA44" if self._usc_ai_on
