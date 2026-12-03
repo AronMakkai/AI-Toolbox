@@ -2725,6 +2725,43 @@ class NodeGraphUI:
         except Exception:
             pass
 
+    PANEL_W = 420                  # the settings column: Expansion Studio's
+
+    def _tab_split(self, key):
+        """The divider between a tab's settings column and its viewer."""
+        def find(w, depth=0):
+            for c in w.winfo_children():
+                if c.winfo_class() == "Panedwindow" \
+                        and str(c.cget("orient")) == "horizontal":
+                    return c
+                if depth < 4:
+                    r = find(c, depth + 1)
+                    if r is not None:
+                        return r
+            return None
+        try:
+            return find(self.app.tabs[key])
+        except Exception:
+            return None
+
+    def _uniform_panel(self, key):
+        """Every node's settings column is as wide as Expansion
+        Studio's (each module had its own width)."""
+        try:
+            want = self.PANEL_W
+            ref = self._tab_split("upscale")
+            if ref is not None and ref.winfo_ismapped():
+                want = int(ref.sash_coord(0)[0])      # where the user has it
+                self._panel_w = want
+            want = self.__dict__.get("_panel_w", want)
+            pw = self._tab_split(key)
+            if pw is None or pw.winfo_width() < want + 200:
+                return
+            if abs(int(pw.sash_coord(0)[0]) - want) > 1:
+                pw.sash_place(0, want, 1)
+        except Exception:
+            pass
+
     def _small_log(self, w):
         """A log whose box is as tall as its scrollbar asks for, not as
         its lines: hold the box itself to LOG_LINES."""
@@ -4210,7 +4247,9 @@ class NodeGraphUI:
             self._preview(n, module)
             self._follow_frame(module)
             self._uniform_log(module)
-            self.app.after(300, lambda m=module: self._uniform_log(m))
+            self._uniform_panel(module)
+            self.app.after(300, lambda m=module: (self._uniform_log(m),
+                                                  self._uniform_panel(m)))
             if n["type"] in SHOT_SPECIFIC and not again:
                 self._ff_edited = False
                 self._load_work(n)
@@ -4219,6 +4258,8 @@ class NodeGraphUI:
         else:
             self.app.show(self.BLOCK_TAB)
             self._block_panel(n)
+            self._uniform_panel(self.BLOCK_TAB)
+            self.app.after(300, lambda: self._uniform_panel(self.BLOCK_TAB))
             self.say({"merge": "EXR Merge \u2014 its layer name is on the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
