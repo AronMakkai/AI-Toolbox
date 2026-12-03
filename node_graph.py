@@ -1925,6 +1925,8 @@ def _start_hand_work(app, st, n, cur):
             raise RuntimeError("did not accept the input")
         app.sm_edits = {i: e for i, e in edits.items()
                         if i < len(app.sm_frames)}
+        # every frame, not the 22 the range slider opens on
+        app._pipeline_whole_range("sm_range_bar", len(app.sm_frames))
         app._smudge_run()
         if not getattr(app, "_sm_running", False):
             raise RuntimeError("did not start")
