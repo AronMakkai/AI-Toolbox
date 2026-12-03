@@ -266,6 +266,54 @@ def ts():
     return datetime.now().strftime("%H:%M:%S")
 
 
+class DarkTabs(tk.Frame):
+    """Two or three tabs in the app's own colours, with the handful of
+    ttk.Notebook calls this file uses (add, select). A ttk.Notebook is
+    drawn by the system on macOS -- a light grey box and light tabs
+    that no style setting darkens -- which sat in the middle of a dark
+    panel like a hole."""
+
+    def __init__(self, parent, bg=None):
+        bg = S if bg is None else bg
+        super().__init__(parent, bg=bg)
+        self._bar = tk.Frame(self, bg=bg)
+        self._bar.pack(fill="x")
+        tk.Frame(self, bg=BD, height=1).pack(fill="x")
+        self._tabs = []                 # (frame, button, underline)
+        self._on = None
+
+    def add(self, frame, text=""):
+        cell = tk.Frame(self._bar, bg=self["bg"])
+        cell.pack(side="left", padx=(0, 2))
+        btn = tk.Label(cell, text=text, font=FSM, bg=self["bg"], fg=G,
+                       padx=14, pady=4, cursor="hand2")
+        btn.pack()
+        line = tk.Frame(cell, bg=self["bg"], height=2)
+        line.pack(fill="x")
+        btn.bind("<Button-1>", lambda _e, f=frame: self.select(f))
+        self._tabs.append((frame, btn, line))
+        if self._on is None:
+            self.select(frame)
+
+    def select(self, frame=None):
+        """Show a tab (as ttk.Notebook.select(tab)); with no argument,
+        the frame that is showing."""
+        if frame is None:
+            return self._on
+        for f, btn, line in self._tabs:
+            on = f is frame
+            btn.configure(bg=S2 if on else self["bg"], fg=W if on else G)
+            line.configure(bg=R if on else self["bg"])
+            if on:
+                f.pack(fill="both", expand=True, pady=(4, 0))
+            else:
+                f.pack_forget()
+        self._on = frame
+
+    def pages(self):
+        return [f for f, _b, _l in self._tabs]
+
+
 class App(tk.Tk):
     def __init__(self, modules=None, title=None):
         """modules: optional list of tab keys to expose in the tab bar
@@ -32092,7 +32140,7 @@ print("EXR write complete")
         # hidden by _usc_models_changed (whenever Wan inpaint is selected
         # or being rendered), not merely greyed -- neither tab does
         # anything for Tone map or Topaz.
-        self.usc_ai_notebook = ttk.Notebook(c_dr)
+        self.usc_ai_notebook = DarkTabs(c_dr)
         _hi_tab = tk.Frame(self.usc_ai_notebook, bg=S)
         _lo_tab = tk.Frame(self.usc_ai_notebook, bg=S)
         # Shadows on the left, Highlights on the right -- the order they

@@ -5735,6 +5735,39 @@ class TestAChainRunsEveryFrame(unittest.TestCase):
             self.assertIn(bar, src)
 
 
+class TestDarkTabs(unittest.TestCase):
+    """Expansion Studio's Shadows / Highlights tabs are drawn in the
+    app's colours, not as a system notebook (a light box on macOS)."""
+
+    def test_no_system_notebook_is_left_in_the_app(self):
+        import inspect
+        self.assertNotIn("ttk.Notebook(", inspect.getsource(ai_toolbox.App))
+
+    def test_tabs_switch_and_report_the_one_showing(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("no display")
+        try:
+            nb = ai_toolbox.DarkTabs(root)
+            nb.pack()
+            a, b = tk.Frame(nb), tk.Frame(nb)
+            nb.add(a, text="Shadows")
+            nb.add(b, text="Highlights")
+            self.assertIs(nb.select(), a)             # the first one opens
+            nb.select(b)
+            root.update_idletasks()
+            self.assertIs(nb.select(), b)
+            self.assertEqual(b.winfo_manager(), "pack")
+            self.assertEqual(a.winfo_manager(), "")
+            self.assertEqual(nb.pages(), [a, b])
+            self.assertNotIn(str(nb["bg"]).lower(), ("#ffffff", "#ececec",
+                                                     "systemwindowbackgroundcolor"))
+        finally:
+            root.destroy()
+
+
 class TestToneMapSoftness(unittest.TestCase):
     """Expansion Studio's Tone map: Softness feathers the expanded
     area instead of letting it go bright up to a hard edge."""
@@ -10733,7 +10766,7 @@ class TestHighlightPrompt(unittest.TestCase):
         inpaint is not selected."""
         body = self._src(App._tab_upscale)
         i = body.index('_prow = tk.Frame(_hi_tab')
-        self.assertGreater(i, body.index("self.usc_ai_notebook = ttk.Notebook"))
+        self.assertGreater(i, body.index("self.usc_ai_notebook = DarkTabs("))
 
 
 class TestLogGammaWorkingSpace(unittest.TestCase):
@@ -10973,7 +11006,7 @@ class TestPromptPresets(unittest.TestCase):
         import inspect
         body = inspect.getsource(App._tab_upscale)
         i = body.index('_pprow = tk.Frame(_hi_tab')
-        self.assertGreater(i, body.index("self.usc_ai_notebook = ttk.Notebook"))
+        self.assertGreater(i, body.index("self.usc_ai_notebook = DarkTabs("))
 
 
 class TestRenderColourspaceSnapshot(unittest.TestCase):
@@ -15332,7 +15365,7 @@ class TestShadowControlVisibility(unittest.TestCase):
 
     def test_the_shadow_tab_lives_inside_that_same_notebook(self):
         body = self._src(App._tab_upscale)
-        i = body.index("self.usc_ai_notebook = ttk.Notebook")
+        i = body.index("self.usc_ai_notebook = DarkTabs(")
         j = body.index('self.usc_ai_notebook.add(_lo_tab, text="Shadows")')
         self.assertGreater(j, i)
 
@@ -15342,7 +15375,7 @@ class TestShadowControlVisibility(unittest.TestCase):
         governed by the same show/hide, not a mix of the old greying
         and the new hiding."""
         body = self._src(App._tab_upscale)
-        i = body.index("self.usc_ai_notebook = ttk.Notebook")
+        i = body.index("self.usc_ai_notebook = DarkTabs(")
         j = body.index('self.usc_ai_notebook.add(_hi_tab, text="Highlights")')
         self.assertGreater(j, i)
 
