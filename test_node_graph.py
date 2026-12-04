@@ -943,6 +943,77 @@ class TestBypass(unittest.TestCase):
         self.assertIn('st["outputs"][nid] = cur', src[i:i + 500])
 
 
+class TestOpeningANodeIsCheap(unittest.TestCase):
+    """Opening a node sets only the settings that differ, and the
+    modules' repaints asked for meanwhile run once, at the end."""
+
+    class _Var:
+        def __init__(self, v):
+            self.v, self.sets = v, 0
+
+        def get(self):
+            return self.v
+
+        def set(self, v):
+            self.v, self.sets = v, self.sets + 1
+
+    def _app(self):
+        V = self._Var
+
+        class A:
+            def _project_var_types(self):
+                return (V,)
+        a = A()
+        a.x_amount_var, a.x_name_var = V(1.0), V("a")
+        return a
+
+    def test_only_what_differs_is_set(self):
+        app = self._app()
+        ng.restore_changed(app, {"x_amount_var": 1.0, "x_name_var": "b",
+                                 "x_gone_var": 3})
+        self.assertEqual(app.x_amount_var.sets, 0)     # already 1.0
+        self.assertEqual((app.x_name_var.v, app.x_name_var.sets), ("b", 1))
+
+    def test_repaints_are_held_and_run_once(self):
+        calls = []
+
+        class A:
+            def _ups_draw(self):
+                calls.append("draw")
+
+            def _ups_freq_refresh(self):
+                calls.append("freq")
+
+            def update_idletasks(self):
+                pass
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        ui.app = A()
+        for name in ("_ups_draw", "_ups_freq_refresh"):
+            fn = getattr(ui.app, name)
+
+            def held(*a, _fn=fn, _name=name, **k):
+                if ui._batch is not None and not a and not k:
+                    ui._batch[_name] = _fn
+                    return None
+                return _fn(*a, **k)
+            setattr(ui.app, name, held)
+
+        def opening():
+            for _ in range(5):
+                ui.app._ups_draw()
+                ui.app._ups_freq_refresh()
+            self.assertEqual(calls, [])                 # held
+            return "done"
+        self.assertEqual(ui._batched(opening), "done")
+        self.assertEqual(calls, ["draw", "freq"])       # once each
+        ui.app._ups_draw()                              # outside: at once
+        self.assertEqual(calls[-1], "draw")
+
+    def test_the_real_class_holds_the_repaints_it_names(self):
+        self.assertIn("_ups_freq_refresh", ng.NodeGraphUI.PAINTERS)
+        self.assertIn("_det_draw", ng.NodeGraphUI.PAINTERS)
+
+
 class TestTheCache(unittest.TestCase):
     """The nodes' in-between results live in a cache folder away from
     the footage, found again by fingerprint."""

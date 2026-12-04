@@ -899,10 +899,42 @@ def collect_settings(app, module):
 
 
 def apply_settings(app, module, settings, raw=False):
+    """A node's settings into its module's tab. Only what differs is
+    set: setting a variable runs everything that watches it, and some
+    of those reload the clip or repaint the viewer -- opening a node
+    whose settings are already showing does nothing at all."""
     if settings:
-        app._project_restore_vars(settings.get("vars") or {})
-        app._pipeline_state_apply(module, settings.get("state") or {})
+        restore_changed(app, settings.get("vars") or {})
+        state = settings.get("state") or {}
+        try:
+            same = state == app._pipeline_state_collect(module)
+        except Exception:
+            same = False
+        if not same:
+            app._pipeline_state_apply(module, state)
     force_working_colour(app, module, raw=raw)
+
+
+def restore_changed(app, data):
+    """_project_restore_vars, skipping the variables already at their
+    value."""
+    try:
+        types = app._project_var_types()
+    except Exception:
+        return app._project_restore_vars(data)
+    for name, value in (data or {}).items():
+        var = getattr(app, name, None)
+        if not isinstance(var, types):
+            continue
+        try:
+            if var.get() == value:
+                continue
+        except Exception:
+            pass
+        try:
+            var.set(value)
+        except Exception:
+            pass
 
 
 def force_working_colour(app, module, raw=False):
@@ -2586,6 +2618,7 @@ class NodeGraphUI:
         self._make_context_bar()
         self._make_block_tab()
         self._uniform_tabs()
+        self._one_layout()
         self._make_holders()
         self._lock_inputs()
         self._hide_colour_rows()
@@ -2698,33 +2731,36 @@ class NodeGraphUI:
         self._view_cv.bind("<Configure>", lambda _e: self._view_draw())
         self._view_state = {"path": None, "n": 0, "token": 0, "img": None}
         self.block_log = app._logw(rf, "Activity Log")
+        self.block_view.pack(fill="both", expand=True,
+                             before=self.block_log.master.master.pack_slaves()[0])
         self._block_for = None
 
     # ── the Input's viewer ───────────────────────────────────────────
-    def _view_show(self, on):
-        """The viewer above the log (Input open) or the log alone."""
+    def _view_show(self, on=True):
+        """The viewer and its timeline: on every node that is not a
+        module -- the Input shows what it reads, an Output or a Merge
+        what reaches it -- so no node opens on an empty page."""
         try:
-            log_frame = self.block_log.master
-            log_label = [w for w in log_frame.master.winfo_children()
-                         if isinstance(w, tk.Label)][-1]
-            if on and not self.block_view.winfo_manager():
-                self.block_view.pack(fill="both", expand=True,
-                                     before=log_label)
-                log_frame.pack_configure(expand=False)
-                self._small_log(self.block_log)
-            elif not on and self.block_view.winfo_manager():
-                self.block_view.pack_forget()
-                log_frame.pack_configure(expand=True)
+            if not self.block_view.winfo_manager():
+                self.block_view.pack(fill="both", expand=True)
         except Exception:
             pass
-        try:                                 # and its timeline with it
-            tl = self.app._tl_frames[self.BLOCK_TAB]
-            if on and self._docked == self.BLOCK_TAB:
-                tl.pack(fill="x", padx=12, pady=4)
-            elif not on:
-                tl.pack_forget()
-        except Exception:
-            pass
+
+    def _what_reaches(self, n):
+        """An Output or a Merge in the viewer: the result of the node
+        before it when that is on disk, else the Input -- described as
+        the Input is, for _view_open."""
+        inp = the(self.script, "input")
+        p = self._upstream_path(n["id"])
+        if not p or os.path.abspath(str(p)) == os.path.abspath(
+                str(inp.get("path") or "")):
+            return inp
+        before = node(self.script, source_of(self.script, n["id"]))
+        who = f"From {_LABEL.get((before or {}).get('type'), 'the node before')}"
+        win = window_of_path(p)
+        if win:
+            who += f"  \u00b7  frames {win[0] + 1}\u2013{win[1]}"
+        return {"path": p, "colour": None, "who": who}
 
     def _view_pick(self, i):
         """A box on the timeline was clicked."""
@@ -2753,8 +2789,6 @@ class NodeGraphUI:
     # the same place: a range slider, a numbered full-width timeline
     # (App.UNIFORM_TABS draws them alike) under one "Frames" heading,
     # and a small Activity Log.
-    LOG_LINES = 5
-    LOG_PX = 150                   # the log's pane, where a divider sets it
     LOGS = {"exr": "elog", "smudge": "sm_log_txt",
             "organic": "organic_log_txt", "fixframes": "ff_log_txt",
             "sam": "sam_log_txt", "upscale": "usc_log",
@@ -2869,7 +2903,11 @@ class NodeGraphUI:
                 self._panel_w = want
             want = self.__dict__.get("_panel_w", want)
             pw = self._tab_split(key)
-            if pw is None or pw.winfo_width() < want + 200:
+            if pw is None:
+                return
+            if pw.winfo_width() < want + 200:
+                pw.update_idletasks()        # (a tab just shown: lay it out)
+            if pw.winfo_width() < want + 200:
                 return
             if abs(int(pw.sash_coord(0)[0]) - want) > 1:
                 pw.sash_place(0, want, 1)
@@ -2908,56 +2946,305 @@ class NodeGraphUI:
                      "Press Run to Selected: it will render every frame up "
                      "to here.", err=True)
 
-    def _small_log(self, w):
-        """A log whose box is as tall as its scrollbar asks for, not as
-        its lines: hold the box itself to LOG_LINES."""
+    # ── one layout for every node ────────────────────────────────────
+    # Every node's tab is the same: the settings column on the left at
+    # one width, its viewer on the right, and along the bottom of the
+    # window -- outside the tabs, so it never moves -- ONE Activity Log
+    # and the node's timeline with its range slider, one height for all.
+    # The modules' own logs are hidden; what they say is written to the
+    # shared log, under the node's name.
+    SHARED_LOG_LINES = 4
+    STRIP_ROW_H = 24             # the "Frames" row of every timeline
+    # Drawing a module repaints from scratch; opening a node sets its
+    # settings one by one and each setting used to repaint it -- the
+    # Upscale Studio drew its viewer and frequency graph five times
+    # over. While a node opens these are run once, at the end.
+    PAINTERS = ("_ups_draw", "_ups_freq_refresh", "_ups_redraw_tiles",
+                "_ups_models_changed", "_det_draw", "_det_freq_refresh",
+                "_det_redraw_tiles", "_det_models_changed",
+                "_usc_redraw_tiles", "_usc_models_changed",
+                "_organic_redraw", "_sam_redraw", "_ff_redraw")
+    _batch = None
+
+    def _batched(self, fn):
+        """Run fn with the modules' repaints held back, then repaint
+        each once."""
+        if self._batch is not None:
+            return fn()
+        self._batch = {}
+        try:
+            return fn()
+        finally:
+            pending, self._batch = self._batch, None
+            if pending:
+                try:
+                    self.app.update_idletasks()      # final sizes first
+                except Exception:
+                    pass
+                for f in pending.values():
+                    try:
+                        f()
+                    except Exception:
+                        pass
+
+    def _one_layout(self):
+        app, at = self.app, self.at
+        # repaints held back while a node opens
+        for name in self.PAINTERS:
+            fn = getattr(app, name, None)
+            if fn is None:
+                continue
+
+            def held(*a, _fn=fn, _name=name, **k):
+                if self._batch is not None and not a and not k:
+                    self._batch[_name] = _fn
+                    return None
+                return _fn(*a, **k)
+            setattr(app, name, held)
+        # one Activity Log, above the timeline, for every node
+        bar = app._tl_bar
+        box = tk.Frame(bar, bg=at.BG)
+        box.pack(fill="x", padx=12, pady=(4, 0))
+        tk.Label(box, text="Activity Log", font=at.FSM, bg=at.BG,
+                 fg=at.G, anchor="w").pack(fill="x")
+        holder = tk.Frame(box, bg=at.S2, highlightthickness=1,
+                          highlightbackground=at.BD)
+        holder.pack(fill="x")
+        txt = tk.Text(holder, bg=at.S2, fg=at.G, font=at.FM, bd=0,
+                      highlightthickness=0, wrap="word", state="disabled",
+                      padx=8, pady=4, height=self.SHARED_LOG_LINES)
+        txt.pack(side="left", fill="both", expand=True)
+        try:
+            app._mk_scrollbar(holder, txt).pack(side="right", fill="y")
+        except Exception:
+            pass
+        # held to its lines (the scrollbar would ask for far more)
         try:
             from tkinter import font as tkfont
-            line = tkfont.Font(font=w.cget("font")).metrics("linespace")
-            w.configure(height=self.LOG_LINES)
+            line = tkfont.Font(font=txt.cget("font")).metrics("linespace")
+        except Exception:
+            line = 15
+        holder.configure(height=self.SHARED_LOG_LINES * line + 12)
+        holder.pack_propagate(False)
+        for tag, col in (("ok", getattr(at, "GR", "#66CC66")),
+                         ("err", getattr(at, "RB", "#E0584F")),
+                         ("hi", at.W), ("dim", "#5A5A5A"),
+                         ("who", "#777777")):
+            txt.tag_configure(tag, foreground=col)
+        self.shared_log = txt
+        # what the modules (and the graph) log is written there
+        sources = {}
+        for module, name in self.LOGS.items():
+            w = getattr(app, name, None)
+            if w is not None:
+                t = [t for t, m in _MODULE.items() if m == module]
+                sources[w] = _LABEL.get(t[0], module) if t else module
+        sources[self.block_log] = ""
+        plain = app.log
+
+        import threading
+
+        def log(w, msg, tag="dim"):
+            who = sources.get(w)
+            if who is None:
+                return plain(w, msg, tag)
+            if threading.current_thread() is not threading.main_thread():
+                return plain(w, msg, tag)    # (it comes back on the Tk loop)
+            # the module's own log keeps its lines (hidden, but what it
+            # reads back), and the shared one shows them
+            if w is not self.block_log:
+                plain(w, msg, tag)
+            return plain(txt, f"{who}  \u2502  {msg}" if who else msg, tag)
+        app.log = log
+        self._hide_module_logs()
+        # the vertical splits the modules reset when shown had the log
+        # as their bottom pane: only the viewer is redrawn now
+        def safe(fn):
+            def run():
+                try:
+                    fn()
+                except Exception:
+                    pass
+            return run
+
+        def exr_reset():
+            vp = app._exr_vpaned
+            vp.update_idletasks()
+            total = vp.winfo_height()
+            if total > 320 and len(vp.panes()) > 1:
+                vp.sash_place(0, 0, max(120, total - 150))
+            app._e2m_draw_preview()
+        app._exr_reset_sash = safe(exr_reset)
+        for key, draw in (("_usc_reset_sash", "_usc_display"),
+                          ("_ups_reset_sash", "_ups_draw"),
+                          ("_det_reset_sash", "_det_draw")):
+            if hasattr(app, draw):
+                setattr(app, key, safe(lambda d=draw: getattr(app, d)()))
+        # every timeline: the same rows, a frame counter, and it follows
+        # the shared frame and span the moment its clip lands
+        self._strip_lbls = {}
+        for key, host in app._tl_frames.items():
+            self._even_strip(key, host)
+        for module, name in self.TIMELINES.items():
+            tl = getattr(app, name, None)
+            if tl is not None and hasattr(tl, "set_frames"):
+                plain_sf = tl.set_frames
+
+                def set_frames(frames, _p=plain_sf, _m=module):
+                    out = _p(frames)
+                    if self._docked == _m:
+                        app.after_idle(lambda: self._follow_frame(_m))
+                    return out
+                tl.set_frames = set_frames
+        for module, name in self.RANGE_BARS.items():
+            rb = getattr(app, name, None)
+            if rb is not None and hasattr(rb, "set_n") \
+                    and module not in self.OWN_BARS:
+                plain_n = rb.set_n
+
+                def set_n(n, _p=plain_n, _m=module):
+                    out = _p(n)
+                    if self._docked == _m:
+                        app.after_idle(lambda: self._apply_range(_m))
+                    return out
+                rb.set_n = set_n
+
+    def _hide_module_logs(self):
+        """Take each module's own log off its tab: its pane where it has
+        one (the viewer gets the room), else the box and its heading."""
+        app = self.app
+        boxes = [getattr(app, n, None) for n in self.LOGS.values()]
+        boxes.append(self.block_log)
+        for w in boxes:
+            if w is None:
+                continue
             box = w.master
-            box.pack_propagate(False)
-            box.configure(height=self.LOG_LINES * line + 16)
+            pane, x = None, box
+            while x is not None and x.master is not None:
+                if x.master.winfo_class() == "Panedwindow":
+                    pane = x
+                    break
+                x = x.master
+            pw = pane.master if pane is not None else None
+            if pw is not None and str(pw.cget("orient")) == "vertical" \
+                    and len(pw.panes()) > 1 and self._only_log(pane, box):
+                try:
+                    pw.forget(pane)
+                    # the drag handles of the sash that went with it
+                    left = len(pw.panes()) - 1
+                    handles = [c for c in pw.winfo_children()
+                               if isinstance(c, tk.Label)
+                               and str(c.cget("text")) == "\u00b7\u00b7\u00b7"]
+                    for c in handles[left:]:
+                        c.place_forget()
+                        c.lower()
+                except Exception:
+                    pass
+                continue
+            self._hide_box(box)
+        # Lens Studio's fold-away "Log" row
+        try:
+            app._organic_log_arrow.master.pack_forget()
         except Exception:
             pass
 
-    def _uniform_log(self, module):
-        """The module's Activity Log at the one small size: LOG_LINES
-        where it has a height of its own, LOG_PX where a divider under
-        the viewer sets it."""
-        app = self.app
-        w = getattr(app, self.LOGS.get(module, ""), None)
-        if w is None:
-            return
+    @staticmethod
+    def _only_log(pane, box):
+        """Is this pane the log and its heading, nothing else?"""
+        def walk(w):
+            for c in w.winfo_children():
+                if c is box:
+                    continue
+                if c.winfo_manager() and c.winfo_class() not in (
+                        "Label", "Frame") and not walk_ok(c):
+                    return False
+                if c.winfo_class() == "Frame" and c.winfo_manager() \
+                        and not walk(c):
+                    return False
+            return True
+
+        def walk_ok(c):
+            return c.winfo_class() in ("Scrollbar", "TScrollbar", "Canvas") \
+                and c.master is box
+        return walk(pane)
+
+    @staticmethod
+    def _hide_box(box):
+        """pack_forget a log's box and the heading packed just before it."""
         try:
-            if module == "organic" and not getattr(app, "_organic_log_open",
-                                                   True):
-                app._organic_log_arrow.event_generate("<Button-1>")
-            if str(w.pack_info().get("expand")) in ("0", "False"):
-                w.configure(height=self.LOG_LINES)
-                return
-            if module == "organic":
-                self._small_log(w)
-            child, pw = w, w.master
-            while pw is not None and pw.winfo_class() not in (
-                    "Panedwindow", "TPanedwindow"):
-                child, pw = pw, pw.master
-            if pw is None or str(pw.cget("orient")) != "vertical":
-                return
-            panes = [str(p) for p in pw.panes()]
-            if str(child) not in panes or panes[-1] != str(child) \
-                    or len(panes) < 2:
-                return
-            h = pw.winfo_height()
-            if h < self.LOG_PX + 200:
-                return
-            i = len(panes) - 2
-            if pw.winfo_class() == "TPanedwindow":
-                pw.sashpos(i, h - self.LOG_PX)
-            else:
-                pw.sash_place(i, 1, h - self.LOG_PX)
+            sl = box.master.pack_slaves()
+            i = sl.index(box) if box in sl else -1
+            if i > 0:
+                prev = sl[i - 1]
+                text = ""
+                if isinstance(prev, tk.Label):
+                    text = str(prev.cget("text"))
+                else:
+                    labels = [c for c in prev.winfo_children()
+                              if isinstance(c, tk.Label)]
+                    text = str(labels[0].cget("text")) if labels else ""
+                if text in ("Activity Log", "Log", "Script log"):
+                    prev.pack_forget()
+            box.pack_forget()
         except Exception:
             pass
+
+    def _even_strip(self, key, host):
+        """Every timeline strip alike: its "Frames" row one height, the
+        module's own counter there replaced by the shared one."""
+        at = self.at
+        for row in host.pack_slaves():
+            if not isinstance(row, tk.Frame):
+                continue
+            labels = [c for c in row.winfo_children()
+                      if isinstance(c, tk.Label)]
+            if not any(str(c.cget("text")) == "Frames" for c in labels):
+                continue
+            row.configure(height=self.STRIP_ROW_H)
+            row.pack_propagate(False)
+            # (the modules spaced their rows a pixel or two apart)
+            for c in host.pack_slaves():
+                try:
+                    c.pack_configure(pady=(0, 4) if c is host.pack_slaves()[0]
+                                     else 0)
+                except Exception:
+                    pass
+            if key == self.BLOCK_TAB:
+                return
+            for c in labels:
+                try:
+                    if c.winfo_manager() == "pack" \
+                            and c.pack_info().get("side") == "right":
+                        c.pack_forget()
+                except Exception:
+                    pass
+            for c in row.winfo_children():      # buttons not cut short
+                if isinstance(c, tk.Frame):
+                    for b in c.winfo_children():
+                        if isinstance(b, tk.Label):
+                            try:
+                                b.configure(width=0)
+                            except Exception:
+                                pass
+            lbl = tk.Label(row, text="", font=at.FM, bg=at.BG, fg="#666666")
+            lbl.pack(side="right")
+            self._strip_lbls[key] = lbl
+            return
+
+    def _strip_label(self, module):
+        lbl = self.__dict__.get("_strip_lbls", {}).get(module)
+        if lbl is None:
+            return
+        try:
+            n = self.frame_count()
+            if not n:
+                tl = getattr(self.app, self.TIMELINES.get(module, ""), None)
+                n = tl.frame_count() if tl is not None else 0
+            lbl.configure(text=f"frame {int(self._frame) + 1} / {n}"
+                          if n else "")
+        except Exception:
+            pass
+
     _frame = 0
 
     # One span for every node, like the playhead: counted in the whole
@@ -3048,6 +3335,8 @@ class NodeGraphUI:
         f = int(i) + off
         if f != self._frame:
             self._frame = f
+            if self._docked in self.__dict__.get("_strip_lbls", {}):
+                self._strip_label(self._docked)
             # the boxes are green for the frame in view: look again
             if not self.__dict__.get("_recolour_due"):
                 self._recolour_due = True
@@ -3058,9 +3347,11 @@ class NodeGraphUI:
                         self.redraw()
                 self.app.after(250, again)
 
-    def _follow_frame(self, module, tries=12):
-        """Bring the module being shown onto the shared frame, once its
-        clip is loaded (some modules load on a thread: wait for it)."""
+    def _follow_frame(self, module):
+        """Bring the module being shown onto the shared frame and span.
+        A module that loads its clip on a thread calls this again when
+        the frames land (_one_layout hooks its timeline's set_frames and
+        its slider's set_n) -- nothing is polled or put back on a timer."""
         app = self.app
         tl = getattr(app, self.TIMELINES.get(module, ""), None)
         if tl is None:
@@ -3069,23 +3360,9 @@ class NodeGraphUI:
             n = tl.frame_count()
         except Exception:
             return
+        self._strip_label(module)
         if not n:
-            if tries > 0:
-                app.after(250, lambda: self._follow_frame(module, tries - 1))
             return
-        shown = self.__dict__.setdefault("_framed", {})
-        key = (self._loaded_preview.get(module), n)
-        if shown.get(module) != key:             # a clip new to this module
-            shown[module] = key
-
-            def again():
-                # (a module that loads on a thread resets its slider to
-                # a 22-frame default when the clip lands: put the span
-                # back a few times)
-                if shown.get(module) == key:
-                    self._apply_range(module)
-            for ms in (400, 1000, 2000):
-                app.after(ms, again)
         self._apply_range(module)
         want = min(max(0, int(self._frame) - self._clip_offset(module)), n - 1)
         try:
@@ -3115,8 +3392,10 @@ class NodeGraphUI:
             self._view_frame_lbl.configure(text="")
             return
         sh = n.get("shot")
-        who = ""
-        if n.get("preview"):
+        who = n.get("who") or ""
+        if who:
+            pass
+        elif n.get("preview"):
             who = f"Preview shot {n['preview']}"
         elif sh and sh.get("shot"):
             who = f"Shot {sh['shot']}"
@@ -3195,7 +3474,7 @@ class NodeGraphUI:
             text=(st.get("who") + "  \u00b7  " if st.get("who") else "")
             + f"{n} frame(s)" + (f" ({n / st.get('fps', 24.0):.1f} s)"
                                  if not os.path.isdir(p) else "") + extra
-            + f"\n{p}")
+            + f"  \u00b7  {os.path.basename(str(p).rstrip(os.sep))}")
 
         def work():
             # Shown the way MOV <-> EXR shows a frame: the values the
@@ -3316,12 +3595,14 @@ class NodeGraphUI:
             return v
 
         self._block_for = n["id"] if n else None
-        self._view_show(n is not None and n["type"] == "input")
+        self._view_show()
         if n is None:
             return head("Node graph", "Click a node: its settings show here.")
         nid, t = n["id"], n["type"]
         if t == "input":
             self._view_open(n)
+        else:
+            self._view_open(self._what_reaches(n))
         if t == "input":
             import shot_tracker
             head("Read \u2014 Input", "What the script reads. The same script "
@@ -4374,6 +4655,9 @@ class NodeGraphUI:
                             "node passes its frames through.", err=True)
         if nid != self.sel and not self._offer_work_save():
             return                           # hand work not dealt with yet
+        return self._batched(lambda: self._select(nid, n))
+
+    def _select(self, nid, n):
         self.stash()
         again = nid == self.sel
         self.sel, self.sel_edge = nid, None
@@ -4390,12 +4674,9 @@ class NodeGraphUI:
                 # First visit: the tab as it stands becomes this node's.
                 n["settings"] = collect_settings(self.app, module)
             self.app.show(module)
+            self._uniform_panel(module)
             self._preview(n, module)
             self._follow_frame(module)
-            self._uniform_log(module)
-            self._uniform_panel(module)
-            self.app.after(300, lambda m=module: (self._uniform_log(m),
-                                                  self._uniform_panel(m)))
             if n["type"] in SHOT_SPECIFIC and not again:
                 self._ff_edited = False
                 self._load_work(n)
@@ -4403,9 +4684,8 @@ class NodeGraphUI:
                      "and belong to this node.")
         else:
             self.app.show(self.BLOCK_TAB)
-            self._block_panel(n)
             self._uniform_panel(self.BLOCK_TAB)
-            self.app.after(300, lambda: self._uniform_panel(self.BLOCK_TAB))
+            self._block_panel(n)
             self.say({"merge": "EXR Merge \u2014 its layer name is on the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
@@ -6802,7 +7082,6 @@ class NodeGraphUI:
         # viewer shows the shot being worked on, the log is under it).
         try:
             self.select(the(self.script, "input")["id"])
-            self.block_log.configure(height=14)
             self._block_log_add(self.log_lines[0])
         except Exception:
             pass
@@ -6877,10 +7156,7 @@ class NodeGraphUI:
                 nlines = 1 + len(results) + len(pub) + bool(pub)
                 for line in self.log_lines[-nlines:]:
                     self._block_log_add(line)
-                try:
-                    self.block_log.configure(height=self.LOG_LINES)
-                except Exception:
-                    pass
+
                 self.say(f"Finished: {good} of {len(results)} shot(s) "
                          "succeeded. Log has the list.", err=good < len(results))
                 # One pop-up at the end: every shot, the version it
