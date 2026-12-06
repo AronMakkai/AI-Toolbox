@@ -1152,5 +1152,83 @@ class TestTheCache(unittest.TestCase):
         self.assertNotIn("s1", c.index)
 
 
+class TestZDepth(unittest.TestCase):
+    """Z Depth: Video Depth Anything Small as a node of its own."""
+
+    def test_it_is_a_node_with_its_own_settings(self):
+        import depth_node as dn
+        self.assertIn("depth", ng.ADDABLE)
+        self.assertEqual(ng._LABEL["depth"], "Z Depth")
+        self.assertIsNone(ng._MODULE["depth"])     # engine-native, no tab
+        s, (d,) = chain("depth")
+        n = ng.node(s, d)
+        self.assertEqual(dn.options(n), dn.DEFAULTS)
+        n["settings"] = {"depth": {"look": "near_black"}}
+        self.assertEqual(dn.options(n)["look"], "near_black")
+        self.assertEqual(dn.options(n)["size"], "518")
+        # Its settings are part of what the cache keys it by.
+        a = ng.node_signature(s, d, "/in", None, "x", True, None)
+        n["settings"] = {"depth": {"look": "near_white"}}
+        b = ng.node_signature(s, d, "/in", None, "x", True, None)
+        self.assertNotEqual(a, b)
+        self.assertFalse(ng.is_bypassed(n, True))
+        n["bypass"] = True
+        self.assertTrue(ng.is_bypassed(n, True))
+
+    def test_a_run_to_selected_gives_it_a_full_window(self):
+        s, (d,) = chain("depth")
+        win, why = ng.run_window(s, d, 50, 200)
+        self.assertEqual(win[1] - win[0], ng.DEPTH_MIN)
+        self.assertIn("Z Depth", why)
+
+    def test_depth_is_normalised_over_the_whole_clip(self):
+        import numpy as np
+        import depth_node as dn
+        d = np.stack([np.full((4, 4), v, np.float32) for v in (1, 2, 3)])
+        w = dn.normalise(d, "near_white")
+        self.assertAlmostEqual(float(w[0].max()), 0.0, places=3)
+        self.assertAlmostEqual(float(w[2].min()), 1.0, places=3)
+        self.assertGreater(float(w[1].mean()), 0.4)      # not per frame
+        b = dn.normalise(d, "near_black")
+        self.assertTrue(np.allclose(b, 1.0 - w))
+        self.assertTrue(np.allclose(dn.normalise(d, "raw"), d))
+        flat = dn.normalise(np.ones((2, 3, 3), np.float32), "near_white")
+        self.assertEqual(float(flat.max()), 0.0)
+
+    def test_a_depth_frame_has_rgb_and_z(self):
+        try:
+            import OpenEXR
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "a.0001.exr")
+            dn.write_frame(p, np.linspace(0, 1, 12, dtype=np.float32)
+                           .reshape(3, 4), aspect=2.0)
+            h = OpenEXR.InputFile(p).header()
+            self.assertEqual(set(h["channels"]), {"R", "G", "B", "Z"})
+            self.assertEqual(h["dataWindow"].max.x, 3)
+            self.assertAlmostEqual(h["pixelAspectRatio"], 2.0)
+
+    def test_status_says_what_the_first_run_fetches(self):
+        import depth_node as dn
+        with tempfile.TemporaryDirectory() as tmp:
+            ready, said = dn.status(tmp)
+            self.assertFalse(ready)
+            self.assertIn("weights", said)
+            self.assertIn(str(dn.WEIGHTS_MB), said)
+
+    def test_a_movie_is_refused(self):
+        class App:
+            def _adw_output_root(self, cur):
+                return tempfile.gettempdir()
+        s, (d,) = chain("depth")
+        with tempfile.NamedTemporaryFile(suffix=".mov") as f:
+            with self.assertRaises(RuntimeError) as cm:
+                ng._start_depth(App(), {"log_q": []}, ng.node(s, d), f.name)
+        self.assertIn("MOV", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
