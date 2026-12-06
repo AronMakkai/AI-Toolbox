@@ -1226,8 +1226,72 @@ class TestZDepth(unittest.TestCase):
         s, (d,) = chain("depth")
         with tempfile.NamedTemporaryFile(suffix=".mov") as f:
             with self.assertRaises(RuntimeError) as cm:
-                ng._start_depth(App(), {"log_q": []}, ng.node(s, d), f.name)
+                ng._start_estimator(App(), {"log_q": []}, ng.node(s, d), f.name)
         self.assertIn("MOV", str(cm.exception))
+
+
+class TestNormals(unittest.TestCase):
+    """Normals: MoGe-2 small (MIT) as a node of its own."""
+
+    def test_it_is_a_node_with_its_own_settings(self):
+        import normals_node as mn
+        self.assertIn("normals", ng.ADDABLE)
+        self.assertIsNone(ng._MODULE["normals"])
+        self.assertIs(ng.estimator("normals"), mn)
+        s, (d,) = chain("normals")
+        n = ng.node(s, d)
+        self.assertEqual(mn.options(n), mn.DEFAULTS)
+        a = ng.node_signature(s, d, "/in", None, "x", True, None)
+        n["settings"] = {"normals": {"steady": "2"}}
+        self.assertEqual(mn.options(n)["steady"], "2")
+        self.assertNotEqual(
+            a, ng.node_signature(s, d, "/in", None, "x", True, None))
+
+    def test_only_cleanly_licensed_models(self):
+        import depth_node as dn
+        import normals_node as mn
+        self.assertIn("Video-Depth-Anything-Small", dn.WEIGHTS_URL)
+        self.assertIn("moge-2-vits-normal", mn.WEIGHTS_URL)
+        self.assertIn(mn.CODE_SHA, mn.CODE_URL)
+
+    def test_axes_and_steadying(self):
+        import numpy as np
+        import normals_node as mn
+        cv = np.zeros((1, 2, 2, 3), np.float32)
+        cv[..., 2] = -1.0                       # facing the camera (OpenCV)
+        self.assertTrue(np.allclose(mn.convert(cv, "camera_gl")[..., 2], 1))
+        self.assertTrue(np.allclose(mn.convert(cv, "picture")[..., 2], 1))
+        self.assertTrue(np.allclose(mn.convert(cv, "picture")[..., 0], .5))
+        self.assertTrue(np.allclose(mn.convert(cv, "camera_cv"), cv))
+        seq = np.zeros((3, 1, 1, 3), np.float32)
+        seq[:, 0, 0, 2] = -1
+        seq[1, 0, 0] = [1, 0, 0]                 # one frame flicks sideways
+        out = mn.steady(seq, 1)
+        self.assertTrue(np.allclose(np.linalg.norm(out, axis=-1), 1))
+        self.assertLess(out[1, 0, 0, 0], 0.9)    # calmed
+        self.assertIs(mn.steady(seq, 0), seq)
+
+    def test_utils3d_stand_in_says_what_is_missing(self):
+        import normals_node as mn
+        m = mn._utils3d_stand_in()
+        with self.assertRaises(RuntimeError):
+            m.pt.depth_map_to_point_map(None)
+
+    def test_status_and_write(self):
+        import numpy as np
+        import normals_node as mn
+        with tempfile.TemporaryDirectory() as tmp:
+            ready, said = mn.status(tmp)
+            self.assertFalse(ready)
+            self.assertIn(str(mn.WEIGHTS_MB), said)
+            try:
+                import OpenEXR
+            except ImportError:
+                return
+            p = os.path.join(tmp, "a.exr")
+            mn.write_frame(p, np.zeros((2, 3, 3), np.float32))
+            self.assertEqual(set(OpenEXR.InputFile(p).header()["channels"]),
+                             {"R", "G", "B"})
 
 
 if __name__ == "__main__":

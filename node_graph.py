@@ -61,6 +61,7 @@ NODE_TYPES = (
     ("sam",       "SAM 3",              "sam"),
     ("smudge",    "Paint Studio",       "smudge"),
     ("depth",     "Z Depth",            None),
+    ("normals",   "Normals",            None),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -2120,29 +2121,43 @@ def _start_merge(app, st, n, cur):
     st["result"] = result
 
 
-def _start_depth(app, st, n, cur):
-    """Z Depth: Video Depth Anything - Small on the frames that arrive
-    (depth_node.run), in a thread, with the busy/result pair the poller
-    expects. Its result is a grey depth picture (and a Z channel): to
-    carry it beside the picture, branch it off and EXR Merge it back."""
+# Nodes that run a local estimator on the frames that arrive: type ->
+# (its module, the folder name its results go in). Licences: Video
+# Depth Anything Small Apache-2.0, MoGe-2 MIT (code and weights).
+ESTIMATORS = {"depth": ("depth_node", "DEPTH"),
+              "normals": ("normals_node", "NORMALS")}
+
+
+def estimator(t):
+    """The module that does a Z Depth / Normals node's work."""
+    import importlib
+    return importlib.import_module(ESTIMATORS[t][0])
+
+
+def _start_estimator(app, st, n, cur):
+    """Z Depth (Video Depth Anything Small) or Normals (MoGe-2 small)
+    on the frames that arrive (<module>.run), in a thread, with the
+    busy/result pair the poller expects. The result is a picture of
+    its own (depth grey, normals as RGB): to carry it beside the
+    picture, branch it off and EXR Merge it back."""
     import threading
-    import depth_node
+    mod = estimator(n["type"])
     if os.path.isfile(cur):
         raise RuntimeError("a movie arrived \u2014 put a MOV \u2192 EXR "
-                           "node before Z Depth")
-    root = os.path.join(app._adw_output_root(cur), "DEPTH")
+                           f"node before {_LABEL[n['type']]}")
+    root = os.path.join(app._adw_output_root(cur), ESTIMATORS[n["type"]][1])
     v = 1
     while os.path.exists(f"{root}_v{v:02d}"):
         v += 1
     out_dir = f"{root}_v{v:02d}"
     box = {"out": None}
     tlog = _thread_log(st)
-    opts = depth_node.options(n)
+    opts = mod.options(n)
 
     def work():
         try:
-            box["out"] = depth_node.run(app, cur, out_dir, opts, log=tlog,
-                                        frame_files=frame_files)
+            box["out"] = mod.run(app, cur, out_dir, opts, log=tlog,
+                                 frame_files=frame_files)
         except Exception as ex:
             st["out_err"] = str(ex) or type(ex).__name__
     t = threading.Thread(target=work, daemon=True)
@@ -2397,13 +2412,13 @@ def _next(app):
         except Exception as ex:
             return _finish(app, False, f"Output: {ex}")
         return app.after(200, lambda: _wait(app))
-    if n["type"] == "depth":
-        app._pipeline_log(f"\u2500\u2500 Z Depth: {os.path.basename(cur)}")
+    if n["type"] in ESTIMATORS:
+        app._pipeline_log(f"\u2500\u2500 {label}: {os.path.basename(cur)}")
         _mark(st, nid, "running")
         try:
-            _start_depth(app, st, n, cur)
+            _start_estimator(app, st, n, cur)
         except Exception as ex:
-            return _finish(app, False, f"Z Depth: {ex}")
+            return _finish(app, False, f"{label}: {ex}")
         return app.after(200, lambda: _wait(app))
     if n["type"] == "merge":
         app._pipeline_log(f"\u2500\u2500 EXR Merge \u201c{n.get('layer')}\u201d: "
@@ -2543,7 +2558,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "smudge": ("Paint", "Studio"),
              "sam": ("SAM 3", "Masks"),
              "merge": ("EXR", "Merge"),
-             "depth": ("Z Depth", "VDA Small")}
+             "depth": ("Z Depth", "VDA Small"),
+             "normals": ("Normals", "MoGe-2 S")}
 
 
 def block_type(t):
@@ -3579,8 +3595,8 @@ class NodeGraphUI:
         """Rebuild the panel if the Input, Output or a Merge is the
         open node (its values changed)."""
         n = node(self.script, self.sel) if self.sel else None
-        if n is not None and n["type"] in ("input", "output", "merge",
-                                           "depth"):
+        if n is not None and (n["type"] in ("input", "output", "merge")
+                              or n["type"] in ESTIMATORS):
             self._block_panel(n)
         elif self._docked == self.BLOCK_TAB:
             self._block_panel(None)
@@ -3651,11 +3667,11 @@ class NodeGraphUI:
         nid, t = n["id"], n["type"]
         if t == "input":
             self._view_open(n)
-        elif t == "depth" and self.cache_path(nid):
+        elif t in ESTIMATORS and self.cache_path(nid):
             p = self.cache_path(nid)
             win = window_of_path(p)
             self._view_open({"path": p, "colour": None,
-                             "who": "Z Depth result" + (
+                             "who": f"{_LABEL[t]} result" + (
                                  f"  \u00b7  frames {win[0] + 1}\u2013{win[1]}"
                                  if win else "")})
         else:
@@ -3792,6 +3808,8 @@ class NodeGraphUI:
                  n.get("publish"), lambda on: self.set_node(nid, publish=on))
         elif t == "depth":
             self._depth_panel(n, head, line, buttons, choose)
+        elif t == "normals":
+            self._normals_panel(n, head, line, buttons, choose)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
                  "layer of the stream passing through.")
@@ -3816,7 +3834,7 @@ class NodeGraphUI:
     def _depth_panel(self, n, head, line, buttons, choose):
         """Z Depth's settings: how the depth is written, and the model."""
         import depth_node
-        app, at, nid = self.app, self.at, n["id"]
+        app, nid = self.app, n["id"]
         opts = depth_node.options(n)
         head("Z Depth \u2014 Video Depth Anything Small",
              "A depth map for every frame, consistent from frame to frame. "
@@ -3844,25 +3862,71 @@ class NodeGraphUI:
                 "beside it: + Branch \u2192 Z Depth from the node before, then "
                 "drag its right dot onto an EXR Merge \u2014 the final EXR gets "
                 "depth.R / G / B.")
-        c = app._card(self.block_body, "Model")
-        ready, said = depth_node.status()
-        line(c, said, at.W if ready else None)
-        if not ready:
-            buttons(c, ("Download now", self._depth_download))
-        line(c, "Video Depth Anything \u2014 ByteDance, Apache-2.0.")
+        self._model_card(n, line, buttons, "Video Depth Anything \u2014 "
+                         "ByteDance, Apache-2.0 (free for commercial use).")
 
-    def _depth_download(self):
-        """Fetch the model now (it would be fetched by the first run)."""
+    def _normals_panel(self, n, head, line, buttons, choose):
+        """Normals' settings: how they are written, and the model."""
+        import normals_node as mn
+        app, nid = self.app, n["id"]
+        opts = mn.options(n)
+        head("Normals \u2014 MoGe-2 small",
+             "A surface normal for every pixel, in camera space. It runs on "
+             "this computer; nothing is uploaded.")
+
+        def put(key, value):
+            st = dict(((n.get("settings") or {}).get("normals") or {}))
+            st[key] = value
+            self.set_node(nid, settings={"normals": st})
+
+        def pick(c, label, table, key):
+            names = dict(table)
+            choose(c, label, [v for _k, v in table],
+                   names.get(str(opts[key]), names[mn.DEFAULTS[key]]),
+                   lambda v: put(key, {b: a for a, b in table}[v]))
+        c = app._card(self.block_body, "Normals")
+        pick(c, "Written as", mn.LOOKS, "look")
+        pick(c, "Detail", mn.QUALITY, "tokens")
+        pick(c, "Steady", mn.STEADY, "steady")
+        line(c, "The model looks at one frame at a time; Steady averages "
+                "each frame with its neighbours to calm any shimmer (too "
+                "strong softens fast motion). Fine is the model's own "
+                "setting; Fast and Standard look at the frame more coarsely "
+                "and are quicker.")
+        c = app._card(self.block_body, "What it writes")
+        line(c, "The normal in R, G, B (half float). The first choice "
+                "matches a renderer's camera-space N pass: x right, y up, z "
+                "towards the camera, \u22121\u20261. To carry it beside "
+                "the picture: + Branch \u2192 Normals, then EXR Merge it "
+                "back as a layer (e.g. N).")
+        self._model_card(n, line, buttons, "MoGe-2 \u2014 Microsoft "
+                         "Research, MIT licence, code and weights (free for "
+                         "commercial use).")
+
+    def _model_card(self, n, line, buttons, credit):
+        """The estimator's model: installed or not, and a download."""
+        mod = estimator(n["type"])
+        c = self.app._card(self.block_body, "Model")
+        ready, said = mod.status()
+        line(c, said, self.at.W if ready else None)
+        if not ready:
+            buttons(c, ("Download now",
+                        lambda: self._model_download(n["type"])))
+        line(c, credit)
+
+    def _model_download(self, t):
+        """Fetch a node's model now (it would be fetched by the first
+        run)."""
         import threading
-        import depth_node
+        mod, label = estimator(t), _LABEL[t]
         lines = []
 
         def work():
             try:
-                depth_node.ensure(lines.append)
-                lines.append("Z Depth: the model is ready.")
+                mod.ensure(lines.append)
+                lines.append(f"{label}: the model is ready.")
             except Exception as ex:
-                lines.append(f"\u2716 Z Depth: download failed \u2014 {ex}")
+                lines.append(f"\u2716 {label}: download failed \u2014 {ex}")
             lines.append(None)
 
         def pump():
@@ -3873,7 +3937,7 @@ class NodeGraphUI:
                 self._block_log_add(ln)
                 self.say(ln, err=ln.startswith("\u2716"))
             self.app.after(300, pump)
-        self.say("Z Depth: downloading the model\u2026")
+        self.say(f"{label}: downloading the model\u2026")
         threading.Thread(target=work, daemon=True).start()
         self.app.after(300, pump)
 
@@ -4812,6 +4876,8 @@ class NodeGraphUI:
             self.say({"merge": "EXR Merge \u2014 its layer name is on the left.",
                       "depth": "Z Depth \u2014 how the depth is written is on "
                                "the left.",
+                      "normals": "Normals \u2014 how they are written is on "
+                                 "the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
                       "input": "Input \u2014 what the script reads is on the "
