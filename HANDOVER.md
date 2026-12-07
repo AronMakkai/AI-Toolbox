@@ -302,6 +302,12 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Two SAM 3 nodes (7 Dec 2026, nodes_optimised)
+- `sam` = "SAM 3": text prompts only, procedural, never auto-bypassed, not in SHOT_SPECIFIC (no work file). `samshot` = "SAM 3 – Shot": same module (`_MODULE` "sam"), Include / Exclude / Box + text, work saved per shot (`SHOT_SPECIFIC["samshot"] = "sam"`), in `SHOT_ONLY` → gun icon, bypassed with Shot Mode off. `SAM_TYPES` = both.
+- UI: `_sam_tools(on)` on opening either node hides/shows `sam_inc_btn/exc/box`, clears points+bbox for the text node; `_sam_gate_clicks` rebinds the SAM canvas mouse once so nothing is placed while a text node is open (Pick Opaque/Transparent still work).
+- Engine: both go through `_start_hand_work`; `sam` has no folder → runs on its text, or passes frames through with a log line when the text is empty.
+- Older scripts: a `sam` node that had placed prompts is now a text node (its saved clicks are not read) — re-add it as SAM 3 – Shot.
+
 ## Slow-model notice narrowed; Lens layer default (7 Dec 2026, all branches)
 - Blip Blop (`_slow_model_notice`) now only when the selection about to run has a **fal.ai video model** on: `App.FAL_VIDEO_MODELS` = topaz, wan_vace, seedvr, flashvsr. Gate `_slow_notice_due(attr)` reads `self.__dict__[attr]` (`_usc_sel` / `_ups_sel` / `_det_sel`; `SLOW_NOTICE_SEL` maps Batch keys). Graph: `patience()` now gated by `_has_fal_video_node()` (non-bypassed nodes' `settings.state.models`); `AI_NODES` gone. Tests: TestPatienceNotice; TestSlowModelNotice still passes (one `self._slow_model_notice()` per entry, after the guard).
 - Lens Studio: `organic_layer_var` (Effect as EXR layer "lens", source stays main) **defaults on**; non-EXR source still falls back to a plain render with a log line.

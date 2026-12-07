@@ -644,7 +644,11 @@ class TestModelHoldsUnderAnyEdit(unittest.TestCase):
     def test_sam3_and_paint_are_nodes_marked_as_one_shots_work(self):
         self.assertIn("sam", ng.ADDABLE)
         self.assertEqual(ng._MODULE["sam"], "sam")
-        self.assertEqual(ng.SHOT_ONLY, ("smudge", "sam"))
+        self.assertEqual(ng.SHOT_ONLY, ("smudge", "samshot"))
+        # two SAM 3 nodes on the one module: words only, and per shot
+        self.assertIn("samshot", ng.ADDABLE)
+        self.assertEqual(ng._MODULE["samshot"], "sam")
+        self.assertNotIn("sam", ng.SHOT_SPECIFIC)
         self.assertTrue(set(ng.SHOT_ONLY) <= set(ng.SHOT_SPECIFIC))
         src = open(ng.__file__, encoding="utf-8").read()
         self.assertNotIn('("SAM 3", "sam"), ("Paint", "smudge")', src)  # no toolbar links
@@ -838,6 +842,11 @@ class TestRunOnAFewFrames(unittest.TestCase):
         sc2, (c,) = chain("fixframes")
         self.assertIsNone(ng.run_window(sc2, c, 50, 100,
                                         whole=lambda n: True)[0])
+        sc3, (d, e) = chain("samshot", "organic")
+        self.assertIsNone(ng.run_window(sc3, e, 50, 100)[0])
+        # ... and Shot Mode off bypasses it
+        self.assertEqual(ng.run_window(sc3, e, 50, 100,
+                                       shot_mode=False)[0], (45, 56))
 
     def test_a_few_frames_are_not_the_whole_shots_result(self):
         sc, (a,) = chain("organic", path="/x/plate")
@@ -919,11 +928,13 @@ class TestBypass(unittest.TestCase):
         paint = {"type": "smudge"}
         self.assertFalse(ng.is_bypassed(paint, shot_mode=True))
         self.assertTrue(ng.is_bypassed(paint, shot_mode=False))
-        sam = {"type": "sam"}
-        self.assertTrue(ng.is_bypassed(sam, shot_mode=False))
-        words = {"type": "sam",
-                 "settings": {"vars": {"sam_text_var": "person"}}}
-        self.assertFalse(ng.is_bypassed(words, shot_mode=False))
+        # SAM 3 (text prompts) runs everywhere, never off by default
+        self.assertFalse(ng.is_bypassed({"type": "sam"}, shot_mode=False))
+        # SAM 3 - Shot (placed prompts) is one shot's work
+        shot = {"type": "samshot",
+                "settings": {"vars": {"sam_text_var": "person"}}}
+        self.assertTrue(ng.is_bypassed(shot, shot_mode=False))
+        self.assertFalse(ng.is_bypassed(shot, shot_mode=True))
         self.assertFalse(ng.is_bypassed({"type": "organic"}, shot_mode=False))
 
     def test_a_bypass_changes_the_fingerprint_downstream(self):

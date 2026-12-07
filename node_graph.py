@@ -59,6 +59,7 @@ NODE_TYPES = (
     ("upscale",   "Expansion Studio",   "upscale"),
     ("organic",   "Lens Studio",        "organic"),
     ("sam",       "SAM 3",              "sam"),
+    ("samshot",   "SAM 3 – Shot",       "sam"),
     ("smudge",    "Paint Studio",       "smudge"),
     ("depth",     "Z Depth",            None),
     ("normals",   "Normals",            None),
@@ -98,28 +99,28 @@ INPUT_LAYER_DEFAULT_ON = ("organic",)
 # picked up again whenever the script runs on that shot. A shot with no
 # work file runs automatically: Fix Missing Frames scans for itself,
 # Paint Studio passes the frames on untouched.
-SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes", "sam": "sam"}
+SHOT_SPECIFIC = {"smudge": "paint", "fixframes": "fixframes",
+                 "samshot": "sam"}
+# SAM 3 comes as two nodes on the one module. "SAM 3" is told what to
+# find in words only: it is procedural, runs on every shot, and shows
+# no tools for placing points or boxes. "SAM 3 - Shot" has those tools
+# (and the words): what is placed is one shot's work, saved under the
+# shot, and the node is bypassed while Shot Mode is off.
+SAM_TYPES = ("sam", "samshot")
 # Of those, the ones that are ONLY hand work -- nothing to do on a shot
 # nobody has worked on. They are drawn red, so it is plain on sight
 # that the node is about one shot. (Fix Missing Frames scans by itself
 # and only its hand-cleared markers are per shot, so it is not red.)
-SHOT_ONLY = ("smudge", "sam")
+SHOT_ONLY = ("smudge", "samshot")
 def is_bypassed(n, shot_mode=True):
     """Does this node pass its frames straight through? Bypassed by
-    hand (D, or right-click), or a shot-only node (Paint, SAM 3 with
-    hand-placed points: work done on one shot) while Shot Mode is off."""
+    hand (D, or right-click), or a shot-only node (Paint, SAM 3 - Shot:
+    work done on one shot) while Shot Mode is off."""
     if n is None or n.get("type") in ("input", "output", "merge"):
         return False
     if n.get("bypass"):
         return True
-    if shot_mode or n.get("type") not in SHOT_ONLY:
-        return False
-    if n.get("type") == "sam":
-        # (a SAM 3 node told what to find in words is not one shot's
-        # work: it runs on every shot)
-        text = ((n.get("settings") or {}).get("vars") or {}).get("sam_text_var")
-        return not str(text or "").strip()
-    return True
+    return not shot_mode and n.get("type") in SHOT_ONLY
 
 
 NODE_CACHED = "#3F9A52"       # green box: the node's result is cached
@@ -1460,7 +1461,7 @@ def run_window(script, nid, frame, count, shot_mode=True, pad=FRAME_PAD,
         n = node(script, i)
         if n is None or is_bypassed(n, shot_mode):
             continue
-        if n["type"] == "sam" or whole(n):
+        if n["type"] in SAM_TYPES or whole(n):
             return None, (f"{_LABEL[n['type']]} works on the whole clip "
                           "(its marks are placed on the clip's own frames)")
         if whole_shot_model(n):
@@ -2227,7 +2228,7 @@ def _start_hand_work(app, st, n, cur):
     Fix Missing Frames: saved markers replace the scan (the artist
     already decided what is and is not a fault on this shot).
     Paint Studio: saved strokes are rendered; with none, nothing is."""
-    folder = _work_folder(st, n)
+    folder = _work_folder(st, n) if n["type"] in SHOT_SPECIFIC else None
     if not getattr(app, "_ng_shot_mode", True):
         folder = None        # Shot Mode off (the window): no shot's hand work
     apply_settings(app, _MODULE[n["type"]], n.get("settings"))
@@ -2278,7 +2279,8 @@ def _start_hand_work(app, st, n, cur):
         st["result"] = lambda: app._pipeline_newest(
             root, getattr(app, "PAINT_OUT", "ADW-Paint"))
         return "wait"
-    if n["type"] == "sam":
+    if n["type"] in SAM_TYPES:
+        name = _LABEL[n["type"]]
         work = load_sam_work(folder) if folder else None
         text = ""
         try:
@@ -2286,11 +2288,15 @@ def _start_hand_work(app, st, n, cur):
         except Exception:
             pass
         if not work and not text:
-            app._pipeline_log("\u2500\u2500 SAM 3: no prompts saved for this "
-                              "shot \u2014 frames pass through")
+            app._pipeline_log(
+                f"\u2500\u2500 {name}: " + (
+                    "no text prompt \u2014 frames pass through"
+                    if n["type"] == "sam" else
+                    "no prompts saved for this shot \u2014 frames pass "
+                    "through"))
             return "skip"
         app._pipeline_log(
-            f"\u2500\u2500 SAM 3: {os.path.basename(cur)} \u2014 "
+            f"\u2500\u2500 {name}: {os.path.basename(cur)} \u2014 "
             + (f"this shot's saved prompts ({len(work['objects'])} object(s))"
                if work else f"the node's text prompt \u201c{text}\u201d"))
         app._sam_load_folder(cur)
@@ -2455,7 +2461,8 @@ def _next(app):
         except Exception as ex:
             return _finish(app, False, f"EXR Merge: {ex}")
         return app.after(200, lambda: _wait(app))
-    if n["type"] in SHOT_SPECIFIC and os.path.isdir(cur):
+    if (n["type"] in SHOT_SPECIFIC or n["type"] == "sam") \
+            and os.path.isdir(cur):
         try:
             handled = _start_hand_work(app, st, n, cur)
         except Exception as ex:
@@ -2603,7 +2610,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "upscale": ("Expansion", "Studio"),
              "organic": ("Lens", "Studio"),
              "smudge": ("Paint", "Studio"),
-             "sam": ("SAM 3", "Masks"),
+             "sam": ("SAM 3", "Text"),
+             "samshot": ("SAM 3", "Shot"),
              "merge": ("EXR", "Merge"),
              "depth": ("Z Depth", "VDA Small"),
              "normals": ("Normals", "MoGe-2 S")}
@@ -4995,6 +5003,8 @@ class NodeGraphUI:
             self._uniform_panel(module)
             self._preview(n, module)
             self._follow_frame(module)
+            if module == "sam":
+                self._sam_tools(n["type"] == "samshot")
             if n["type"] in SHOT_SPECIFIC and not again:
                 self._ff_edited = False
                 self._load_work(n)
@@ -5689,6 +5699,64 @@ class NodeGraphUI:
 
     def cache_good(self, nid):
         return bool(self.cache_path(nid))
+
+    # ── SAM 3: words only, or words and placed prompts ───────────────
+    SAM_PICK_BUTTONS = ("sam_inc_btn", "sam_exc_btn", "sam_box_btn")
+
+    def _sam_tools(self, on):
+        """The SAM 3 tab for the node that is open. `on` (SAM 3 - Shot):
+        Include / Exclude / Box are there and a click on the picture
+        places a prompt. Off (SAM 3): the buttons are gone, a click on
+        the picture places nothing, and points or a box left over from
+        another node are cleared -- the text prompt is all it has.
+        (Pick Opaque / Pick Transparent still read a pixel.)"""
+        app = self.app
+        self._sam_text_only = not on
+        self._sam_gate_clicks()
+        btns = [getattr(app, b, None) for b in self.SAM_PICK_BUTTONS]
+        btns = [b for b in btns if b is not None]
+        try:
+            for b in btns:
+                b.pack_forget()
+            if on and btns:
+                first = (btns[0].master.pack_slaves() or [None])[0]
+                for b in btns:
+                    if first is not None:
+                        b.pack(side="left", padx=(0, 3), before=first)
+                    else:
+                        b.pack(side="left", padx=(0, 3))
+        except Exception:
+            pass
+        if not on:
+            try:
+                for o in getattr(app, "sam_objects", None) or []:
+                    o["points"], o["bbox"] = [], None
+                app._sam_redraw()
+            except Exception:
+                pass
+
+    def _sam_gate_clicks(self):
+        """Once: the SAM picture's mouse goes through a gate that lets
+        nothing be placed while a text-only SAM 3 node is open."""
+        app = self.app
+        cv = getattr(app, "sam_canvas", None)
+        if cv is None or getattr(self, "_sam_gated", False):
+            return
+        self._sam_gated = True
+
+        def gate(handler):
+            def go(e):
+                if getattr(self, "_sam_text_only", False) \
+                        and not getattr(app, "_sam_pick_luma", None):
+                    return "break"
+                return handler(e)
+            return go
+        for seq, name in (("<Button-1>", "_sam_canvas_click"),
+                          ("<B1-Motion>", "_sam_canvas_drag"),
+                          ("<ButtonRelease-1>", "_sam_canvas_release")):
+            h = getattr(app, name, None)
+            if h is not None:
+                cv.bind(seq, gate(h))
 
     def stop_run(self):
         """Stop the run: a Z Depth stops at once; any other node
@@ -7605,7 +7673,7 @@ class NodeGraphUI:
                 return None
             return (f"paint on {len(edits)} frame(s)", edits,
                     paint_signature(edits))
-        if t == "sam":
+        if t == "samshot":
             try:
                 app._sam_sync_active_obj()
                 cur = app.sam_objects[app.sam_active_obj]
@@ -7725,7 +7793,7 @@ class NodeGraphUI:
         try:
             if n["type"] == "fixframes":
                 save_ff_work(folder, payload, len(getattr(self.app, "ff_names", []) or []))
-            elif n["type"] == "sam":
+            elif n["type"] == "samshot":
                 save_sam_work(folder, payload["objects"], payload["active"],
                               payload["frame"],
                               len(getattr(self.app, "sam_frames", []) or []))
@@ -7745,7 +7813,7 @@ class NodeGraphUI:
             return
         folder = self.work_folder(n)
         if not has_work(folder):
-            if n["type"] == "sam" and getattr(app, "sam_objects", None):
+            if n["type"] == "samshot" and getattr(app, "sam_objects", None):
                 # Another shot's clicks must not ride along onto this one.
                 for o in app.sam_objects:
                     o["points"], o["bbox"] = [], None
@@ -7774,7 +7842,7 @@ class NodeGraphUI:
                     app._smudge_show_frame(getattr(app, "sm_idx", 0))
                 except Exception:
                     pass
-            elif n["type"] == "sam" and getattr(app, "sam_frames", None):
+            elif n["type"] == "samshot" and getattr(app, "sam_frames", None):
                 work = load_sam_work(folder)
                 if work:
                     apply_sam_work(app, work, show=True)
