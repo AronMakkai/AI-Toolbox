@@ -1459,7 +1459,7 @@ class TestAddAsExrLayer(unittest.TestCase):
         self.assertFalse(dn.options(old)["layer"])
         src = open(ng.__file__.replace("node_graph", "ai_toolbox"),
                    encoding="utf-8").read()
-        self.assertEqual(src.count('text="Add as EXR layer"'), 5)   # Lens, SAM 3, the studios
+        self.assertEqual(src.count('text="Add as EXR layer"'), 4)   # Lens, the studios (not SAM 3)
 
     def test_normals_go_in_beside_the_picture(self):
         try:
