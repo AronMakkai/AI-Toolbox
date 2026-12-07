@@ -2999,9 +2999,10 @@ class NodeGraphUI:
 
     # SAM 3's own Wipe (and its direction menu): the viewport's Compare
     # bar is the one compare in the graph, on both SAM 3 nodes.
-    # ... and its "Preview mask on first frame", which the Render
-    # button does (and caches).
-    OWN_COMPARES = ("sam_wipe_btn", "sam_preview_btn")
+    # (Its "Preview mask on frame" stays: one frame, straight from the
+    # panel's settings, nothing cached -- the quick way to tune. What
+    # it finds is shown by the viewport's Compare: _sam_no_wipe.)
+    OWN_COMPARES = ("sam_wipe_btn",)
 
     def _hide_run_buttons(self):
         for name in self.RUN_BUTTONS + self.OWN_COMPARES:
@@ -6012,6 +6013,7 @@ class NodeGraphUI:
             self.__dict__.pop(k, None)
         try:
             self._sam_no_wipe()         # (a run leaves SAM 3 in its wipe)
+            self.compare.preview = None  # (the render is what counts now)
         except Exception:
             pass
         self._compare_soon()
@@ -6094,6 +6096,21 @@ class NodeGraphUI:
             def set_mode(mode, _plain=plain):
                 return _plain("include" if mode == "wipe" else mode)
             app._sam_set_mode = set_mode
+
+            # A preview's result goes to the viewport's Compare (the
+            # plate against the masked element over the colour), not
+            # to the module's own wipe drawing.
+            def to_compare(*_a, **_k):
+                import numpy as np
+                o = getattr(app, "_wipe_orig_base", None)
+                m = getattr(app, "_wipe_mask_base", None)
+                cmp_ = self.__dict__.get("compare")
+                if o is None or m is None or cmp_ is None:
+                    return
+                a = np.asarray(o.convert("RGB"))
+                b = np.asarray(m.convert("RGB").resize(o.size))
+                cmp_.set_preview(self.sel, int(self._frame), a, b)
+            app._wipe_draw_on_main = to_compare
         try:
             if getattr(app, "sam_mode", None) == "wipe":
                 app._sam_set_mode("include")

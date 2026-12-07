@@ -156,6 +156,8 @@ class CompareView:
         self._shown = None        # (a, b) of the last draw
         self._was = None          # the node the last refresh was for
         self._sam = False         # a SAM 3 node is open
+        self.preview = None       # (node id, frame, plate, masked): SAM 3's
+                                  # Preview mask, not rendered or cached
         self._on_before = None    # Compare as it was before a SAM 3 node
         col = getattr(self.app, "sam_removal_color", None)
         if col is not None:
@@ -523,10 +525,29 @@ class CompareView:
             self.draw()
         self.ui._bg(work, done)
 
+    def set_preview(self, nid, frame, plate, masked):
+        """SAM 3's Preview mask came back: show it (Compare on)."""
+        self.preview = (nid, int(frame), plate, masked)
+        if not self.on.get():
+            self.on.set(True)               # (the trace refreshes)
+        else:
+            self.refresh()
+
     def _masked(self, b, n, nid):
         """A SAM 3 node: the plate (A) against its masked element over
-        the panel's colour (B), from the node's own rendered frames."""
+        the panel's colour (B) -- from a Preview mask just made, else
+        from the node's own rendered frames."""
         ui = self.ui
+        pv = self.preview
+        if pv and pv[0] == nid and pv[1] == int(getattr(ui, "_frame", 0)
+                                                or 0):
+            b["note"].configure(
+                text="Preview (not rendered)  \u00b7  Selected: plate  "
+                     "\u00b7  Other: masked element over the colour  "
+                     f"\u00b7  frame {pv[1] + 1}")
+            self._token += 1
+            self._shown = (pv[2], pv[3])
+            return self.draw()
         pa = self.result_path(nid)
         if not pa:
             # nothing to compare yet: SAM 3's own viewer stays in view
@@ -534,8 +555,8 @@ class CompareView:
             b["cv"].place_forget()
             self._shown = None
             b["note"].configure(text=f"{self._label(n)} not rendered at "
-                                     "this frame \u2014 Render to see the "
-                                     "masked element.")
+                                     "this frame \u2014 Preview mask to "
+                                     "tune it, Render to keep it.")
             return
         frame = int(getattr(ui, "_frame", 0) or 0)
         try:
