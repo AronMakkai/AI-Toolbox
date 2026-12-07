@@ -12,7 +12,8 @@ of choices shared by all of them:
   vs       what the open node (A) is held against (B): "Previous node"
            (whatever feeds it), or any node upstream of it, the Input
            included
-  Mode     Wipe        A on one side of a line, B on the other. Drag
+  Mode     Wipe        the Selected node on one side of a line, the
+                       Other on the other. Drag
                        to move the line; right-click on it to turn it
                        45 degrees.
            Difference  |A - B|, made brighter by Gain
@@ -406,7 +407,7 @@ class CompareView:
             return self._say(b, " and ".join(missing) + " not rendered "
                              "at this frame — Render it first.")
         layer = self.layer.get()
-        b["note"].configure(text=f"A {self._label(n)}  ·  B "
+        b["note"].configure(text=f"Selected: {self._label(n)}  ·  Other: "
                                  f"{self._label(node(ui.script, tid))}"
                                  f"  ·  frame {frame + 1}"
                                  + (f"  ·  {layer}" if layer != RGB
@@ -541,7 +542,7 @@ class CompareView:
             colour = self.app.sam_removal_color.get()
         except Exception:
             colour = "Green"
-        b["note"].configure(text=f"A plate  \u00b7  B masked element over "
+        b["note"].configure(text=f"Selected: plate  \u00b7  Other: masked element over "
                                  f"{colour}  \u00b7  frame {frame + 1}")
         self._token += 1
         token = self._token
@@ -670,9 +671,9 @@ class CompareView:
             cv.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, outline=LINE,
                            width=2)
             nx, ny = math.cos(r), math.sin(r)
-            for sign, t in ((-1, "A"), (1, "B")):
-                cv.create_text(cx + sign * nx * 26 - dx * 26,
-                               cy + sign * ny * 26 - dy * 26, text=t,
+            for sign, t in ((-1, "Selected"), (1, "Other")):
+                cv.create_text(cx + sign * nx * 40 - dx * 26,
+                               cy + sign * ny * 40 - dy * 26, text=t,
                                fill=LINE, font=self.ui.at.FSM)
             # (clipped to the picture)
             cv.create_rectangle(0, 0, w, oy, fill="#050505", width=0)

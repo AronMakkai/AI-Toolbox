@@ -302,6 +302,10 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Render = the one frame (7 Dec 2026, nodes_optimised)
+- `FRAME_PAD` 5 → 0: Render / Run to Selected renders only the playhead's frame (`run_window` → (f, f+1)). Wider only when a node needs it (`min_frames`): AdjustMotionBlur `max(3, 2·ceil(shutter/720)+1)`, SAM 3 (text) `SAM_MIN` 3, Z Depth temporal-on 32, Fix Missing Frames 25, fal video models 17. Whole clip still for SAM 3 – Shot (marks on the clip's frames), Retime, Wan inpaint. Whenever it is more than one frame, `frames_notice(text)` pops a small non-blocking window (auto-closes after 9 s) saying why and which frames; `ui.last_frames_notice` for tests. Run Chain / Run on shots / right-click "all frames" unchanged.
+- Compare's wipe sides are labelled Selected / Other (were A / B), in the bar's note too.
+
 ## Nodes add to the stream; the Output shows the final image (7 Dec 2026, nodes_optimised)
 - Z Depth and Normals never strip channels: every EXR source frame is read whole and rewritten with the node's data added — layer on: `Z` + `depth.R/G/B` / `N.R/G/B`; layer off: `R,G,B` replaced by the depth/normal picture (+ `Z`), every other channel (A, mattes, other layers) kept. Decided per frame (`exr_f`), not all-or-nothing on the folder; non-EXR frames get a picture of their own. `depth_node.run` derives the mode from `layer` itself.
 - `NodeGraphUI.final_path()`: the Output's own folder from the last Run Chain (`_outputs[output]`) if it still holds frames, else the cache of the node before the Output. `_what_reaches(Output)` shows it ("Final image"); with nothing rendered it shows the Input and says so. For a Merge it now names the node whose result is actually shown. `CompareView.result_path(output)` → `final_path()`, so Show / Compare work on the Output too.

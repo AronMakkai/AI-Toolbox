@@ -786,18 +786,35 @@ class TestRunOnAFewFrames(unittest.TestCase):
     """Run to Selected renders the frames around the playhead; a model
     with a floor widens the span; hand work on the clip takes all."""
 
-    def test_five_each_side_of_the_playhead(self):
+    def test_only_the_frame_the_playhead_is_on(self):
         sc, (a,) = chain("organic")
-        self.assertEqual(ng.run_window(sc, a, 20, 100)[0], (15, 26))
+        self.assertEqual(ng.run_window(sc, a, 20, 100), ((20, 21), ""))
 
     def test_held_inside_the_shot_at_its_ends(self):
         sc, (a,) = chain("organic")
-        self.assertEqual(ng.run_window(sc, a, 0, 100)[0], (0, 11))
-        self.assertEqual(ng.run_window(sc, a, 99, 100)[0], (89, 100))
+        self.assertEqual(ng.run_window(sc, a, 0, 100)[0], (0, 1))
+        self.assertEqual(ng.run_window(sc, a, 99, 100)[0], (99, 100))
+        sc2, (m,) = chain("motionblur")
+        self.assertEqual(ng.run_window(sc2, m, 0, 100)[0], (0, 3))
+        self.assertEqual(ng.run_window(sc2, m, 99, 100)[0], (97, 100))
+
+    def test_a_node_that_needs_neighbours_gets_as_few_as_it_can(self):
+        sc, (m,) = chain("motionblur")
+        w, why = ng.run_window(sc, m, 50, 100)
+        self.assertEqual(w, (49, 52))
+        self.assertIn("AdjustMotionBlur needs at least 3", why)
+        ng.node(sc, m)["settings"] = {"motionblur": {"shutter": "720"}}
+        self.assertEqual(ng.run_window(sc, m, 50, 100)[0], (49, 52))
+        self.assertEqual(ng.min_frames({"type": "motionblur", "settings": {
+            "motionblur": {"shutter": "1440"}}}), 5)
+        sc2, (s3,) = chain("sam")
+        w, why = ng.run_window(sc2, s3, 50, 100)
+        self.assertEqual(w[1] - w[0], ng.SAM_MIN)
+        self.assertIn("SAM 3", why)
 
     def test_a_short_shot_is_simply_run_whole(self):
         sc, (a,) = chain("organic")
-        self.assertIsNone(ng.run_window(sc, a, 3, 11)[0])
+        self.assertIsNone(ng.run_window(sc, a, 0, 1)[0])
         self.assertIsNone(ng.run_window(sc, a, 3, 0)[0])
         self.assertIsNone(ng.run_window(sc, a, 3, None)[0])
 
@@ -815,10 +832,10 @@ class TestRunOnAFewFrames(unittest.TestCase):
         ng.node(sc3, b3)["settings"] = {"state": {"models": {"wan_vace": True}}}
         self.assertIsNone(ng.run_window(sc3, c3, 200, 400)[0])
         # only as far as the node that is run to
-        self.assertEqual(ng.run_window(sc, a, 200, 400)[0], (195, 206))
+        self.assertEqual(ng.run_window(sc, a, 200, 400)[0], (200, 201))
         # tone map alone works on any frame
         ng.node(sc, b)["settings"]["state"]["models"]["wan_vace"] = False
-        self.assertEqual(ng.run_window(sc, b, 200, 400)[0], (195, 206))
+        self.assertEqual(ng.run_window(sc, b, 200, 400)[0], (200, 201))
         # a video upscaler has a floor of its own
         sc4, (u,) = chain("upstudio")
         ng.node(sc4, u)["settings"] = {"state": {"models": {"seedvr": True}}}
@@ -832,13 +849,13 @@ class TestRunOnAFewFrames(unittest.TestCase):
         self.assertEqual(w[1] - w[0], ng.FIXFRAMES_MIN)
 
     def test_hand_work_on_the_clip_takes_every_frame(self):
-        sc, (a, b) = chain("sam", "organic")
+        sc, (a, b) = chain("samshot", "organic")
         w, why = ng.run_window(sc, b, 50, 100)
         self.assertIsNone(w)
         self.assertIn("SAM", why)
         # ... unless it is out of the chain
         ng.node(sc, a)["bypass"] = True
-        self.assertEqual(ng.run_window(sc, b, 50, 100)[0], (45, 56))
+        self.assertEqual(ng.run_window(sc, b, 50, 100)[0], (50, 51))
         sc2, (c,) = chain("fixframes")
         self.assertIsNone(ng.run_window(sc2, c, 50, 100,
                                         whole=lambda n: True)[0])
@@ -846,7 +863,7 @@ class TestRunOnAFewFrames(unittest.TestCase):
         self.assertIsNone(ng.run_window(sc3, e, 50, 100)[0])
         # ... and Shot Mode off bypasses it
         self.assertEqual(ng.run_window(sc3, e, 50, 100,
-                                       shot_mode=False)[0], (45, 56))
+                                       shot_mode=False)[0], (50, 51))
 
     def test_a_few_frames_are_not_the_whole_shots_result(self):
         sc, (a,) = chain("organic", path="/x/plate")

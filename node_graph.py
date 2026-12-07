@@ -1411,7 +1411,13 @@ def input_format(path):
 # shot: FRAME_PAD each side. A model that cannot work on so few widens
 # the span to its own floor; work keyed to the whole clip's frames by
 # hand (SAM 3 points, Fix Missing Frames markers) runs on every frame.
-FRAME_PAD = 5
+# Render / Run to Selected works on the ONE frame the playhead is on.
+# Only a node that cannot give a proper result from one frame widens
+# that (min_frames) -- and then by as little as it can; the whole shot
+# is for Run Chain and Run on shots.
+FRAME_PAD = 0
+SAM_MIN = 3          # SAM 3 follows its subject from frame to frame
+MOTIONBLUR_MIN = 3   # the frame and one either side, to blur between
 MODEL_MIN_FRAMES = {"topaz": 17, "seedvr": 17, "flashvsr": 17}   # video models
 # Models that are given the whole shot, heads and tails too: Wan inpaint
 # generates no fewer than 81 frames and reads the motion around every
@@ -1439,6 +1445,17 @@ def min_frames(n):
     if t == "depth":
         st = ((n.get("settings") or {}).get("depth") or {})
         return 1 if st.get("temporal") == "off" else DEPTH_MIN
+    if t == "sam":
+        return SAM_MIN
+    if t == "motionblur":
+        # the shutter's reach either side of the frame, in whole frames
+        try:
+            deg = float(((n.get("settings") or {}).get("motionblur")
+                         or {}).get("shutter", 180))
+        except (TypeError, ValueError):
+            deg = 180.0
+        import math
+        return max(MOTIONBLUR_MIN, 2 * int(math.ceil(deg / 720.0)) + 1)
     models = ((n.get("settings") or {}).get("state") or {}).get("models") or {}
     need = 1
     if isinstance(models, dict):
@@ -1463,7 +1480,7 @@ def run_window(script, nid, frame, count, shot_mode=True, pad=FRAME_PAD,
         n = node(script, i)
         if n is None or is_bypassed(n, shot_mode):
             continue
-        if n["type"] in SAM_TYPES or whole(n):
+        if n["type"] == "samshot" or whole(n):
             return None, (f"{_LABEL[n['type']]} works on the whole clip "
                           "(its marks are placed on the clip's own frames)")
         if n["type"] == "retime":
@@ -4902,8 +4919,7 @@ class NodeGraphUI:
                 if _MODULE.get(t):
                     m.add_command(label="Edit settings",
                                   command=lambda: self.select(nid))
-                m.add_command(label="Run to Selected  (frames around "
-                                    "the playhead)",
+                m.add_command(label="Run to Selected  (this frame)",
                               command=lambda: self.execute(nid))
                 m.add_command(label="Run to Selected  (all frames)",
                               command=lambda: self.execute(nid,
@@ -6117,6 +6133,40 @@ class NodeGraphUI:
         self.say("Stopping\u2026 (a module part-way through finishes its "
                  "step first)")
 
+    def frames_notice(self, text):
+        """A small pop-up saying why a Render is doing more than the
+        one frame. It does not hold the run up, and closes by itself."""
+        self.last_frames_notice = text
+        try:
+            old = self.__dict__.get("_fn_win")
+            if old is not None and old.winfo_exists():
+                old.destroy()
+            at = self.at
+            win = tk.Toplevel(self.app)
+            self._fn_win = win
+            win.title("More than one frame")
+            win.configure(bg=at.BG)
+            win.resizable(False, False)
+            try:
+                win.transient(self.app)
+            except Exception:
+                pass
+            tk.Label(win, text="This render needs more than one frame",
+                     font=("Futura", 13), bg=at.BG, fg="#E0A030",
+                     anchor="w").pack(fill="x", padx=20, pady=(16, 6))
+            tk.Label(win, text=text, font=at.FSM, bg=at.BG, fg=at.W,
+                     justify="left", anchor="w",
+                     wraplength=380).pack(fill="x", padx=20)
+            self.app._mkbtn(win, "OK", win.destroy).pack(pady=(12, 14))
+            win.update_idletasks()
+            x = self.app.winfo_rootx() + (self.app.winfo_width()
+                                          - win.winfo_width()) // 2
+            y = self.app.winfo_rooty() + 120
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.app.after(9000, lambda: win.winfo_exists() and win.destroy())
+        except Exception:
+            pass
+
     def _fal_cancelled(self):
         """The fal.ai render was cancelled from the progress bar: the
         script run stops, and a Run on shots ends after this shot."""
@@ -6203,14 +6253,24 @@ class NodeGraphUI:
                             if w[1] - w[0] >= size]
                     if held:
                         window = min(held, key=lambda w: w[1] - w[0])
-                if window:
-                    on_log(f"Run to Selected \u2014 frames {window[0] + 1}"
+                if window and window[1] - window[0] == 1:
+                    on_log(f"Render \u2014 frame {window[0] + 1} of {count}.")
+                elif window:
+                    on_log(f"Render \u2014 frames {window[0] + 1}"
                            f"\u2013{window[1]} of {count}"
-                           + (f"  ({why})" if why else "")
-                           + ".  Right-click \u2192 all frames for the "
-                             "whole shot.")
+                           + (f"  ({why})" if why else "") + ".")
+                    if why:
+                        self.frames_notice(
+                            f"{why[0].upper()}{why[1:]}.\n\nRendering frames "
+                            f"{window[0] + 1}\u2013{window[1]} "
+                            f"({window[1] - window[0]} frames) instead of "
+                            "the one frame.")
                 elif why:
-                    on_log(f"Run to Selected \u2014 every frame: {why}.")
+                    on_log(f"Render \u2014 every frame: {why}.")
+                    self.frames_notice(
+                        f"{why[0].upper()}{why[1:]}.\n\nRendering all "
+                        f"{count or ''} frames instead of the one frame."
+                        .replace("  ", " "))
             self._run_window = window
             self.__dict__.pop("_win_memo", None)
             run_script(self.app, self.script, on_log=on_log, on_done=on_done,
