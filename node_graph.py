@@ -3980,9 +3980,12 @@ class NodeGraphUI:
         row = tk.Frame(c, bg=at.S)
         row.pack(fill="x", pady=2)
         v = tk.BooleanVar(value=bool(value))
-        tk.Checkbutton(row, text=text, variable=v, bg=at.S, fg=at.W,
+        layer = text == self.ADD_LAYER          # red and bold, everywhere
+        fg = getattr(at, "LAYER_FG", "#FF4444") if layer else at.W
+        font = getattr(at, "LAYER_FONT", at.FSM) if layer else at.FSM
+        tk.Checkbutton(row, text=text, variable=v, bg=at.S, fg=fg,
                        selectcolor="#222222", activebackground=at.S,
-                       activeforeground=at.W, font=at.FSM, bd=0,
+                       activeforeground=fg, font=font, bd=0,
                        highlightthickness=0,
                        command=lambda: apply(v.get())).pack(side="left")
         if tip:

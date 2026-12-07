@@ -67,6 +67,8 @@ def over_colour(pic, alpha, name):
                    0, 255).astype(np.uint8)
 BAR_BG = "#0D0D0D"
 LINE = "#E6C229"
+ORANGE = "#FF8C1A"
+COMPARE_FONT = ("Helvetica Neue", 14, "bold")
 
 
 def layers_of(path):
@@ -189,11 +191,13 @@ class CompareView:
         show = ttk.Combobox(bar, textvariable=self.layer, values=[RGB],
                             state="readonly", font=fsm, width=12)
         show.pack(side="left", padx=(0, 14))
-        tk.Checkbutton(bar, text="Compare", variable=self.on, bg=BAR_BG,
-                       fg=ui.at.W, selectcolor="#222222",
-                       activebackground=BAR_BG, activeforeground=ui.at.W,
-                       font=fsm, bd=0, highlightthickness=0
-                       ).pack(side="left", padx=(0, 8), pady=4)
+        # the Compare toggle: large and orange, so it is never missed
+        tk.Checkbutton(bar, text="  Compare", variable=self.on, bg=BAR_BG,
+                       fg=ORANGE, selectcolor="#1A1A1A",
+                       activebackground=BAR_BG, activeforeground=ORANGE,
+                       font=COMPARE_FONT, bd=0, highlightthickness=0,
+                       padx=6, pady=2
+                       ).pack(side="left", padx=(0, 10), pady=2)
         tk.Label(bar, text="vs", font=fsm, bg=BAR_BG,
                  fg=ui.at.G).pack(side="left")
         combo = ttk.Combobox(bar, textvariable=self.target, values=[PREVIOUS],
