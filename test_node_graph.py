@@ -1745,6 +1745,51 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(tuple(inv[0, 0]), cv.SWATCHES["Green"])
         self.assertEqual(tuple(inv[0, 3]), (200, 200, 200))
 
+    def test_a_node_keeps_what_came_in_on_the_stream(self):
+        """Every node adds: channels the module's own writer left out
+        are put back (at the result's size)."""
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+
+        def write(path, w, h, chans):
+            hdr = OpenEXR.Header(w, h)
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            hdr["channels"] = {c: half for c in chans}
+            f = OpenEXR.OutputFile(path, hdr)
+            f.writePixels({c: np.full((h, w), v, np.float16).tobytes()
+                           for c, v in chans.items()})
+            f.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+            os.makedirs(a), os.makedirs(b)
+            for i in (1, 2):
+                write(os.path.join(a, f"p.{i:04d}.exr"), 4, 2,
+                      {"R": .1, "G": .1, "B": .1, "A": 1.0, "Z": 5.0,
+                       "object_1": 0.5})
+                write(os.path.join(b, f"x.{i:04d}.exr"), 8, 4,
+                      {"R": .9, "G": .9, "B": .9, "topaz.R": .7})
+            plan = ng.carry_plan(a, b)
+            self.assertEqual([sorted(m) for _a, _b, m in plan],
+                             [["A", "Z", "object_1"]] * 2)
+            self.assertEqual(ng.carry_channels(plan), 2)
+            f = OpenEXR.InputFile(os.path.join(b, "x.0001.exr"))
+            self.assertEqual(sorted(f.header()["channels"]),
+                             ["A", "B", "G", "R", "Z", "object_1", "topaz.R"])
+            pt = Imath.PixelType(Imath.PixelType.FLOAT)
+            z = np.frombuffer(f.channel("Z", pt), np.float32)
+            r = np.frombuffer(f.channel("R", pt), np.float32)
+            self.assertEqual(z.size, 32)                 # at the result's size
+            self.assertAlmostEqual(float(z[0]), 5.0, places=2)
+            self.assertAlmostEqual(float(r[0]), 0.9, places=2)   # its own: untouched
+            self.assertEqual(ng.carry_plan(a, b), [])    # nothing left to bring
+            os.remove(os.path.join(a, "p.0002.exr"))
+            self.assertEqual(ng.carry_plan(a, b), [])    # they do not pair up
+
     def test_show_lists_what_the_exr_holds(self):
         try:
             import OpenEXR

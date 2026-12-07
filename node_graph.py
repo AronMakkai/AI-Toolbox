@@ -2347,7 +2347,9 @@ def _start_hand_work(app, st, n, cur):
         def result():
             # SAM 3 writes StudioToolbox/SAM_EXR (not versioned): only frames this
             # run wrote count.
-            for name in ("SAM_EXR", "SAM_MOV", "SAM"):
+            # (Only the EXR: the SAM folder holds cut-outs, which are
+            # not the picture and must never go down the stream as it.)
+            for name in ("SAM_EXR",):
                 d = os.path.join(root, name)
                 try:
                     fresh = [f for f in frame_files(d)
@@ -2574,10 +2576,119 @@ def _wait(app):
     _landed(app, res)
 
 
-def _landed(app, out, skipped=False):
+def carry_plan(came_in, out):
+    """What a node's result lacks of what came in: [(source frame,
+    result frame, [channel names])], frame for frame. [] when there is
+    nothing to bring across, or the two do not pair up (not EXR, or
+    not the same number of frames)."""
+    a, b = frame_files(came_in), frame_files(out)
+    if not a or len(a) != len(b) \
+            or not all(f.lower().endswith(".exr") for f in a + b):
+        return []
+    try:
+        import OpenEXR
+    except ImportError:
+        return []
+    plan = []
+    for fa, fb in zip(a, b):
+        pa, pb = os.path.join(came_in, fa), os.path.join(out, fb)
+        try:
+            ha = OpenEXR.InputFile(pa).header()["channels"]
+            hb = OpenEXR.InputFile(pb).header()["channels"]
+        except Exception:
+            return []
+        miss = [c for c in ha if c not in hb]
+        if miss:
+            plan.append((pa, pb, miss))
+    return plan
+
+
+def carry_channels(plan, cancel=None):
+    """Every node adds to the EXR stream: the channels and layers that
+    came in and that the node's own writer left out (mattes, Z, N, a
+    layer from a node before it...) are put back into its result, as
+    they were -- brought to the result's size if the node changed it.
+    The node's own channels are not touched. Returns the frames done."""
+    import numpy as np
+    import Imath
+    import OpenEXR
+    import depth_node as dn
+    from PIL import Image
+    FL = Imath.PixelType(Imath.PixelType.FLOAT)
+    done = 0
+    for pa, pb, miss in plan:
+        if cancel is not None and cancel():
+            break
+        f = OpenEXR.InputFile(pa)
+        try:
+            ha = f.header()
+            dw = ha["dataWindow"]
+            wa, hha = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+            got = {c: np.frombuffer(f.channel(c, FL), np.float32)
+                   .reshape(hha, wa) for c in miss}
+            kinds = {c: "float" if ha["channels"][c].type.v
+                     != Imath.PixelType.HALF else "half" for c in miss}
+        finally:
+            f.close()
+        hb, chans = dn.read_exr(pb)
+        dw = hb["dataWindow"]
+        wb, hhb = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        if (wa, hha) != (wb, hhb):
+            got = {c: np.asarray(Image.fromarray(
+                np.ascontiguousarray(v), "F").resize(
+                    (wb, hhb), Image.BILINEAR), np.float32)
+                for c, v in got.items()}
+        tmp = pb + ".carry.tmp"
+        dn.add_channels(tmp, hb, chans,
+                        {c: (got[c], kinds[c]) for c in miss})
+        os.replace(tmp, pb)
+        done += 1
+    return done
+
+
+def _landed(app, out, skipped=False, _carried=False):
     st = app._pipeline_state
     nid = st["node"]
-    app._pipeline_log(f"  → {out}")
+    if not _carried:
+        app._pipeline_log(f"  \u2192 {out}")
+        # The stream is additive: what came in and this node's writer
+        # dropped goes back into its frames before anything reads them.
+        t = node(st["script"], nid)["type"]
+        came = st["outputs"].get(source_of(st["script"], nid))
+        if st.get("convert_for") != nid and not skipped and came \
+                and t not in ("output", "merge") and t not in ESTIMATORS \
+                and os.path.abspath(str(out)) != os.path.abspath(str(came)):
+            try:
+                plan = carry_plan(came, out)
+            except Exception:
+                plan = []
+            if plan:
+                import threading
+                names = sorted({c for _a, _b, m in plan for c in m})
+                show = ", ".join(names[:8]) + (" \u2026" if len(names) > 8
+                                               else "")
+                app._pipeline_log(f"  kept from the stream: {show}")
+                box = {}
+
+                def work():
+                    try:
+                        box["n"] = carry_channels(
+                            plan, cancel=lambda: st.get("cancel"))
+                    except Exception as ex:
+                        box["err"] = str(ex)
+                    box["done"] = True
+
+                def poll():
+                    if app._pipeline_state is not st:
+                        return
+                    if not box.get("done"):
+                        return app.after(150, poll)
+                    if box.get("err"):
+                        app._pipeline_log("  (the incoming channels could "
+                                          f"not be kept: {box['err']})")
+                    _landed(app, out, skipped, _carried=True)
+                threading.Thread(target=work, daemon=True).start()
+                return app.after(150, poll)
     if st.get("convert_for") == nid:
         # That was the implicit conversion; the node itself runs next,
         # on the frames, from the same queue slot.
