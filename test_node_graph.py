@@ -1790,6 +1790,56 @@ class TestCompare(unittest.TestCase):
             os.remove(os.path.join(a, "p.0002.exr"))
             self.assertEqual(ng.carry_plan(a, b), [])    # they do not pair up
 
+    def test_exr_select_puts_a_layer_in_the_main_rgb(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import exrselect_node as xs
+        self.assertIn("exrselect", ng.ADDABLE)
+        self.assertIs(ng.estimator("exrselect"), xs)
+        self.assertEqual(xs.options({})["layer"], "")
+        found = [("RGB", ["R", "G", "B"]), ("Z", ["Z"]),
+                 ("N", ["N.R", "N.G", "N.B"])]
+        self.assertEqual(xs.pick(found, "N")[0], "N")
+        self.assertEqual(xs.pick(found, "")[0], "Z")     # first added
+        self.assertIsNone(xs.pick(found, "gone"))
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, c = (os.path.join(tmp, x) for x in "abc")
+            os.makedirs(a)
+            hdr = OpenEXR.Header(4, 2)
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            full = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
+            vals = {"R": .1, "G": .1, "B": .1, "Z": 5.0,
+                    "N.R": .2, "N.G": .4, "N.B": .6}
+            hdr["channels"] = {k: full if k == "Z" else half for k in vals}
+            f = OpenEXR.OutputFile(os.path.join(a, "p.0001.exr"), hdr)
+            f.writePixels({k: np.full((2, 4), v, np.float32 if k == "Z"
+                                      else np.float16).tobytes()
+                           for k, v in vals.items()})
+            f.close()
+            ff = ng.frame_files
+            pt = Imath.PixelType(Imath.PixelType.FLOAT)
+
+            def rgb(folder):
+                g = OpenEXR.InputFile(os.path.join(folder, "p.0001.exr"))
+                return (sorted(g.header()["channels"]),
+                        [round(float(np.frombuffer(g.channel(k, pt),
+                                                   np.float32)[0]), 2)
+                         for k in "RGB"])
+            xs.run(None, a, b, {"layer": "N"}, log=lambda *_: None,
+                   frame_files=ff)
+            self.assertEqual(rgb(b), (sorted(vals), [.2, .4, .6]))
+            xs.run(None, a, c, {"layer": "Z"}, log=lambda *_: None,
+                   frame_files=ff)
+            self.assertEqual(rgb(c), (sorted(vals), [5.0, 5.0, 5.0]))
+            with self.assertRaises(RuntimeError) as cm:
+                xs.run(None, a, os.path.join(tmp, "d"), {"layer": "glow"},
+                       log=lambda *_: None, frame_files=ff)
+            self.assertIn("glow", str(cm.exception))
+
     def test_show_lists_what_the_exr_holds(self):
         try:
             import OpenEXR

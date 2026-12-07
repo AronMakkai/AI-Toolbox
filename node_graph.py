@@ -65,6 +65,7 @@ NODE_TYPES = (
     ("normals",   "Normals",            None),
     ("motionblur", "AdjustMotionBlur",  None),
     ("retime",    "Retime",             None),
+    ("exrselect", "EXR Select",         None),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -2151,7 +2152,8 @@ def _start_merge(app, st, n, cur):
 ESTIMATORS = {"depth": ("depth_node", "Z_Depth"),
               "normals": ("normals_node", "NORMALS"),
               "motionblur": ("motionblur_node", "MotionBlur"),
-              "retime": ("retime_node", "Retime")}
+              "retime": ("retime_node", "Retime"),
+              "exrselect": ("exrselect_node", "EXR_Select")}
 
 
 def estimator(t):
@@ -2757,7 +2759,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "depth": ("Z Depth", "VDA Small"),
              "normals": ("Normals", "MoGe-2 S"),
              "motionblur": ("Adjust", "MotionBlur"),
-             "retime": ("Retime", "RIFE")}
+             "retime": ("Retime", "RIFE"),
+             "exrselect": ("EXR", "Select")}
 
 
 def block_type(t):
@@ -4210,6 +4213,8 @@ class NodeGraphUI:
             self._normals_panel(n, head, line, buttons, choose, tick)
         elif t in ("motionblur", "retime"):
             self._motionblur_panel(n, head)
+        elif t == "exrselect":
+            self._exrselect_panel(n, head, line)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
                  "layer of the stream passing through.")
@@ -4536,6 +4541,57 @@ class NodeGraphUI:
                      tip="Each in-between frame is made twice (once\n"
                          "mirrored) and averaged. Twice the time;\n"
                          "steadier on complex motion.")
+
+    def _exrselect_panel(self, n, head, line):
+        """EXR Select: which layer of what arrives becomes the picture."""
+        import exrselect_node as xs
+        app, nid = self.app, n["id"]
+        opts = xs.options(n)
+        head("EXR Select", "One layer of the EXR that arrives becomes the "
+                           "picture (the main R, G, B). Everything else in "
+                           "the frames stays as it was.")
+        # what arrives, at the frame the playhead is on
+        found, up = [], self._upstream_path(nid)
+        if up and os.path.isdir(up):
+            names = frame_files(up)
+            win = window_of_path(up)
+            j = int(getattr(self, "_frame", 0) or 0) - (win[0] if win else 0)
+            j = min(max(j, 0), len(names) - 1) if names else 0
+            if names and names[j].lower().endswith(".exr"):
+                try:
+                    found = [l for l, _c in xs.layers(
+                        os.path.join(up, names[j]))]
+                except Exception:
+                    found = []
+        AUTO = "First added layer"
+        table = [("", AUTO)] + [(l, l) for l in found]
+        if opts["layer"] and opts["layer"] not in found:
+            table.append((opts["layer"], opts["layer"]))   # (kept: not seen yet)
+
+        def put(value):
+            st = dict(((n.get("settings") or {}).get("exrselect") or {}))
+            if st.get("layer", "") == value:
+                return
+            st["layer"] = value
+            self.set_node(nid, settings={"exrselect": st})
+        c = app._card(self.block_body, "Layer")
+        self._p_combo(c, "Layer", table, opts["layer"], put,
+                      tip="Every layer and channel in the frames that\n"
+                          "arrive. The one chosen is copied into the\n"
+                          "main R, G, B (a single channel, such as Z\n"
+                          "or a matte, as grey).\n\n"
+                          f"{AUTO}: the first one that is not the\n"
+                          "picture itself.")
+        if not found:
+            line(c, "The layers are listed once the node before this one "
+                    "has been rendered (EXR frames).")
+        elif opts["layer"] and opts["layer"] not in found:
+            line(c, f"\u201c{opts['layer']}\u201d is not in the frames that "
+                    "arrive at this frame.")
+        c = app._card(self.block_body, "Back into the stream")
+        line(c, "Put this node on a branch (+ Branch) and add an EXR Merge "
+                "after it: the layer joins the stream under the name given "
+                "in the Merge.")
 
     def _normals_panel(self, n, head, line, buttons, choose, tick):
         """Normals' settings."""
@@ -5538,6 +5594,8 @@ class NodeGraphUI:
                                     "on the left.",
                       "retime": "Retime \u2014 the speed and the shutter are "
                                 "on the left.",
+                      "exrselect": "EXR Select \u2014 the layer is chosen on "
+                                   "the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
                       "input": "Input \u2014 what the script reads is on the "

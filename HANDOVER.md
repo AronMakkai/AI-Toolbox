@@ -571,3 +571,10 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 
 - Error was "Input type (MPSFloatType) and weight type (torch.FloatTensor)": RIFE's own code only knows CUDA or CPU, so `model.device()` left the weights on the CPU while the worker sent frames to MPS.
 - `motionblur_node._worker`: on MPS the model is moved there (`place`: the nets, plus the `device` global and warp grid cache of every module under the RIFE folder), then checked on a small pair against the CPU answer (`probe`). If it fails or differs, it runs on the CPU and says so in the log. Not testable in the sandbox (no MPS, no real RIFE).
+
+## 2026-12-07 — EXR Select node
+
+- `exrselect_node.py`, type `exrselect` (in `ESTIMATORS`, folder `EXR_Select_vNN`, `SETUP_ROW = False`: nothing to install). Setting `settings.exrselect.layer` ("" = the first layer that is not RGB).
+- `run`: every frame keeps all its channels; the chosen layer is copied into the main R, G, B (a single channel as grey, its own pixel type kept). A frame without the layer stops the run with what it does hold.
+- Panel `_exrselect_panel`: the Layer dropdown lists the layers of the frames that arrive (`_upstream_path`, at the playhead's frame, via `compare_view.layers_of`); empty until the node before it is rendered.
+- Use: + Branch → EXR Select → EXR Merge: the layer joins the stream under the Merge's name.
