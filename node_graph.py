@@ -1434,7 +1434,8 @@ def min_frames(n):
     if t == "fixframes":
         return FIXFRAMES_MIN
     if t == "depth":
-        return DEPTH_MIN
+        st = ((n.get("settings") or {}).get("depth") or {})
+        return 1 if st.get("temporal") == "off" else DEPTH_MIN
     models = ((n.get("settings") or {}).get("state") or {}).get("models") or {}
     need = 1
     if isinstance(models, dict):
@@ -2124,7 +2125,7 @@ def _start_merge(app, st, n, cur):
 # Nodes that run a local estimator on the frames that arrive: type ->
 # (its module, the folder name its results go in). Licences: Video
 # Depth Anything Small Apache-2.0, MoGe-2 MIT (code and weights).
-ESTIMATORS = {"depth": ("depth_node", "DEPTH"),
+ESTIMATORS = {"depth": ("depth_node", "Z_Depth"),
               "normals": ("normals_node", "NORMALS")}
 
 
@@ -2154,10 +2155,19 @@ def _start_estimator(app, st, n, cur):
     tlog = _thread_log(st)
     opts = mod.options(n)
 
+    import inspect
+    extra = {}
+    params = inspect.signature(mod.run).parameters
+    if "progress" in params:
+        extra["progress"] = lambda f, text: st.__setitem__("progress",
+                                                           (f, text))
+    if "cancel" in params:
+        extra["cancel"] = lambda: bool(st.get("cancel"))
+
     def work():
         try:
             box["out"] = mod.run(app, cur, out_dir, opts, log=tlog,
-                                 frame_files=frame_files)
+                                 frame_files=frame_files, **extra)
         except Exception as ex:
             st["out_err"] = str(ex) or type(ex).__name__
     t = threading.Thread(target=work, daemon=True)
@@ -2341,6 +2351,8 @@ def _next(app):
         return
     if not st["queue"]:
         return _finish(app, True)
+    if st.get("cancel"):
+        return _finish(app, False, "Stopped.")
     script = st["script"]
     nid = st["queue"][0]
     n = node(script, nid)
@@ -2412,6 +2424,20 @@ def _next(app):
         except Exception as ex:
             return _finish(app, False, f"Output: {ex}")
         return app.after(200, lambda: _wait(app))
+    if n["type"] in ESTIMATORS and os.path.isfile(cur):
+        # A movie: converted with MOV -> EXR first, as for any module.
+        app._pipeline_log(f"\u2500\u2500 {label}: a movie arrived \u2014 "
+                          "converting with MOV \u2192 EXR first")
+        st["convert_for"] = nid
+        force_working_colour(app, "exr")
+        _mark(st, nid, "running")
+        try:
+            skip = app._pipeline_launch("exr", cur, st)
+        except Exception as ex:
+            return _finish(app, False, f"{label}: {ex}")
+        if skip is not None:
+            return _landed(app, skip, skipped=True)
+        return app.after(400, lambda: _wait(app))
     if n["type"] in ESTIMATORS:
         app._pipeline_log(f"\u2500\u2500 {label}: {os.path.basename(cur)}")
         _mark(st, nid, "running")
@@ -2463,6 +2489,17 @@ def _next(app):
     app.after(400, lambda: _wait(app))
 
 
+def _show_progress(app, st):
+    """A node that reports how far it has got (st["progress"], set from
+    its thread): shown on the window's progress bar."""
+    prog = st.pop("progress", None)
+    if prog is not None:
+        try:
+            app.progress(prog[0], prog[1])
+        except Exception:
+            pass
+
+
 def _thread_log(st):
     """A log for a worker thread: the lines are kept and written to the
     window's log from the Tk loop (_flush_thread_log, at every poll).
@@ -2482,10 +2519,12 @@ def _wait(app):
     if st is None:
         return
     _flush_thread_log(app, st)
+    _show_progress(app, st)
     try:
         if st["busy"]():
             return app.after(400, lambda: _wait(app))
         _flush_thread_log(app, st)       # what it said as it ended
+        _show_progress(app, st)
         res = st["result"]()
     except Exception as ex:
         return _finish(app, False, str(ex))
@@ -2510,6 +2549,14 @@ def _landed(app, out, skipped=False):
             st["made"].append(out)
         st["convert_for"] = "done:" + nid
         n = node(st["script"], nid)
+        if n["type"] in ESTIMATORS:
+            app._pipeline_log(f"\u2500\u2500 {_LABEL[n['type']]}: "
+                              f"{os.path.basename(out)}")
+            try:
+                _start_estimator(app, st, n, out)
+            except Exception as ex:
+                return _finish(app, False, f"{_LABEL[n['type']]}: {ex}")
+            return app.after(200, lambda: _wait(app))
         module = _MODULE[n["type"]]
         apply_settings(app, module, n.get("settings"))
         app._pipeline_log(f"── {_LABEL[n['type']]}: {os.path.basename(out)}")
@@ -2636,6 +2683,7 @@ class NodeGraphUI:
                             fg="#E6C229")
         link(top, "\u25b6 Run to Selected", lambda e: self.execute(),
              fg="#66CC66")
+        link(top, "\u25a0 Stop", lambda e: self.stop_run(), fg="#CC4444")
         link(top, "Publish workfile", lambda e: self.publish_workfile(),
              fg=COL_EXR)
         link(top, "Save as\u2026", lambda e: self.save_as())
@@ -3546,6 +3594,11 @@ class NodeGraphUI:
             # nodes will be handed (the working space), through that
             # module's own display step (its exposure and gamma too).
             from PIL import Image
+            st["znote"] = ""
+            if os.path.isdir(p) and st.get("chan", "rgb") != "rgb":
+                img = self._z_image(p, st["names"][k], st["chan"])
+                if img is not None:
+                    return img
             if os.path.isdir(p):
                 arr = app._ups_raw_float(os.path.join(p, st["names"][k]))
                 lin = app._cs_to_lin709(arr[:, :, :3], st.get("key") or "linear")
@@ -3567,8 +3620,37 @@ class NodeGraphUI:
                     text=f"Could not read frame {k + 1}: {err}")
                 return
             st["img"] = img
+            if st.get("znote"):
+                self._view_info.configure(
+                    text=self._view_info.cget("text").split("  ·  Z ")[0]
+                    + "  ·  " + st["znote"])
             self._view_draw()
         self._bg(work, done)
+
+    def _z_image(self, folder, name, chan):
+        """A frame's Z channel as a picture: grey (near white) or a heat
+        map (near red), scaled by the folder's _adw_depth.json. None if
+        the frame has no Z. (Called off the Tk thread.)"""
+        import numpy as np
+        from PIL import Image
+        import depth_node as dn
+        z = dn.read_z(os.path.join(folder, name))
+        if z is None:
+            return None
+        meta = dn.sidecar(folder)
+        u = dn.to_display(z, meta)
+        fin = z[np.isfinite(z)]
+        units = {"distance": "", "inv_z": " (1/Z)"}.get(
+            meta.get("convention"), " (normalised)")
+        self._view_state["znote"] = (
+            f"Z {float(fin.min()):.4g} … {float(fin.max()):.4g}{units}"
+            if fin.size else "Z: no values")
+        g = (np.clip(u, 0, 1) * 255).astype(np.uint8)
+        if chan == "heat":
+            import cv2
+            return Image.fromarray(cv2.cvtColor(
+                cv2.applyColorMap(g, cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGB))
+        return Image.fromarray(g).convert("RGB")
 
     def _view_draw(self):
         from PIL import Image, ImageTk
@@ -3617,7 +3699,7 @@ class NodeGraphUI:
 
         def line(c, text, fg=None):
             tk.Label(c, text=text, font=at.FSM, bg=at.S, fg=fg or at.G, anchor="w",
-                     justify="left", wraplength=390).pack(anchor="w", pady=(0, 3))
+                     justify="left", wraplength=360).pack(anchor="w", pady=(0, 3))
 
         def buttons(c, *pairs):
             row = tk.Frame(c, bg=at.S)
@@ -3654,7 +3736,7 @@ class NodeGraphUI:
             tk.Checkbutton(c, text=text, variable=v, font=at.FSM, bg=at.S,
                            fg=at.W, selectcolor=at.BD, activebackground=at.S,
                            activeforeground=at.W, highlightthickness=0, bd=0,
-                           cursor="hand2", anchor="w", wraplength=380,
+                           cursor="hand2", anchor="w", wraplength=340,
                            justify="left",
                            command=lambda: apply(v.get())).pack(anchor="w")
             self._block_vars[text] = v
@@ -3807,7 +3889,7 @@ class NodeGraphUI:
             tick(c, "Register this output in ShotGrid when done",
                  n.get("publish"), lambda on: self.set_node(nid, publish=on))
         elif t == "depth":
-            self._depth_panel(n, head, line, buttons, choose)
+            self._depth_panel(n, head, line, buttons, choose, entry, tick)
         elif t == "normals":
             self._normals_panel(n, head, line, buttons, choose)
         else:
@@ -3831,39 +3913,88 @@ class NodeGraphUI:
                  if src else "Nothing is wired to the layer input yet: drag a "
                              "branch's right dot onto this node's lower dot.")
 
-    def _depth_panel(self, n, head, line, buttons, choose):
-        """Z Depth's settings: how the depth is written, and the model."""
-        import depth_node
+    def _depth_panel(self, n, head, line, buttons, choose, entry, tick):
+        """Z Depth's settings, the Z view, and the model."""
+        import depth_node as dn
         app, nid = self.app, n["id"]
-        opts = depth_node.options(n)
-        head("Z Depth \u2014 Video Depth Anything Small",
-             "A depth map for every frame, consistent from frame to frame. "
-             "It runs on this computer; nothing is uploaded.")
+        opts = dn.options(n)
+        head("Z Depth — Video Depth Anything Small",
+             "Depth for every frame, steady from frame to frame, as a Z "
+             "channel. It runs on this computer; nothing is uploaded.")
 
         def put(key, value):
             st = dict(((n.get("settings") or {}).get("depth") or {}))
+            if "look" in st:              # (the first version's setting)
+                st.pop("look")
+                st.update({k: opts[k] for k in ("output", "convention")})
             st[key] = value
             self.set_node(nid, settings={"depth": st})
-        looks = dict(depth_node.LOOKS)
-        sizes = dict(depth_node.QUALITY)
-        c = app._card(self.block_body, "Depth")
-        choose(c, "Values", [v for _k, v in depth_node.LOOKS],
-               looks.get(opts["look"], looks["near_white"]),
-               lambda v: put("look", {b: a for a, b in depth_node.LOOKS}[v]))
-        choose(c, "Detail", [v for _k, v in depth_node.QUALITY],
-               sizes.get(str(opts["size"]), sizes["518"]),
-               lambda v: put("size", {b: a for a, b in depth_node.QUALITY}[v]))
-        line(c, "Normalised over the whole clip (not frame by frame, which "
-                "would flicker). The model knows near from far, not metres. "
-                "Fine is slower and needs more memory.")
-        c = app._card(self.block_body, "What it writes")
-        line(c, "A grey depth picture (R = G = B) and the same values in a "
-                "32-bit Z channel. To keep the picture and carry the depth "
-                "beside it: + Branch \u2192 Z Depth from the node before, then "
-                "drag its right dot onto an EXR Merge \u2014 the final EXR gets "
-                "depth.R / G / B.")
-        self._model_card(n, line, buttons, "Video Depth Anything \u2014 "
+
+        def pick(c, label, table, key):
+            names = dict(table)
+            choose(c, label, [v for _k, v in table],
+                   names.get(str(opts[key]), names[str(dn.DEFAULTS[key])]),
+                   lambda v: put(key, {b: a for a, b in table}[v]))
+        c = app._card(self.block_body, "Output")
+        pick(c, "Write", dn.OUTPUTS, "output")
+        pick(c, "Values", dn.CONVENTIONS, "convention")
+        line(c, "Add Z keeps the frame as it was — RGB(A) and every "
+                "other channel copied bit for bit — and adds Z (Nuke: "
+                "depth.Z, straight into ZDefocus). Normalised near = 1 is "
+                "ZDefocus's “far = 0”. 1/Z and Distance put the clip's "
+                "nearest point at Near and its farthest at Far, in scene "
+                "units — a consistent depth, not a measured one.")
+        c = app._card(self.block_body, "Near / Far")
+        at = self.at
+        for key, label in (("near", "Near"), ("far", "Far")):
+            row = tk.Frame(c, bg=at.S)
+            row.pack(fill="x")
+            tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=12,
+                     anchor="w").pack(side="left")
+
+            def apply(v, quiet=False, key=key):
+                try:
+                    x = float(v)
+                except ValueError:
+                    if not quiet:
+                        self.say(f"{key.title()}: a number, please.", err=True)
+                    return
+                if x > 0 and x != float(opts[key]):
+                    put(key, x)
+            entry(row, f"{opts[key]:g}", apply)
+        tick(c, "Sky = far: nothing is farther than Far (off: the sky is "
+                "infinitely far)", opts["sky_far"],
+             lambda v: put("sky_far", bool(v)))
+        c = app._card(self.block_body, "Quality")
+        pick(c, "Detail", dn.QUALITY, "size")
+        pick(c, "Temporal", dn.TEMPORAL, "temporal")
+        tick(c, "Edge refine: depth edges follow the plate's own edges at "
+                "full resolution", opts["edge"], lambda v: put("edge", bool(v)))
+        line(c, "Temporal off works frame by frame (each frame scaled on its "
+                "own): for stills, or cuts inside the clip; it can flicker. "
+                "Finer detail is slower and needs more memory.")
+        c = app._card(self.block_body, "View")
+        mode = self._view_state.get("chan", "rgb")
+        row = tk.Frame(c, bg=at.S)
+        row.pack(fill="x", pady=(2, 2))
+        for key, text in (("rgb", "Picture"), ("z", "Z grey"),
+                          ("heat", "Z heat")):
+            app._mkbtn(row, ("● " if key == mode else "") + text,
+                       lambda k=key: self._view_chan(k)).pack(side="left",
+                                                              padx=(0, 4))
+        line(c, "What the viewer shows of this node's result (run it "
+                "first). Under the picture: the frame's nearest and farthest "
+                "Z.")
+        self._model_card(n, line, buttons, "Video Depth Anything Small — "
                          "ByteDance, Apache-2.0 (free for commercial use).")
+
+    def _view_chan(self, key):
+        """The viewer: the picture, or its Z channel (grey or heat)."""
+        self._view_state["chan"] = key
+        self._view_load()
+        n = node(self.script, self.sel) if self.sel else None
+        if n is not None and n["type"] == "depth":
+            self._block_panel(n)
 
     def _normals_panel(self, n, head, line, buttons, choose):
         """Normals' settings: how they are written, and the model."""
@@ -5540,6 +5671,16 @@ class NodeGraphUI:
 
     def cache_good(self, nid):
         return bool(self.cache_path(nid))
+
+    def stop_run(self):
+        """Stop the run: a Z Depth stops at once; any other node
+        finishes the step it is on, and nothing after it runs."""
+        st = self.app._pipeline_state
+        if st is None:
+            return self.say("Nothing is running.")
+        st["cancel"] = True
+        self.say("Stopping\u2026 (a module part-way through finishes its "
+                 "step first)")
 
     def execute(self, nid=None, all_frames=False):
         """Run the script as far as one node and keep what it wrote:
@@ -7635,4 +7776,83 @@ def install(app):
     """Called by App._node_graph_install: put the strip where the tab
     bar was. The Batch tab stays built (its engine is what runs the
     nodes) but nothing points at it any more."""
-    return NodeGraphUI(app)
+    ui = NodeGraphUI(app)
+    try:
+        setup_models_card(app)
+    except Exception:
+        pass
+    return ui
+
+
+def setup_models_card(app):
+    """Setup & Install: the local models the nodes run (Z Depth,
+    Normals) -- installed or not, and an Install button each. Their
+    first run would fetch them anyway; this is the way to do it ahead
+    of a deadline, or on a machine about to go offline."""
+    import threading
+    comp = getattr(app, "_setup_comp_frame", None)
+    if comp is None:
+        return
+    card = app._card(comp.master.master, "Local models (nodes)")
+    try:                              # right under Components
+        card.master.pack_configure(after=comp.master)
+    except Exception:
+        pass
+    rows = {}
+    BG = card.cget("bg")
+
+    def refresh():
+        for t, (lbl, btn) in rows.items():
+            try:
+                ready, said = estimator(t).status()
+            except Exception as ex:
+                ready, said = False, str(ex)
+            lbl.configure(text=f"{_LABEL[t]}: {said}",
+                          fg="#66CC66" if ready else "#999999")
+            if ready:
+                btn.pack_forget()
+            elif not btn.winfo_ismapped():
+                btn.pack(side="right")
+
+    def install(t):
+        lbl, btn = rows[t]
+        lines = []
+
+        def work():
+            try:
+                estimator(t).ensure(lines.append)
+                lines.append(f"\u2713 {_LABEL[t]}: installed.")
+            except Exception as ex:
+                lines.append(f"\u2716 {_LABEL[t]}: install failed \u2014 {ex}")
+            lines.append(None)
+
+        def pump():
+            while lines:
+                ln = lines.pop(0)
+                if ln is None:
+                    return refresh()
+                try:
+                    app.log(app.setup_log, ln,
+                            "err" if ln.startswith("\u2716") else "hi")
+                except Exception:
+                    pass
+                lbl.configure(text=ln.strip())
+            app.after(300, pump)
+        lbl.configure(text=f"{_LABEL[t]}: installing\u2026")
+        threading.Thread(target=work, daemon=True).start()
+        app.after(300, pump)
+
+    for t in ESTIMATORS:
+        row = tk.Frame(card, bg=BG)
+        row.pack(fill="x", pady=2)
+        lbl = tk.Label(row, text=_LABEL[t], font=("Helvetica Neue", 10),
+                       bg=BG, fg="#999999", anchor="w", justify="left",
+                       wraplength=260)
+        lbl.pack(side="left", fill="x", expand=True)
+        btn = app._mkbtn(row, "Install", lambda t=t: install(t))
+        rows[t] = (lbl, btn)
+    tk.Label(card, text="They run on this computer, and are free for "
+             "commercial use (Apache-2.0 / MIT).", font=("Helvetica Neue", 10),
+             bg=BG, fg="#777777", anchor="w", justify="left",
+             wraplength=330).pack(anchor="w", pady=(4, 0))
+    refresh()

@@ -302,6 +302,22 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Z Depth node, as planned (7 Dec 2026, nodes_optimised)
+Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is research-only, VDA Base/Large non-commercial; DA3 Base is Apache but not needed).
+- **Write**: `add_z` (default) copies the source EXR — header and every channel, raw bytes — and adds `Z` float (`add_z`, `read_exr`); `depth_only` = R=G=B shown + Z. Non-EXR frames fall back to depth_only.
+- **Values** (`convert` / `to_display`): `norm` near=1 (default, ZDefocus far=0), `norm_inv`, `inv_z`, `distance`. Disparity → 0..1 over the clip (0.5–99.5 pct); 1/Z and Distance map linearly in 1/Z between Near and Far (scene units, not measured). **Sky = far** clamps at Far; off → beyond the clip's far end is infinite (Distance `FAR_AWAY` 1e6, 1/Z 0).
+- **Detail** 518 / 756 / 1024. **Temporal** on = VDA's 32-frame windows; off = `net.forward` per frame (T=1), scaled per frame; `min_frames` then 1 instead of `DEPTH_MIN`.
+- **Edge refine** (default on): guided filter (`guided`, He et al., cv2.boxFilter) at full res, guide = plate luma^(1/2.2), radius `edge_radius` = 2 model px.
+- **Worker process**: `estimate_in_worker` saves frames .npy in `<out>/.work`, runs `python -u depth_node.py --worker job.json`; stdout protocol "P i n" / "L text"; MPS/CUDA failure → CPU inside the worker. Cancel kills it.
+- **Stop** (graph toolbar, `stop_run`): sets `st["cancel"]`; `_next` finishes the run before the next node; estimators get `cancel=` (Z Depth stops at once, nothing kept — depth is scaled over the whole clip, so a part-run has no meaning).
+- **Progress**: estimators get `progress=(fraction, text)` → `st["progress"]` → `_show_progress` in `_wait` → `app.progress`.
+- **MOV**: a movie reaching an estimator goes through MOV → EXR first (`convert_for`, `_landed` starts the estimator).
+- **Sidecar** `_adw_depth.json` (`sidecar()`): model, licence, convention, units, near/far, sky, size, temporal, edge. add_z also copies the source's `_adw_*.json` colour notes (the picture is unchanged).
+- **Viewer**: panel View card Picture / Z grey / Z heat (`_view_chan`, `_z_image`, TURBO), shows the frame's Z min…max.
+- **Setup**: `setup_models_card` (node_graph.install) adds "Local models (nodes)" under Components: status + Install for Z Depth and Normals.
+- Folder `Z_Depth_vNN`, frames keep their source names (the graph matches frames by name). Old settings `look` are read as conventions (depth_only).
+- Tests: `TestZDepth`, `TestZDepthPlan` (worker test needs /home/claude/vda_root, else skipped). Real weights unverified (HF blocked in sandbox).
+
 ## Normals node — MoGe-2 small (6 Dec 2026, nodes_optimised)
 - Rule from Aron: **only models whose licence is clean for commercial use.** Video Depth Anything Small = Apache-2.0 (Base/Large are NOT — CC-BY-NC); MoGe-2 code + `Ruicheng/moge-2-vits-normal` weights = MIT. Rejected: NormalCrafter (weights licence unstated, "business licensing" by email), Marigold normals/IID (CreativeML Open RAIL++-M, use restrictions), DSINE (Imperial College licence), Cosmos DiffusionRenderer (NVIDIA Open Model License, 7B, CUDA). So **no albedo node**: nothing clean runs locally on video.
 - `normals_node.py` + node type `normals`. Engine shared with Z Depth: `ESTIMATORS` {type: (module, folder)}, `estimator(t)`, `_start_estimator` (was `_start_depth`); panels `_normals_panel` / `_depth_panel`, shared `_model_card` / `_model_download`.

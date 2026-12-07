@@ -1163,9 +1163,18 @@ class TestZDepth(unittest.TestCase):
         s, (d,) = chain("depth")
         n = ng.node(s, d)
         self.assertEqual(dn.options(n), dn.DEFAULTS)
+        self.assertEqual(dn.DEFAULTS["output"], "add_z")
+        self.assertEqual(dn.DEFAULTS["convention"], "norm")
+        # the first version's setting is read as a convention
         n["settings"] = {"depth": {"look": "near_black"}}
-        self.assertEqual(dn.options(n)["look"], "near_black")
+        self.assertEqual(dn.options(n)["convention"], "norm_inv")
+        self.assertEqual(dn.options(n)["output"], "depth_only")
         self.assertEqual(dn.options(n)["size"], "518")
+        n["settings"] = {"depth": {"near": "x", "far": 0, "size": "999"}}
+        o = dn.options(n)
+        self.assertEqual(o["near"], 1.0)
+        self.assertGreater(o["far"], o["near"])
+        self.assertEqual(o["size"], "518")
         # Its settings are part of what the cache keys it by.
         a = ng.node_signature(s, d, "/in", None, "x", True, None)
         n["settings"] = {"depth": {"look": "near_white"}}
@@ -1228,6 +1237,118 @@ class TestZDepth(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 ng._start_estimator(App(), {"log_q": []}, ng.node(s, d), f.name)
         self.assertIn("MOV", str(cm.exception))
+
+
+class TestZDepthPlan(unittest.TestCase):
+    """The Z Depth node as planned: Z added to the frame, conventions,
+    Near / Far, sky, edge refine, temporal, worker process, viewer,
+    Stop."""
+
+    def test_conventions_and_their_way_back(self):
+        import numpy as np
+        import depth_node as dn
+        u = np.array([[-0.2, 0.0, 0.5, 1.0]], np.float32)
+        o = dict(dn.DEFAULTS, near=2.0, far=50.0)
+        self.assertTrue(np.allclose(dn.convert(u, dict(o, convention="norm")),
+                                    [[0, 0, .5, 1]]))
+        self.assertTrue(np.allclose(
+            dn.convert(u, dict(o, convention="norm_inv")), [[1, 1, .5, 0]]))
+        z = dn.convert(u, dict(o, convention="distance"))
+        self.assertAlmostEqual(float(z[0, 3]), 2.0, places=4)     # near
+        self.assertAlmostEqual(float(z[0, 1]), 50.0, places=3)    # far
+        self.assertAlmostEqual(float(z[0, 0]), 50.0, places=3)    # sky = far
+        sky = dn.convert(u, dict(o, convention="distance", sky_far=False))
+        self.assertGreater(float(sky[0, 0]), 50.0)                # beyond
+        inv = dn.convert(u, dict(o, convention="inv_z"))
+        self.assertAlmostEqual(float(inv[0, 3]), 0.5, places=5)
+        for c in ("norm", "norm_inv", "inv_z", "distance"):
+            m = dict(o, convention=c)
+            back = dn.to_display(dn.convert(u, m), m)
+            self.assertTrue(np.allclose(back, np.clip(u, 0, 1), atol=1e-4), c)
+
+    def test_add_z_keeps_every_channel_bit_for_bit(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "a.exr"), os.path.join(tmp, "b.exr")
+            hdr = OpenEXR.Header(4, 3)
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            hdr["channels"] = {c: half for c in ("R", "G", "B", "A", "mask.R")}
+            hdr["compression"] = Imath.Compression(
+                Imath.Compression.PIZ_COMPRESSION)
+            rnd = np.random.RandomState(1)
+            data = {c: rnd.rand(3, 4).astype(np.float16).tobytes()
+                    for c in hdr["channels"]}
+            f = OpenEXR.OutputFile(src, hdr)
+            f.writePixels(data)
+            f.close()
+            z = np.arange(12, dtype=np.float32).reshape(3, 4)
+            dn.add_z(src, dst, z)
+            h2, ch2 = dn.read_exr(dst)
+            for c in data:
+                self.assertEqual(ch2[c], data[c], c)
+            self.assertEqual(str(h2["compression"]), str(hdr["compression"]))
+            self.assertTrue(np.array_equal(dn.read_z(dst), z))
+            with self.assertRaises(ValueError):
+                dn.add_z(src, dst, np.zeros((2, 2), np.float32))
+
+    def test_edge_refine_follows_the_plate(self):
+        import numpy as np
+        import depth_node as dn
+        g = np.zeros((40, 40), np.float32)
+        g[:, 20:] = 1.0                       # a hard edge in the plate
+        soft = np.tile(np.linspace(0, 1, 40, dtype=np.float32), (40, 1))
+        out = dn.guided(g, soft, 4, eps=1e-4)
+        # either side of the edge the depth is flatter than before
+        self.assertLess(np.ptp(out[:, 4:16]), np.ptp(soft[:, 4:16]))
+        jump = out[20, 20] - out[20, 19]
+        self.assertGreater(jump, soft[20, 20] - soft[20, 19])
+        self.assertEqual(dn.edge_radius(1920, 518), 7)
+
+    def test_temporal_off_needs_no_window(self):
+        s, (d,) = chain("depth")
+        ng.node(s, d)["settings"] = {"depth": {"temporal": "off"}}
+        self.assertEqual(ng.min_frames(ng.node(s, d)), 1)
+
+    def test_stop_ends_the_run_before_the_next_node(self):
+        class App:
+            _pipeline_active = True
+
+            def _pipeline_log(self, m):
+                self.said = m
+        app = App()
+        done = []
+        app._pipeline_state = {"queue": ["x"], "cancel": True,
+                               "outputs": {}, "on_done": lambda ok, o:
+                               done.append(ok)}
+        ng._next(app)
+        self.assertEqual(done, [False])
+        self.assertIsNone(app._pipeline_state)
+
+    def test_the_model_runs_in_a_worker_process(self):
+        root = "/home/claude/vda_root"
+        import depth_node as dn
+        if not os.path.isdir(dn.code_dir(root)):
+            self.skipTest("no local copy of the model's code")
+        import numpy as np
+        frames = (np.random.RandomState(0).rand(2, 56, 84, 3) * 255
+                  ).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            d = dn.estimate_in_worker(frames, "518", "off", tmp, seen.append,
+                                      progress=lambda i, n: seen.append(i),
+                                      root=root, weights=False)
+            self.assertEqual(d.shape, (2, 56, 84))
+            self.assertIn(2, seen)
+            with self.assertRaises(RuntimeError):
+                dn.estimate_in_worker(frames, "518", "off", tmp, seen.append,
+                                      cancel=lambda: True, root=root,
+                                      weights=False)
 
 
 class TestNormals(unittest.TestCase):

@@ -1,27 +1,45 @@
 """Z Depth: Video Depth Anything - Small, as a node of the graph.
 
-Video Depth Anything (ByteDance, Apache-2.0) estimates a depth map for
-every frame of a clip, consistent from frame to frame. The Small model
-(ViT-S, 116 MB) runs on the computer itself: CUDA, Apple Silicon (MPS)
-or the CPU. Nothing is sent anywhere.
+Video Depth Anything (ByteDance; the Small model and its code are
+Apache-2.0 -- free for commercial use) estimates depth for every frame
+of a clip, steady from frame to frame. It runs on the computer itself:
+CUDA, Apple Silicon (MPS) or the CPU. Nothing is sent anywhere.
 
 The model's code and weights are not part of the app. The first run
-downloads them into ~/.ai_toolbox/models/video_depth_anything:
+(or Setup -> Local models, or the node's own button) downloads them
+into ~/.ai_toolbox/models/video_depth_anything:
   * the code, from GitHub, at a fixed commit (CODE_SHA) -- only the
     model package, its one helper file and the licence are kept;
   * the weights, video_depth_anything_vits.pth, from Hugging Face;
   * einops / easydict / tqdm / torchvision, with pip, if missing.
 
-What the node writes (run): one EXR per frame, named like the frame it
-came from, with the depth in R, G and B (a grey picture the rest of
-the graph can show, branch and merge as a layer) and again in Z, as
-32-bit float. The model gives relative disparity -- near is large --
-with no unit; it is normalised over the whole clip (not frame by
-frame, which would flicker) to 0..1, near white or near black.
+How a run goes (run):
+  1. the frames are read as they look on screen, at most MAX_SIDE;
+  2. the model runs in a worker process of its own (`python
+     depth_node.py --worker job.json`): a crash there cannot take the
+     app down, and its memory is given back when it ends;
+  3. the depth is brought back to the plate's full size -- with "Edge
+     refine", by a guided filter that follows the plate's own edges;
+  4. it is written in the convention asked for, as a `Z` channel:
+     added to the frame itself (its RGB(A) and every other channel
+     copied across untouched -- Nuke reads it as depth.Z), or as a
+     depth picture of its own (R = G = B, and Z);
+  5. `_adw_depth.json` beside the frames says what the numbers mean.
+
+The model gives relative disparity (near is large) with no unit. Over
+the whole clip it is scaled to 0..1 (near = 1, the clip's LOW_PCT ..
+HIGH_PCT range so a few stray pixels do not squash the rest). From
+there: "Normalised" writes it as it is (what ZDefocus's "far = 0"
+expects); "1/Z" and "Distance" place the clip's nearest point at Near
+and its farthest at Far, in scene units, linear in 1/Z (as disparity
+is). These are not measured distances -- the model does not know
+metres -- but they are a consistent, plausible depth to grade with.
 """
 import contextlib
+import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import zipfile
@@ -41,24 +59,47 @@ NEEDS = (("einops", "einops"), ("easydict", "easydict"), ("tqdm", "tqdm"),
          ("torchvision", "torchvision"))
 CONFIG = {"encoder": "vits", "features": 64,
           "out_channels": [48, 96, 192, 384]}
+MODEL_NAME = "Video Depth Anything Small"
+LICENCE = "Apache-2.0"
 
-# How the depth is written.
-LOOKS = (("near_white", "Near white, far black"),
-         ("near_black", "Near black, far white"),
-         ("raw", "Raw model values (relative disparity)"))
-QUALITY = (("518", "Standard (518 px)"), ("756", "Fine (756 px)"))
-DEFAULTS = {"look": "near_white", "size": "518"}
+# The node's settings: key -> ((value, what the panel says), ...)
+OUTPUTS = (("add_z", "Add Z to the picture"),
+           ("depth_only", "Depth picture only"))
+CONVENTIONS = (("norm", "Normalised, near = 1"),
+               ("norm_inv", "Normalised, near = 0"),
+               ("inv_z", "1/Z, from Near and Far"),
+               ("distance", "Distance Z, Near to Far"))
+QUALITY = (("518", "Standard (518 px)"), ("756", "Fine (756 px)"),
+           ("1024", "Finest (1024 px)"))
+TEMPORAL = (("on", "On — steady"),
+            ("off", "Off — each frame alone"))
+DEFAULTS = {"output": "add_z", "convention": "norm", "size": "518",
+            "near": 1.0, "far": 100.0, "sky_far": True, "edge": True,
+            "temporal": "on"}
 MAX_SIDE = 1280        # frames are read at most this wide for the model
 LOW_PCT, HIGH_PCT = 0.5, 99.5   # the clip's range, outliers left out
-
-_model = {"dev": None, "net": None}
-_lock = threading.Lock()
+FAR_AWAY = 1.0e6       # Distance for "infinitely far", with Sky = far off
+SIDECAR = "_adw_depth.json"
 
 
 def options(n):
-    """A node's depth settings, filled in with the defaults."""
+    """A node's depth settings, filled in with the defaults (and the
+    first version's "look" read as a convention)."""
     d = dict(DEFAULTS)
-    d.update(((n or {}).get("settings") or {}).get("depth") or {})
+    st = dict(((n or {}).get("settings") or {}).get("depth") or {})
+    look = st.pop("look", None)
+    if look and "convention" not in st:
+        st["convention"] = {"near_black": "norm_inv"}.get(look, "norm")
+        st.setdefault("output", "depth_only")
+    d.update(st)
+    for k in ("near", "far"):
+        try:
+            d[k] = float(d[k])
+        except (TypeError, ValueError):
+            d[k] = DEFAULTS[k]
+    d["near"] = max(1e-4, d["near"])
+    d["far"] = max(d["near"] * 1.001, d["far"])
+    d["size"] = str(d["size"]) if str(d["size"]) in dict(QUALITY) else "518"
     return d
 
 
@@ -229,59 +270,488 @@ def _lean_attention(cls):
     cls._lean = True
 
 
-def load(log=print, root=None, dev=None, weights=True):
-    """The model on `dev`, loaded once and kept. `weights` False: the
-    network with untrained weights (the tests' stand-in)."""
-    import torch
-    dev = dev or device()
-    with _lock:
-        if _model["net"] is not None and _model["dev"] == dev:
-            return _model["net"]
-        cls = _import(root)
-        net = cls(**CONFIG)
-        if weights:
-            sd = torch.load(weights_path(root), map_location="cpu")
-            net.load_state_dict(sd, strict=True)
-        net = net.to(dev).eval()
-        _model.update(dev=dev, net=net)
-        log(f"Z Depth: model loaded on {dev}")
-        return net
 
 
-def estimate(net, frames, size=518, dev=None):
-    """Relative disparity, (N, H, W) float32, for frames (N, H, W, 3)
-    uint8 RGB. Half precision only on CUDA; elsewhere full precision,
-    with torch.autocast kept out of the way (MPS / CPU builds differ in
-    what autocast they accept)."""
+def build(root=None, dev="cpu", weights=True):
+    """The network on `dev`. `weights` False: untrained (the tests')."""
     import torch
-    dev = dev or _model["dev"] or device()
-    fp32 = dev != "cuda"
+    cls = _import(root)
+    net = cls(**CONFIG)
+    if weights:
+        sd = torch.load(weights_path(root), map_location="cpu")
+        net.load_state_dict(sd, strict=True)
+    return net.to(dev).eval()
+
+
+def _quiet_autocast(fp32):
+    """torch.autocast kept out of the way off CUDA (MPS / CPU builds
+    differ in what autocast they accept)."""
+    import torch
     plain = torch.autocast
     if fp32:
         torch.autocast = lambda *a, **k: contextlib.nullcontext()
+    return plain
+
+
+def estimate(net, frames, size=518, dev="cpu", temporal=True,
+             progress=None):
+    """Relative disparity, (N, h, w) float32, for frames (N, h, w, 3)
+    uint8 RGB. `temporal`: the model's own overlapping 32-frame windows
+    (steady); off: every frame on its own. `progress(i, n)`."""
+    import numpy as np
+    import torch
+    fp32 = dev != "cuda"
+    plain = _quiet_autocast(fp32)
     try:
-        with contextlib.redirect_stderr(open(os.devnull, "w")):
-            depths, _fps = net.infer_video_depth(
-                frames, 24, input_size=int(size), device=dev, fp32=fp32)
+        if temporal:
+            import video_depth_anything.video_depth as vd
+            n_win = max(1, -(-len(frames) // (32 - 10)))
+            orig = vd.tqdm
+
+            def counting(it, *a, **k):
+                for i, x in enumerate(it):
+                    if progress:
+                        progress(min(i, n_win), n_win)
+                    yield x
+            vd.tqdm = counting
+            try:
+                with contextlib.redirect_stderr(open(os.devnull, "w")):
+                    d, _fps = net.infer_video_depth(
+                        frames, 24, input_size=int(size), device=dev,
+                        fp32=fp32)
+            finally:
+                vd.tqdm = orig
+            return np.asarray(d, np.float32)
+        import cv2
+        import torch.nn.functional as F
+        h, w = frames.shape[1:3]
+        s = int(size) / min(h, w)
+        mh, mw = (max(14, int(round(h * s / 14)) * 14),
+                  max(14, int(round(w * s / 14)) * 14))
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        out = []
+        for i, f in enumerate(frames):
+            x = cv2.resize(f, (mw, mh), interpolation=cv2.INTER_CUBIC)
+            x = (x.astype(np.float32) / 255.0 - mean) / std
+            t = torch.from_numpy(x.transpose(2, 0, 1)[None, None]).to(dev)
+            with torch.no_grad():
+                d = net.forward(t)[0]                # (1, mh, mw)
+            d = F.interpolate(d[None].float(), size=(h, w), mode="bilinear",
+                              align_corners=True)[0, 0]
+            out.append(d.cpu().numpy())
+            if progress:
+                progress(i + 1, len(frames))
+        return np.stack(out, 0).astype(np.float32)
     finally:
         torch.autocast = plain
-    return depths.astype("float32")
+
+
+# ── the worker process ──────────────────────────────────────────────
+def _worker(job_path):
+    """`python depth_node.py --worker job.json`: the model on the frames
+    in job["frames"] (.npy), disparity to job["out"] (.npy). Talks on
+    stdout, one line at a time: "P i n" (progress), "L text" (log)."""
+    import numpy as np
+    with open(job_path) as fh:
+        job = json.load(fh)
+
+    def say(kind, text):
+        sys.stdout.write(f"{kind} {text}\n")
+        sys.stdout.flush()
+    frames = np.load(job["frames"], mmap_mode="r")
+    frames = np.ascontiguousarray(frames)
+    dev = job.get("device") or device()
+
+    def go(dev):
+        net = build(job.get("root"), dev, weights=bool(job.get("weights")))
+        say("L", f"  model on {dev} — {len(frames)} frame(s), "
+                 f"{frames.shape[2]}×{frames.shape[1]} → "
+                 f"{job['size']} px, temporal {job['temporal']}")
+        return estimate(net, frames, job["size"], dev,
+                        temporal=job["temporal"] == "on",
+                        progress=lambda i, n: say("P", f"{i} {n}"))
+    try:
+        d = go(dev)
+    except Exception as ex:
+        if dev == "cpu":
+            raise
+        say("L", f"  {dev} failed ({str(ex)[:120]}) — on the CPU "
+                 "instead")
+        d = go("cpu")
+    np.save(job["out"], d)
+    say("L", "  depth estimated")
+
+
+def estimate_in_worker(frames, size, temporal, work, log, progress=None,
+                       cancel=None, root=None, weights=True):
+    """Run the model in a process of its own (see _worker). `cancel()`
+    True stops it. Returns disparity (N, h, w) float32."""
+    import numpy as np
+    os.makedirs(work, exist_ok=True)
+    fr, out = os.path.join(work, "frames.npy"), os.path.join(work, "disp.npy")
+    np.save(fr, frames)
+    job = os.path.join(work, "job.json")
+    with open(job, "w") as fh:
+        json.dump({"frames": fr, "out": out, "size": str(size),
+                   "temporal": temporal, "root": root or MODEL_DIR,
+                   "weights": bool(weights)}, fh)
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    p = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__),
+                          "--worker", job], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=env,
+                         cwd=os.path.dirname(os.path.abspath(__file__)))
+    err = []
+    t = threading.Thread(target=lambda: err.extend(p.stderr), daemon=True)
+    t.start()
+    stopped = False
+    for ln in p.stdout:
+        kind, _, rest = ln.rstrip("\n").partition(" ")
+        if kind == "P" and progress:
+            try:
+                i, n = rest.split()
+                progress(int(i), int(n))
+            except ValueError:
+                pass
+        elif kind == "L":
+            log(rest)
+        if cancel and cancel():
+            stopped = True
+            p.kill()
+            break
+    p.wait()
+    t.join(2)
+    for pipe in (p.stdout, p.stderr):
+        try:
+            pipe.close()
+        except Exception:
+            pass
+    if stopped or (cancel and cancel()):
+        raise RuntimeError("Z Depth stopped by you")
+    if p.returncode != 0 or not os.path.isfile(out):
+        tail = "".join(err)[-600:].strip()
+        raise RuntimeError("the depth model stopped"
+                           + (f": {tail.splitlines()[-1]}" if tail else
+                              f" (exit {p.returncode})"))
+    d = np.load(out)
+    for f in (fr, out, job):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return d
+
+
+# ── from disparity to what is written ───────────────────────────────
+def clip_range(disp):
+    """The clip's disparity range (lo, hi), outliers left out."""
+    import numpy as np
+    lo, hi = np.percentile(np.asarray(disp, np.float32), [LOW_PCT, HIGH_PCT])
+    return float(lo), float(hi)
+
+
+def to_unit(d, lo, hi):
+    """Disparity to 0..1, near = 1; the clip's lo..hi. Below lo (the
+    sky, the very far) stays below 0 -- convert() decides."""
+    import numpy as np
+    if hi - lo < 1e-9:
+        return np.zeros_like(d, np.float32)
+    return ((np.asarray(d, np.float32) - lo) / (hi - lo)).astype(np.float32)
+
+
+def convert(u, opts):
+    """0..1 (near = 1) to the convention asked for. With Sky = far the
+    values are kept between Near and Far; without, what lies beyond
+    the clip's far end is infinitely far (normalised 0, 1/Z 0,
+    Distance FAR_AWAY)."""
+    import numpy as np
+    c = opts["convention"]
+    u = np.minimum(u, 1.0)
+    if opts.get("sky_far", True):
+        u = np.maximum(u, 0.0)
+    if c == "norm":
+        return np.maximum(u, 0.0)
+    if c == "norm_inv":
+        return 1.0 - np.maximum(u, 0.0)
+    near, far = float(opts["near"]), float(opts["far"])
+    inv = 1.0 / far + u * (1.0 / near - 1.0 / far)
+    inv = np.maximum(inv, 0.0)
+    if c == "inv_z":
+        return inv.astype(np.float32)
+    return np.where(inv > 1.0 / FAR_AWAY, 1.0 / np.maximum(inv, 1e-12),
+                    FAR_AWAY).astype(np.float32)
+
+
+def to_display(z, meta):
+    """A Z channel (as written, per its sidecar) back to 0..1, near = 1,
+    for the viewer."""
+    import numpy as np
+    c = (meta or {}).get("convention", "norm")
+    z = np.asarray(z, np.float32)
+    if c == "norm":
+        return np.clip(z, 0, 1)
+    if c == "norm_inv":
+        return np.clip(1.0 - z, 0, 1)
+    near, far = float(meta.get("near", 1.0)), float(meta.get("far", 100.0))
+    inv = z if c == "inv_z" else 1.0 / np.maximum(z, 1e-12)
+    return np.clip((inv - 1.0 / far) / (1.0 / near - 1.0 / far), 0, 1)
+
+
+def guided(guide, src, radius, eps=1e-3):
+    """He et al.'s guided filter: `src` smoothed so that its edges fall
+    where the guide's do (both (H, W) float32, guide 0..1)."""
+    import cv2
+    import numpy as np
+    r = (2 * int(radius) + 1,) * 2
+
+    def box(x):
+        return cv2.boxFilter(x, cv2.CV_32F, r, borderType=cv2.BORDER_REFLECT)
+    I = np.asarray(guide, np.float32)
+    p = np.asarray(src, np.float32)
+    mI, mp = box(I), box(p)
+    a = (box(I * p) - mI * mp) / (box(I * I) - mI * mI + eps)
+    b = mp - a * mI
+    return (box(a) * I + box(b)).astype(np.float32)
+
+
+def guide_from(rgb):
+    """The plate's brightness, roughly as seen (0..1), as a guide."""
+    import numpy as np
+    a = np.nan_to_num(np.asarray(rgb, np.float32)[:, :, :3])
+    y = a[:, :, 0] * 0.2126 + a[:, :, 1] * 0.7152 + a[:, :, 2] * 0.0722
+    return np.clip(np.maximum(y, 0.0) ** (1 / 2.2), 0.0, 1.0)
+
+
+def edge_radius(full_w, model_w):
+    """How far the guided filter looks: a few model pixels, in plate
+    pixels."""
+    return max(2, int(round(2.0 * full_w / max(1, model_w))))
+
+
+# ── EXR in and out ──────────────────────────────────────────────────
+def read_exr(path):
+    """(header, {channel: raw bytes}) of an EXR, every channel."""
+    import OpenEXR
+    f = OpenEXR.InputFile(path)
+    try:
+        h = f.header()
+        names = list(h["channels"].keys())
+        return h, dict(zip(names, f.channels(names)))
+    finally:
+        f.close()
+
+
+def exr_rgb(header, chans):
+    """The RGB of read_exr() as float32 (H, W, 3)."""
+    import numpy as np
+    import Imath
+    dw = header["dataWindow"]
+    w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+    out = []
+    for c in ("R", "G", "B"):
+        if c not in chans:
+            c = next(iter(chans))
+        pt = header["channels"][c].type
+        dt = {Imath.PixelType.HALF: np.float16,
+              Imath.PixelType.FLOAT: np.float32,
+              Imath.PixelType.UINT: np.uint32}[pt.v]
+        out.append(np.frombuffer(chans[c], dt).reshape(h, w)
+                   .astype(np.float32))
+    return np.stack(out, -1)
+
+
+def add_z(src_path, dst_path, z, header=None, chans=None):
+    """`src_path` copied to `dst_path` with Z (float32) added: every
+    channel it had, and its header, untouched. A Z it already had is
+    replaced."""
+    import numpy as np
+    import Imath
+    import OpenEXR
+    if header is None:
+        header, chans = read_exr(src_path)
+    dw = header["dataWindow"]
+    w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+    z = np.ascontiguousarray(z, np.float32)
+    if z.shape != (h, w):
+        raise ValueError(f"Z is {z.shape[1]}×{z.shape[0]}, the frame "
+                         f"{w}×{h}")
+    hdr = dict(header)
+    ch = dict(header["channels"])
+    ch["Z"] = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
+    hdr["channels"] = ch
+    data = dict(chans)
+    data["Z"] = z.tobytes()
+    f = OpenEXR.OutputFile(dst_path, hdr)
+    try:
+        f.writePixels(data)
+    finally:
+        f.close()
+
+
+def write_depth_only(path, shown, z, aspect=None):
+    """A depth picture: R = G = B = `shown` (half), Z = `z` (float)."""
+    import numpy as np
+    import OpenEXR
+    import Imath
+    d = np.ascontiguousarray(shown, np.float32)
+    h, w = d.shape
+    hdr = OpenEXR.Header(w, h)
+    half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+    full = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
+    hdr["channels"] = {"R": half, "G": half, "B": half, "Z": full}
+    if aspect:
+        hdr["pixelAspectRatio"] = float(aspect)
+    hdr["compression"] = Imath.Compression(Imath.Compression.ZIP_COMPRESSION)
+    h16 = d.astype(np.float16).tobytes()
+    f = OpenEXR.OutputFile(path, hdr)
+    try:
+        f.writePixels({"R": h16, "G": h16, "B": h16,
+                       "Z": np.ascontiguousarray(z, np.float32).tobytes()})
+    finally:
+        f.close()
+
+
+def write_frame(path, depth, aspect=None):
+    """The first version's depth picture: R = G = B = Z = depth."""
+    write_depth_only(path, depth, depth, aspect)
+
+
+def read_z(path):
+    """The Z channel of an EXR, float32 (H, W), or None."""
+    import numpy as np
+    import Imath
+    import OpenEXR
+    try:
+        f = OpenEXR.InputFile(path)
+        h = f.header()
+        if "Z" not in h["channels"]:
+            return None
+        dw = h["dataWindow"]
+        w, hh = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        pt = Imath.PixelType(Imath.PixelType.FLOAT)
+        return np.frombuffer(f.channel("Z", pt), np.float32).reshape(hh, w)
+    except Exception:
+        return None
+
+
+def sidecar(folder):
+    """What _adw_depth.json beside a folder's frames says ({} if none)."""
+    try:
+        with open(os.path.join(folder, SIDECAR)) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
 
 
 def normalise(depths, look):
-    """The clip's depth as written: 0..1 over the whole clip (its
-    LOW_PCT..HIGH_PCT range, so a few stray pixels do not squash the
-    rest), near white or near black; or the model's values as they are."""
+    """The first version's whole-clip 0..1 (kept for its callers)."""
     import numpy as np
     d = np.asarray(depths, np.float32)
     if look == "raw":
         return d
-    lo, hi = np.percentile(d, [LOW_PCT, HIGH_PCT])
-    if hi - lo < 1e-6:
-        out = np.zeros_like(d)
-    else:
-        out = np.clip((d - lo) / (hi - lo), 0.0, 1.0)
-    return 1.0 - out if look == "near_black" else out
+    lo, hi = clip_range(d)
+    u = np.clip(to_unit(d, lo, hi), 0.0, 1.0)
+    return 1.0 - u if look == "near_black" else u
+
+
+def run(app, src, out_dir, opts=None, log=print, frame_files=None,
+        root=None, weights=True, progress=None, cancel=None):
+    """The depth of every frame in `src`, into `out_dir`. Returns
+    out_dir. `progress(fraction, text)`; `cancel()` True stops it."""
+    import cv2
+    opts = dict(DEFAULTS, **(opts or {}))
+    if frame_files is None:
+        from node_graph import frame_files
+    names = frame_files(src)
+    if not names:
+        raise RuntimeError(f"no frames in {src}")
+
+    def tell(f, text):
+        if progress:
+            progress(f, text)
+    if weights:
+        tell(None, "Z Depth: checking the model…")
+        ensure(log, root)
+    log(f"  reading {len(names)} frame(s)")
+    tell(0.0, "Z Depth: reading frames")
+    pics, (fw, fh) = read_pictures(app, src, names, log=log)
+    mw = pics.shape[2]
+    work = os.path.join(out_dir, ".work")
+    try:
+        disp = estimate_in_worker(
+            pics, opts["size"], opts["temporal"], work, log,
+            progress=lambda i, n: tell(0.05 + 0.75 * i / max(1, n),
+                                       f"Z Depth: estimating ({i}/{n})"),
+            cancel=cancel, root=root, weights=weights)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    del pics
+    each = opts["temporal"] == "off"
+    lo, hi = clip_range(disp)
+    exr_in = all(f.lower().endswith(".exr") for f in names)
+    mode = opts["output"]
+    if mode == "add_z" and not exr_in:
+        log("  the frames are not EXR — writing depth pictures instead")
+        mode = "depth_only"
+    aspect = _aspect(os.path.join(src, names[0])) if exr_in else None
+    log(f"  writing {len(names)} frame(s): "
+        + dict(CONVENTIONS)[opts["convention"]]
+        + ("; edges refined on the plate" if opts["edge"] else ""))
+    os.makedirs(out_dir, exist_ok=True)
+    for i, f in enumerate(names):
+        if cancel and cancel():
+            raise RuntimeError("Z Depth stopped by you")
+        d = disp[i]
+        a, b = clip_range(d) if each else (lo, hi)
+        hdr = chans = rgb = None
+        if exr_in and (mode == "add_z" or opts["edge"]):
+            hdr, chans = read_exr(os.path.join(src, f))
+            rgb = exr_rgb(hdr, chans)
+            fh, fw = rgb.shape[:2]
+        u = to_unit(d, a, b)
+        if u.shape != (fh, fw):
+            u = cv2.resize(u, (fw, fh), interpolation=cv2.INTER_LINEAR)
+        if opts["edge"]:
+            g = guide_from(rgb) if rgb is not None else cv2.resize(
+                u, (fw, fh))
+            u = guided(g, u, edge_radius(fw, mw))
+        z = convert(u, opts)
+        out = os.path.join(out_dir, os.path.splitext(f)[0] + ".exr")
+        if mode == "add_z":
+            add_z(None, out, z, hdr, chans)
+        else:
+            shown = to_display(z, opts) if opts["convention"] in (
+                "inv_z", "distance") else z
+            write_depth_only(out, shown, z, aspect)
+        if i % 10 == 0 or i == len(names) - 1:
+            tell(0.8 + 0.2 * (i + 1) / len(names),
+                 f"Z Depth: writing ({i + 1}/{len(names)})")
+    try:
+        if mode == "add_z":
+            # the picture is the picture it was: its colour note too
+            for note in os.listdir(src):
+                if note.startswith("_adw_") and note.endswith(".json"):
+                    shutil.copy2(os.path.join(src, note),
+                                 os.path.join(out_dir, note))
+        else:                   # data, not colour: nothing converts it
+            from node_graph import WORKING_CS
+            app._adw_write_colorspace(out_dir, *app._cs_sidecar(WORKING_CS))
+    except Exception:
+        pass
+    meta = {"model": MODEL_NAME, "licence": LICENCE, "channel": "Z",
+            "output": mode, "convention": opts["convention"],
+            "units": ("scene units" if opts["convention"] == "distance" else
+                      "1 / scene units" if opts["convention"] == "inv_z" else
+                      "relative, 0..1"),
+            "near": opts["near"], "far": opts["far"],
+            "sky_far": bool(opts["sky_far"]), "size": int(opts["size"]),
+            "temporal": opts["temporal"], "edge_refine": bool(opts["edge"]),
+            "note": "relative depth from the picture, not measured"}
+    with open(os.path.join(out_dir, SIDECAR), "w") as fh:
+        json.dump(meta, fh, indent=1)
+    log(f"  {len(names)} frame(s) with Z → {out_dir}")
+    tell(1.0, "Z Depth: done")
+    return out_dir
 
 
 def read_pictures(app, folder, names, max_side=MAX_SIDE, log=None):
@@ -317,26 +787,6 @@ def read_pictures(app, folder, names, max_side=MAX_SIDE, log=None):
     return np.stack(out, 0), full
 
 
-def write_frame(path, depth, aspect=None):
-    """One depth EXR: R = G = B = depth (half float), Z = depth (float)."""
-    import numpy as np
-    import OpenEXR
-    import Imath
-    d = np.ascontiguousarray(depth, np.float32)
-    h, w = d.shape
-    hdr = OpenEXR.Header(w, h)
-    half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
-    full = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
-    hdr["channels"] = {"R": half, "G": half, "B": half, "Z": full}
-    if aspect:
-        hdr["pixelAspectRatio"] = float(aspect)
-    hdr["compression"] = Imath.Compression(Imath.Compression.ZIP_COMPRESSION)
-    h16 = d.astype(np.float16).tobytes()
-    f = OpenEXR.OutputFile(path, hdr)
-    try:
-        f.writePixels({"R": h16, "G": h16, "B": h16, "Z": d.tobytes()})
-    finally:
-        f.close()
 
 
 def _aspect(path):
@@ -348,51 +798,7 @@ def _aspect(path):
         return None
 
 
-def run(app, src, out_dir, opts=None, log=print, frame_files=None,
-        root=None, weights=True):
-    """The depth of every frame in `src` into `out_dir`. Returns
-    out_dir."""
-    import cv2
-    opts = dict(DEFAULTS, **(opts or {}))
-    if frame_files is None:
-        from node_graph import frame_files
-    names = frame_files(src)
-    if not names:
-        raise RuntimeError(f"no frames in {src}")
-    if weights:
-        ensure(log, root)
-    net = load(log, root, weights=weights)
-    log(f"  reading {len(names)} frame(s)")
-    pics, (fw, fh) = read_pictures(app, src, names, log=log)
-    dev = _model["dev"]
-    log(f"  estimating depth on {dev} ({len(names)} frame(s), "
-        f"{pics.shape[2]}×{pics.shape[1]} → model "
-        f"{opts['size']} px)")
-    try:
-        depths = estimate(net, pics, opts["size"], dev)
-    except Exception as ex:
-        if dev == "cpu":
-            raise
-        log(f"  {dev} failed ({str(ex)[:120]}) — on the CPU instead")
-        with _lock:
-            _model.update(dev=None, net=None)
-        net = load(log, root, dev="cpu", weights=weights)
-        depths = estimate(net, pics, opts["size"], "cpu")
-    del pics
-    depths = normalise(depths, opts["look"])
-    os.makedirs(out_dir, exist_ok=True)
-    aspect = _aspect(os.path.join(src, names[0])) \
-        if names[0].lower().endswith(".exr") else None
-    for i, f in enumerate(names):
-        d = depths[i]
-        if d.shape != (fh, fw):
-            d = cv2.resize(d, (fw, fh), interpolation=cv2.INTER_LINEAR)
-        write_frame(os.path.join(out_dir, os.path.splitext(f)[0] + ".exr"),
-                    d, aspect)
-    try:                      # data, not colour: nothing converts it
-        from node_graph import WORKING_CS
-        app._adw_write_colorspace(out_dir, *app._cs_sidecar(WORKING_CS))
-    except Exception:
-        pass
-    log(f"  {len(names)} depth frame(s) → {out_dir}")
-    return out_dir
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--worker":
+    _worker(sys.argv[2])
