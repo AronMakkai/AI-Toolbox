@@ -532,3 +532,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - Expansion Studio: on by default (`usc_multi_var`). Every ticked model is written as its own layer (tonemap / topaz / wan_inpaint); main RGB holds the model being viewed. Off = only the viewed model is written.
 - Upscale and Detail Studio: renamed only, still off by default.
 - Changed on main (`ai_toolbox.py`, `test_organic_masks.py`) and merged down.
+
+## 2026-12-07 — Viewer opens on the layer a node added
+
+- `CompareView.added()` = layers in the node's result that its source's result has not (3-channel first). On the plain node panel (Z Depth, Normals...) `refresh` sets Show to the first of them when the node is opened or when its layers change (first render, Output setting changed). After that the dropdown is the user's until the node is re-opened. `_added` remembers per node.
+- Not applied to SAM 3 (opens on Masked compare) or to nodes with a studio viewer of their own (Lens, Expansion, Upscale, Detail): their RGB already shows the change.

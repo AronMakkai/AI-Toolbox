@@ -162,6 +162,7 @@ class CompareView:
         self._token = 0
         self._shown = None        # (a, b) of the last draw
         self._was = None          # the node the last refresh was for
+        self._added = {}          # node id -> the layers it was opened on
         self._sam = False         # a SAM 3 node is open
         self.preview = None       # (node id, frame, plate, masked): SAM 3's
                                   # Preview mask, not rendered or cached
@@ -407,10 +408,22 @@ class CompareView:
         frame = int(getattr(ui, "_frame", 0) or 0)
         pa = self.result_path(nid) if n is not None else None
         shows = self.shows(pa, frame) if pa else [(RGB, ["R", "G", "B"])]
+        key = self._visible_key()
+        # A node that only adds to the EXR (Z Depth, Normals...) leaves
+        # the picture as it was: open it on what it added, or it looks
+        # as if it did nothing. Once per node and per set of layers --
+        # after that the Show dropdown is the user's.
+        if key == getattr(ui, "BLOCK_TAB", None) and not sam:
+            added = self.added(nid, pa, frame, shows) if pa else ()
+            if came or self._added.get(nid) != added:
+                self._added[nid] = added
+                want = added[0] if added else RGB
+                if self.layer.get() != want:
+                    self.layer.set(want)
+                    return                  # (the trace calls again)
         if self.layer.get() not in [l for l, _c in shows]:
             self.layer.set(RGB)
             return                          # (the trace calls again)
-        key = self._visible_key()
         # The Input / Output / Merge / Z Depth / Normals... panel has no
         # viewer of a module's: its picture is always shown here, so it
         # has the same exposure, gamma and view buttons as the rest.
@@ -478,6 +491,18 @@ class CompareView:
             self._shown = res
             self.draw()
         ui._bg(work, done)
+
+    def added(self, nid, pa, frame, shows):
+        """The layers this node's result has that its source's has not,
+        3-channel ones first: what "Add as EXR layer" (or the node
+        itself) put in."""
+        from node_graph import source_of
+        src = source_of(self.ui.script, nid)
+        pb = self.result_path(src) if src else None
+        had = {l for l, _c in self.shows(pb, frame)} if pb else {RGB}
+        new = [(l, c) for l, c in shows if l not in had and l != RGB]
+        new.sort(key=lambda lc: len(lc[1]) != 3)
+        return tuple(l for l, _c in new)
 
     def shows(self, folder, frame):
         """The Show dropdown's entries for that frame of a result."""
