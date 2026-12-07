@@ -6158,6 +6158,16 @@ class NodeGraphUI:
             return
         if not getattr(self, "_sam_mode_wrapped", False):
             self._sam_mode_wrapped = True
+            # No playback of its own either: Play, Loop and the speed
+            # button go (the graph's frame slider and Compare are the
+            # viewer here).
+            for name in ("sam_play_btn", "sam_loop_btn", "sam_speed_btn"):
+                b = getattr(app, name, None)
+                if b is not None:
+                    try:
+                        b.pack_forget()
+                    except Exception:
+                        pass
 
             def set_mode(mode, _plain=plain):
                 return _plain("include" if mode == "wipe" else mode)
