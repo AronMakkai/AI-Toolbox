@@ -419,7 +419,7 @@ class App(tk.Tk):
     VACE_FAL_HEARTBEAT_S = 60   # how often to reassure the person we're
 
                                 # still waiting, once fal's own logs stop
-    VACE_FAL_POLL_S = 5         # how often cancellation is re-checked
+    VACE_FAL_POLL_S = 1         # how often cancellation is re-checked
 
 
     def _vace_init_shared_settings(self):
