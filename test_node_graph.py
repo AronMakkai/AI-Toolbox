@@ -1081,5 +1081,28 @@ class TestTheCache(unittest.TestCase):
         self.assertNotIn("s1", c.index)
 
 
+class TestPatienceNotice(unittest.TestCase):
+    """Blip Blop from the graph: only when a node that will run has a
+    fal.ai video model switched on."""
+
+    def test_only_fal_video_models_raise_it(self):
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        ui.app = type("A", (), {"FAL_VIDEO_MODELS":
+                                frozenset({"topaz", "wan_vace", "seedvr",
+                                           "flashvsr"})})()
+        ui.shot_mode = False
+        s, (u,) = chain("upstudio")
+        ui.script = s
+        self.assertFalse(ui._has_fal_video_node())     # nothing selected
+        n = ng.node(s, u)
+        n["settings"] = {"state": {"models": {"esrgan": True,
+                                              "seedvr": False}}}
+        self.assertFalse(ui._has_fal_video_node())     # local model only
+        n["settings"] = {"state": {"models": {"seedvr": True}}}
+        self.assertTrue(ui._has_fal_video_node())
+        n["bypass"] = True
+        self.assertFalse(ui._has_fal_video_node())     # it will not run
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
