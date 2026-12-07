@@ -2492,6 +2492,27 @@ class App(tk.Tk):
                         "so they may take a while to run. Patience is "
                         "non optional here")
 
+    # The models the notice is about: run on fal.ai, and each call sends
+    # many frames (a video model) -- these are the ones that take minutes
+    # to hours. ESRGAN, Tone map and the like run here, a frame at a time.
+    FAL_VIDEO_MODELS = frozenset({"topaz", "wan_vace", "seedvr",
+                                  "flashvsr"})
+    # Which selection each module keeps (Batch's key -> attribute).
+    SLOW_NOTICE_SEL = {"upscale": "_usc_sel", "upstudio": "_ups_sel",
+                       "detail": "_det_sel"}
+
+    def _slow_notice_due(self, attr):
+        """True when the module's selection (self.<attr>, {model: on})
+        has a fal.ai video model switched on -- the only time the slow
+        notice is shown. (Read from __dict__: a half-built App in the
+        tests has no Tk underneath.)"""
+        try:
+            sel = self.__dict__.get(attr) or {}
+            return any(on and m in self.FAL_VIDEO_MODELS
+                       for m, on in dict(sel).items())
+        except Exception:
+            return False
+
     def _slow_model_notice(self):
         """Show the notice if it has not been heard this session. Never
         blocks: the preview or run it was raised for carries on behind
@@ -22057,7 +22078,9 @@ def cs_convert(a, src, dst):
         # carried (BlowMask, alpha, cryptomattes...) untouched.
         _lyrow = tk.Frame(_obottom, bg=BG)
         _lyrow.pack(fill="x", padx=16, pady=(4, 0))
-        self.organic_layer_var = tk.BooleanVar(value=False)
+        # On by default: comp wants the plate untouched with the effect
+        # beside it (a non-EXR source still falls back to a plain render).
+        self.organic_layer_var = tk.BooleanVar(value=True)
         tk.Checkbutton(_lyrow,
             text=f"Effect as EXR layer \u201c{self.LENS_LAYER}\u201d, "
                  "source stays main",
@@ -34056,7 +34079,8 @@ print("EXR write complete")
         gets a green box and can be clicked to compare."""
         if not self._usc_folder or not self._usc_frames:
             return
-        self._slow_model_notice()
+        if self._slow_notice_due("_usc_sel"):
+            self._slow_model_notice()
         if getattr(self, "_usc_previewing", False):
             # While a preview runs, the Preview button IS its cancel --
             # a preview stuck on fal must never leave the artist with
@@ -36052,7 +36076,8 @@ print("EXR write complete")
         if self._batch_wants_run("upscale"):
             return
         if not self._usc_folder or not self._usc_frames: return
-        self._slow_model_notice()
+        if self._slow_notice_due("_usc_sel"):
+            self._slow_model_notice()
         _folder = self._usc_folder
         _frames = list(self._usc_frames)
         # Whatever is being viewed (or, failing that, the first selected
@@ -37740,7 +37765,8 @@ print("EXR write complete")
             ok = True
         if not ok:
             return True
-        self._slow_model_notice()
+        if self._slow_notice_due(self.SLOW_NOTICE_SEL.get(key, "")):
+            self._slow_model_notice()
         self._batch_state = dict(key=key, i=0, shots=shots, done=0,
                                  failed=0, cancel=False)
         if log is not None:
@@ -39205,7 +39231,8 @@ print("EXR write complete")
         another. While it runs, this same button is its Cancel."""
         if not self._ups_folder or not self._ups_frames:
             return
-        self._slow_model_notice()
+        if self._slow_notice_due("_ups_sel"):
+            self._slow_model_notice()
         if self._ups_previewing:
             self._ups_preview_cancel()
             return
@@ -39377,7 +39404,8 @@ print("EXR write complete")
             return
         if not self._ups_folder or not self._ups_frames:
             return
-        self._slow_model_notice()
+        if self._slow_notice_due("_ups_sel"):
+            self._slow_model_notice()
         if self._ups_previewing:
             # Both would be paying fal and writing the same cache at once.
             self.log(self.ups_log, "A preview is running — cancel it "
@@ -41031,7 +41059,8 @@ print("EXR write complete")
         another. While it runs, this same button is its Cancel."""
         if not self._det_folder or not self._det_frames:
             return
-        self._slow_model_notice()
+        if self._slow_notice_due("_det_sel"):
+            self._slow_model_notice()
         if self._det_previewing:
             self._det_preview_cancel()
             return
@@ -41199,7 +41228,8 @@ print("EXR write complete")
             return
         if not self._det_folder or not self._det_frames:
             return
-        self._slow_model_notice()
+        if self._slow_notice_due("_det_sel"):
+            self._slow_model_notice()
         if self._det_previewing:
             self.log(self.det_log, "A preview is running — cancel it "
                      "or let it finish, then Run.", "err")
