@@ -21975,7 +21975,7 @@ class TestPipeline(unittest.TestCase):
 
 
 class TestLensLayerOutput(unittest.TestCase):
-    """Lens Studio's "Effect as EXR layer" tick: the output EXR is the
+    """Lens Studio's "Add as EXR layer" tick: the output EXR is the
     source frame -- every channel, bytes untouched -- plus the render as
     lens.R/G/B in the source's colourspace; the Rec.709 MOV shows the
     layer; PNG out or a non-EXR source falls back to a plain render."""
@@ -22059,7 +22059,7 @@ class TestLensLayerOutput(unittest.TestCase):
         self.assertIn("layer=self.LENS_LAYER if _layer else None", w)
         ui = inspect.getsource(App._tab_organic)
         self.assertIn("organic_layer_var", ui)
-        self.assertIn("Effect as EXR layer", ui)
+        self.assertIn("Add as EXR layer", ui)
         self.assertIn("layer=None", inspect.getsource(App._adw_rec709_mov).split('"""')[0])
 
 

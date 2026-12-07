@@ -32593,8 +32593,7 @@ def cs_convert(a, src, dst):
         # beside it (a non-EXR source still falls back to a plain render).
         self.organic_layer_var = tk.BooleanVar(value=True)
         tk.Checkbutton(_lyrow,
-            text=f"Effect as EXR layer \u201c{self.LENS_LAYER}\u201d, "
-                 "source stays main",
+            text="Add as EXR layer",
             bg=BG, fg=W, variable=self.organic_layer_var,
             selectcolor="#2A2A14", activebackground=BG, activeforeground=W,
             font=FSM, highlightthickness=0, bd=0).pack(side="left")
@@ -32602,6 +32601,9 @@ def cs_convert(a, src, dst):
                         fg="#555555", cursor="hand2")
         _lyi.pack(side="left", padx=(6, 0))
         self._tooltip(
+            f"Add as EXR layer: the effect goes out as the\n"
+            f"layer \u201c{self.LENS_LAYER}\u201d and the source stays the\n"
+            "main image.\n\n"
             "Off: each output EXR is the rendered image\n"
             "(R, G, B) in the Output colour chosen above.\n\n"
             "On: each output EXR is a COPY of the source\n"
@@ -38565,8 +38567,10 @@ def cs_convert(a, src, dst):
         self.sam_exr_single_var = tk.BooleanVar(value=True)  # always True — single layer is default
         _exr_row2 = tk.Frame(c3, bg=S); _exr_row2.pack(fill="x", pady=(0,6))
         tk.Label(_exr_row2, text="", width=8, bg=S).pack(side="left")
-        self.sam_exr_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(_exr_row2, text="Multi-layer  (+ per-object channels)",
+        # ("Add as EXR layer": the name every node uses for data added
+        # beside the picture; on by default, as in the others.)
+        self.sam_exr_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(_exr_row2, text="Add as EXR layer",
             variable=self.sam_exr_var,
             bg=S, fg=W, selectcolor="#222222",
             activebackground=S, activeforeground=W,
@@ -38578,7 +38582,7 @@ def cs_convert(a, src, dst):
             "Single-layer EXR is always written:\n"
             "  R, G, B  — original colour\n"
             "  A        — additive sum of all masks\n\n"
-            "Multi-layer adds one named channel per object:\n"
+            "Add as EXR layer adds one named channel per object:\n"
             "  object_1, object_2, …\n\n"
             "Load in Nuke with Read → Shuffle to access\n"
             "each object mask independently."
