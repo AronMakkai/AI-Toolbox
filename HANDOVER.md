@@ -307,6 +307,7 @@ prefixes. Use this table before searching.
 - A = open node's cached result, B = target's (`result_path`: cache, or the Input's own folder), at the shared playhead frame (`ui._frame`, window offset honoured); read as the viewers do (`_ups_raw_float` → `_cs_to_lin709` → `_e2m_exposed_display`), small picture cache. Not rendered → says so.
 - Wipe: drag moves the line, right-click within 14 px of it turns it 45° (`near_line`, `wipe_side`). `compose()` is pure (tested).
 - Refreshed via `ui._compare_soon()` from `_select`, `_frame_picked`, `_cache_changed`.
+- SAM 3 nodes (`sam`, `samshot`): extra target `MASKED` ("Masked element over colour"), first in the dropdown and auto-chosen when a SAM node is opened: A = plate, B = `over_colour(pic, A channel, app.sam_removal_color)` (swatch colours, Checker, B&W = matte) from the node's own cached frames; follows the swatch. SAM's own Wipe button is hidden in the graph (`OWN_COMPARES`).
 - Note: Tk `Canvas.lift` is tag_raise — use `tk.Misc.lift(cv)`.
 
 ## Cancel fal render (7 Dec 2026, all branches)

@@ -2945,8 +2945,12 @@ class NodeGraphUI:
     RUN_BUTTONS = ("eb", "sm_run_btn", "organic_run_btn", "ff_fix_btn",
                    "sam_btn", "usc_run_btn", "ups_run_btn", "det_run_btn")
 
+    # SAM 3's own Wipe (and its direction menu): the viewport's Compare
+    # bar is the one compare in the graph, on both SAM 3 nodes.
+    OWN_COMPARES = ("sam_wipe_btn",)
+
     def _hide_run_buttons(self):
-        for name in self.RUN_BUTTONS:
+        for name in self.RUN_BUTTONS + self.OWN_COMPARES:
             b = getattr(self.app, name, None)
             if b is None:
                 continue

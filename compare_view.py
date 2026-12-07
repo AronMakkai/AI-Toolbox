@@ -27,6 +27,35 @@ import tkinter as tk
 
 MODES = ("Wipe", "Difference", "Dissolve")
 PREVIOUS = "Previous node"
+# SAM 3 nodes: the node's own cut-out -- the masked element over the
+# colour chosen in SAM 3's panel (its Colour swatch) -- against the
+# plate. Offered first on those nodes, and chosen when one is opened.
+MASKED = "Masked element over colour"
+SWATCHES = {"Green": (0, 200, 64), "Red": (204, 51, 51),
+            "Blue": (51, 102, 204), "Teal": (0, 170, 170),
+            "Purple": (153, 51, 204), "Yellow": (204, 170, 0)}
+
+
+def over_colour(pic, alpha, name):
+    """pic (uint8 H x W x 3) where alpha (0..1) is, the colour `name`
+    elsewhere. "Checker": a checkerboard; "B&W": the matte itself,
+    white on black."""
+    import numpy as np
+    a = np.clip(np.asarray(alpha, np.float32), 0, 1)[..., None]
+    h, w = pic.shape[:2]
+    if name == "B&W":
+        return np.repeat((a * 255).astype(np.uint8), 3, axis=2)
+    if name == "Checker" or name not in SWATCHES:
+        ys, xs = np.mgrid[0:h, 0:w]
+        sq = max(8, min(h, w) // 24)
+        bg = np.where((((ys // sq) + (xs // sq)) % 2 == 0)[..., None],
+                      np.float32(150), np.float32(90))
+        bg = np.repeat(bg, 3, axis=2)
+    else:
+        bg = np.zeros((h, w, 3), np.float32) + np.array(SWATCHES[name],
+                                                        np.float32)
+    return np.clip(pic.astype(np.float32) * a + bg * (1 - a),
+                   0, 255).astype(np.uint8)
 BAR_BG = "#0D0D0D"
 LINE = "#E6C229"
 
@@ -78,6 +107,13 @@ class CompareView:
         self.pics = {}            # (path, name) -> uint8 picture
         self._token = 0
         self._shown = None        # (a, b) of the last draw
+        self._was = None          # the node the last refresh was for
+        col = getattr(self.app, "sam_removal_color", None)
+        if col is not None:
+            try:                  # the swatch changed: the compare follows
+                col.trace_add("write", lambda *_: self.refresh())
+            except Exception:
+                pass
         for v in (self.on, self.target, self.mode):
             v.trace_add("write", lambda *_: self.refresh())
         self.amount.trace_add("write", lambda *_: self.draw())
@@ -220,6 +256,13 @@ class CompareView:
         n = node(ui.script, nid) if nid else None
         labels = [PREVIOUS] + ([l for l, _i in self.choices(nid)]
                                if n is not None else [])
+        sam = n is not None and n["type"] in ("sam", "samshot")
+        if sam:
+            labels.insert(0, MASKED)
+        came, self._was = nid != self._was, nid
+        if sam and came and self.target.get() != MASKED:
+            self.target.set(MASKED)         # a SAM 3 node opens on it
+            return                          # (the trace calls again)
         if self.target.get() not in labels:
             self.target.set(PREVIOUS)
             return                          # (the trace calls again)
@@ -247,6 +290,8 @@ class CompareView:
         if n is None or n["type"] == "input" and self.target.get() == PREVIOUS:
             return self._say(b, "Open a node to compare it with one before "
                                 "it.")
+        if self.target.get() == MASKED:
+            return self._masked(b, n, nid)
         tid = self.target_id(nid)
         if tid is None:
             return self._say(b, "Nothing comes before this node.")
@@ -275,6 +320,68 @@ class CompareView:
             self._shown = res
             self.draw()
         ui._bg(work, done)
+
+    def _masked(self, b, n, nid):
+        """A SAM 3 node: the plate (A) against its masked element over
+        the panel's colour (B), from the node's own rendered frames."""
+        ui = self.ui
+        pa = self.result_path(nid)
+        if not pa:
+            return self._say(b, f"{self._label(n)} not rendered at this "
+                                "frame \u2014 Render it first.")
+        frame = int(getattr(ui, "_frame", 0) or 0)
+        try:
+            colour = self.app.sam_removal_color.get()
+        except Exception:
+            colour = "Green"
+        b["note"].configure(text=f"A plate  \u00b7  B masked element over "
+                                 f"{colour}  \u00b7  frame {frame + 1}")
+        self._token += 1
+        token = self._token
+
+        def work():
+            pic = self.picture(pa, frame)
+            alpha = self.alpha(pa, frame)
+            if pic is None or alpha is None:
+                return pic, None
+            return pic, over_colour(pic, alpha, colour)
+
+        def done(res, err):
+            if token != self._token:
+                return
+            if err or not res or res[0] is None:
+                return self._say(b, f"Could not read frame {frame + 1}"
+                                    + (f": {err}" if err else "."))
+            if res[1] is None:
+                return self._say(b, "This result has no matte (no A "
+                                    "channel) to cut the element out with.")
+            self._shown = res
+            self.draw()
+        ui._bg(work, done)
+
+    def alpha(self, folder, frame):
+        """The A channel of that frame (float H x W), or None."""
+        import numpy as np
+        import Imath
+        import OpenEXR
+        from node_graph import frame_files, window_of_path
+        names = frame_files(folder)
+        win = window_of_path(folder)
+        j = frame - (win[0] if win else 0)
+        if not names or not 0 <= j < len(names):
+            return None
+        try:
+            f = OpenEXR.InputFile(os.path.join(folder, names[j]))
+            h = f.header()
+            if "A" not in h["channels"]:
+                return None
+            dw = h["dataWindow"]
+            w, hh = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+            return np.frombuffer(
+                f.channel("A", Imath.PixelType(Imath.PixelType.FLOAT)),
+                np.float32).reshape(hh, w)
+        except Exception:
+            return None
 
     def _say(self, b, text):
         b["note"].configure(text=text)

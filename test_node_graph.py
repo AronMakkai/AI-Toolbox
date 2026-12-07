@@ -1709,6 +1709,22 @@ class TestCompare(unittest.TestCase):
                          125)
         self.assertEqual(int(cv.compose(a, a, "Difference")[0, 0, 0]), 0)
 
+    def test_sam3_compares_its_masked_element_over_the_colour(self):
+        import numpy as np
+        import compare_view as cv
+        pic = np.full((4, 4, 3), 200, np.uint8)
+        alpha = np.zeros((4, 4), np.float32)
+        alpha[:, :2] = 1.0
+        out = cv.over_colour(pic, alpha, "Green")
+        self.assertEqual(tuple(out[0, 0]), (200, 200, 200))    # the element
+        self.assertEqual(tuple(out[0, 3]), cv.SWATCHES["Green"])
+        bw = cv.over_colour(pic, alpha, "B&W")
+        self.assertEqual((int(bw[0, 0, 0]), int(bw[0, 3, 0])), (255, 0))
+        ch = cv.over_colour(pic, alpha, "Checker")
+        self.assertIn(int(ch[0, 3, 0]), (150, 90))
+        src = open(cv.__file__, encoding="utf-8").read()
+        self.assertIn('labels.insert(0, MASKED)', src)
+
     def test_a_right_click_counts_only_on_the_line(self):
         import compare_view as cv
         self.assertTrue(cv.near_line(105, 300, 100, 50, 0))
