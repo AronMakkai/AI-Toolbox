@@ -38666,6 +38666,7 @@ def cs_convert(a, src, dst):
         # ── AI-Removal + Out .MOV on same row ────────────────────────────
         _bottom_row = tk.Frame(c3, bg=S)
         _bottom_row.pack(fill="x", pady=(0, 2))
+        self._sam_removal_row = _bottom_row   # (the node graph hides it)
 
         tk.Checkbutton(_bottom_row, text="AI-Removal",
             variable=self.sam_removal_var,
