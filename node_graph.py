@@ -6100,6 +6100,21 @@ class NodeGraphUI:
             # A preview's result goes to the viewport's Compare (the
             # plate against the masked element over the colour), not
             # to the module's own wipe drawing.
+            # Only a preview asked for HERE counts: the module keeps the
+            # last preview it ever made (on disk, from any session) and
+            # redraws its old wipe from it at any nudge of a slider.
+            real_preview = app._sam_preview
+
+            def preview(*a, **k):
+                self._sam_prev_for = (self.sel, int(self._frame))
+                return real_preview(*a, **k)
+            app._sam_preview = preview
+            try:
+                app.sam_preview_btn.configure(command=preview)
+            except Exception:
+                pass
+            app._wipe_draw = lambda *a, **k: None    # (the old wipe, on resize)
+
             def to_compare(*_a, **_k):
                 import numpy as np
                 o = getattr(app, "_wipe_orig_base", None)
@@ -6107,6 +6122,9 @@ class NodeGraphUI:
                 cmp_ = self.__dict__.get("compare")
                 if o is None or m is None or cmp_ is None:
                     return
+                if self.__dict__.get("_sam_prev_for") != (
+                        self.sel, int(self._frame)):
+                    return                  # a stale preview: not shown
                 a = np.asarray(o.convert("RGB"))
                 b = np.asarray(m.convert("RGB").resize(o.size))
                 cmp_.set_preview(self.sel, int(self._frame), a, b)
@@ -6114,6 +6132,9 @@ class NodeGraphUI:
         try:
             if getattr(app, "sam_mode", None) == "wipe":
                 app._sam_set_mode("include")
+            # nothing left of an old wipe: the plate, as it is
+            app._wipe_orig_raw = app._wipe_mask_raw = None
+            app._sam_redraw()
         except Exception:
             pass
 
