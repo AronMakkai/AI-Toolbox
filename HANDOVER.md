@@ -302,6 +302,13 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Retime node + shutter graphic (7 Dec 2026, nodes_optimised)
+- `retime_node.py`, type `retime` (ESTIMATORS, folder `Retime_vNN`): ADW-Blur's speed-up rebuilt on AdjustMotionBlur's engine. `motionblur_node.run_times(app, src, out_dir, names, times, outs, chans_from, ...)` is now the shared engine: output j = Σ w·clip(t) over `times[j]`, written as `outs[j]` with other channels from source frame `chans_from[j]`. Worker job takes `times` (per-output [(t, w)]) instead of `plan`; `moment_at(t, count, steps)`.
+- Retime: output j at source time j×Speed; shutter measured in OUTPUT frames (spans Speed×Shutter/360 source frames); samples grow with the span (cap `MAX_SAMPLES` 33). `out_count(n, speed)`; frames renamed in the source's pattern from its first number (`numbered`); `_adw_retime.json`. `run_window` → whole clip for a Retime upstream. Speeds 0.25× … 8× (2.5× = 60→24 fps). Heads/tails retimed too; EXR Merge with an un-retimed branch will refuse (frame counts differ).
+- Shutter now any angle 0–720 (`options` rounds), combo lists presets + the custom value.
+- `shutter_graphic.py`: `ShutterGraphic` (Tk canvas pair, PIL-drawn): rotary disk (drag / scroll sets the angle, snaps 15°, Shift 5°, commits on release) + a ball rendered with the node's real sample plan (Samples, Weighting, Retime speed + source-frame ticks). Used in `_motionblur_panel` (shared by both nodes).
+- Tests: TestRetime, TestShutterGraphic.
+
 ## AdjustMotionBlur node (7 Dec 2026, nodes_optimised)
 ADW-Blur (main's `_tab_rife`, ~6k lines, not on the studio branches) rebuilt as an engine-native node: `motionblur_node.py`, type `motionblur`, in `ESTIMATORS` (folder `MotionBlur_vNN`), panel `_motionblur_panel`.
 - What was optimised: ONE worker under RIFE's venv Python (`~/RifeApp/venv/bin/python3 motionblur_node.py --worker job.json`) loads the model once and walks the clip (ADW-Blur spawned a process per pair per doubling); float EXR in/out, no 8-bit PNG cache; frames encoded for RIFE with a reversible curve `encode`/`decode` ((x/(1+x))^(1/2.2)), in-betweens decoded and averaged in LINEAR; exact timesteps on RIFE ≥ 3.9 (`model.inference(a, b, t, scale)`), halving to 1/8 on older; shared moments made once (`made` cache); OOM → flow-scale ladder 1 → 0.5 → 0.25.

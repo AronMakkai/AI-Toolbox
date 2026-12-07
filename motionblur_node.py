@@ -56,8 +56,12 @@ LEGACY_STEPS = 8           # an older RIFE only halves: times snap to 1/8
 def options(n):
     d = dict(DEFAULTS)
     d.update(((n or {}).get("settings") or {}).get("motionblur") or {})
-    for k, table in (("shutter", SHUTTERS), ("samples", SAMPLES),
-                     ("weight", WEIGHTS), ("scale", SCALES)):
+    try:                      # any angle (the disk sets it by the degree)
+        d["shutter"] = str(int(round(min(720.0, max(0.0, float(d["shutter"]))))))
+    except (TypeError, ValueError):
+        d["shutter"] = DEFAULTS["shutter"]
+    for k, table in (("samples", SAMPLES), ("weight", WEIGHTS),
+                     ("scale", SCALES)):
         if str(d[k]) not in dict(table):
             d[k] = DEFAULTS[k]
         d[k] = str(d[k])
@@ -102,7 +106,12 @@ def moment(i, offset, count, steps=64):
     """Where frame i's sample at `offset` lies: (k, f) -- between
     frames k and k+1, f of the way (f snapped to 1/steps; 0 = frame k
     itself). Past either end of the clip it is the end frame."""
-    t = min(max(i + offset, 0.0), count - 1.0)
+    return moment_at(i + offset, count, steps)
+
+
+def moment_at(t, count, steps=64):
+    """moment() for a time t in source frames."""
+    t = min(max(float(t), 0.0), count - 1.0)
     k = int(t)
     f = round((t - k) * steps) / steps
     if f >= 1.0:
@@ -140,9 +149,9 @@ def _worker(job_path):
         sys.stdout.flush()
     frames, out_dir = job["frames"], job["out"]
     count = len(frames)
-    plan = [tuple(p) for p in job["plan"]]
+    # what each output frame is made of: [[(source time, weight)...]...]
+    times = [[tuple(p) for p in ts] for ts in job["times"]]
     stub = bool(job.get("stub"))
-    span = max(abs(o) for o, _w in plan)
 
     if job.get("npy"):
         def load(p):
@@ -167,7 +176,7 @@ def _worker(job_path):
     def read(k):
         if k not in held:
             held[k] = load(frames[k])
-            for old in [j for j in held if abs(j - k) > 3]:
+            for old in [j for j in held if j > k + 3]:
                 del held[old]
         return held[k]
 
@@ -289,19 +298,23 @@ def _worker(job_path):
             made[key] = between(k, f).astype(np.float16)
         return made[key].astype(np.float32)
     os.makedirs(out_dir, exist_ok=True)
-    for i in range(count):
+    total = len(times)
+    for i, ts in enumerate(times):
         acc = None
-        for o, wgt in plan:
-            k, f = moment(i, o, count, steps)
+        for t, wgt in ts:
+            k, f = moment_at(t, count, steps)
             x = sample(k, f) * wgt
             acc = x if acc is None else acc + x
         p = os.path.join(out_dir, f"{i:06d}.npy")
         np.save(p, acc.astype(np.float16 if job.get("half") else np.float32))
-        for key in [key for key in made if key[0] < i - span - 1]:
+        lo = min(t for t, _w in ts)
+        for key in [key for key in made if key[0] < lo - 1]:
             del made[key]
+        for k in [k for k in held if k < lo - 1]:
+            del held[k]
         say("F", f"{i} {p}")
-        say("P", f"{i + 1} {count}")
-    say("L", "  blurred")
+        say("P", f"{i + 1} {total}")
+    say("L", "  done")
 
 
 # ── the node's side ─────────────────────────────────────────────────
@@ -324,7 +337,6 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         root=None, weights=True, progress=None, cancel=None):
     """`src`'s frames, blurred, into `out_dir`. `weights` False: a
     stand-in for RIFE (a cross-fade) under this Python -- the tests'."""
-    import numpy as np
     opts = dict(DEFAULTS, **(opts or {}))
     if frame_files is None:
         from node_graph import frame_files
@@ -335,9 +347,6 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         raise RuntimeError("the frames are not EXR — put a MOV → "
                            "EXR node before it")
 
-    def tell(f, text):
-        if progress:
-            progress(f, text)
     os.makedirs(out_dir, exist_ok=True)
     plan = sample_plan(opts["shutter"], opts["samples"], opts["weight"])
     if len(plan) == 1 or len(names) < 2:
@@ -345,6 +354,27 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         for f in names:
             shutil.copy2(os.path.join(src, f), os.path.join(out_dir, f))
         return _finish(src, out_dir, opts, len(names), log)
+    log(f"  shutter {opts['shutter']}°, {len(plan)} samples per frame, "
+        f"{len(names)} frame(s)")
+    times = [[(i + o, w) for o, w in plan] for i in range(len(names))]
+    return run_times(app, src, out_dir, names, times, names,
+                     list(range(len(names))), opts, log, progress, cancel,
+                     root, weights, "AdjustMotionBlur")
+
+
+def run_times(app, src, out_dir, names, times, outs, chans_from, opts,
+              log=print, progress=None, cancel=None, root=None,
+              weights=True, label="AdjustMotionBlur"):
+    """The engine both nodes share. Output frame j is the weighted sum
+    of the clip at the source times times[j] ([(t, w)], t in source
+    frames, RIFE making whatever lies between), written as outs[j]
+    with every other channel taken from source frame chans_from[j]."""
+    import numpy as np
+
+    def tell(f, text):
+        if progress:
+            progress(f, text)
+    os.makedirs(out_dir, exist_ok=True)
     if weights:
         ensure(log, root)
     first = np.asarray(app._ups_raw_float(os.path.join(src, names[0])))
@@ -353,10 +383,8 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         else float(opts["scale"])
     work = os.path.join(out_dir, ".work")
     os.makedirs(work, exist_ok=True)
-    log(f"  shutter {opts['shutter']}°, {len(plan)} samples per frame, "
-        f"{len(names)} frame(s)")
     job = {"frames": [os.path.join(src, f) for f in names], "out": work,
-           "plan": plan, "scale": scale, "tta": opts["tta"],
+           "times": times, "scale": scale, "tta": opts["tta"],
            "rife": root or RIFE_DIR, "stub": not weights, "half": True}
     py = RIFE_PY if weights else sys.executable
 
@@ -381,13 +409,12 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
                 why = rest
             elif kind == "P":
                 i, n = rest.split()
-                tell(int(i) / max(1, int(n)),
-                     f"AdjustMotionBlur: frame {i}/{n}")
+                tell(int(i) / max(1, int(n)), f"{label}: frame {i}/{n}")
             elif kind == "F":
                 i, path = rest.split(" ", 1)
                 rgb = np.load(path).astype(np.float32)
-                _write(os.path.join(src, names[int(i)]),
-                       os.path.join(out_dir, names[int(i)]), rgb)
+                _write(os.path.join(src, names[chans_from[int(i)]]),
+                       os.path.join(out_dir, outs[int(i)]), rgb)
                 os.remove(path)
             if cancel and cancel():
                 p.kill()
@@ -401,7 +428,7 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
             except Exception:
                 pass
         if why == "stopped":
-            raise RuntimeError("AdjustMotionBlur stopped by you")
+            raise RuntimeError(f"{label} stopped by you")
         if why == "noexr":
             return False
         if p.returncode != 0:
@@ -426,7 +453,7 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
                 raise RuntimeError("RIFE could not read the frames")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return _finish(src, out_dir, opts, len(names), log)
+    return _finish(src, out_dir, opts, len(outs), log)
 
 
 def _finish(src, out_dir, opts, n, log):

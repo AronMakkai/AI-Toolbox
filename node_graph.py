@@ -64,6 +64,7 @@ NODE_TYPES = (
     ("depth",     "Z Depth",            None),
     ("normals",   "Normals",            None),
     ("motionblur", "AdjustMotionBlur",  None),
+    ("retime",    "Retime",             None),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -1465,6 +1466,9 @@ def run_window(script, nid, frame, count, shot_mode=True, pad=FRAME_PAD,
         if n["type"] in SAM_TYPES or whole(n):
             return None, (f"{_LABEL[n['type']]} works on the whole clip "
                           "(its marks are placed on the clip's own frames)")
+        if n["type"] == "retime":
+            return None, ("Retime changes the clip's length, so it is "
+                          "given the whole clip")
         if whole_shot_model(n):
             return None, (f"{whole_shot_model(n)} in {_LABEL[n['type']]} "
                           "is given the whole shot, heads and tails too")
@@ -2129,7 +2133,8 @@ def _start_merge(app, st, n, cur):
 # Depth Anything Small Apache-2.0, MoGe-2 MIT (code and weights).
 ESTIMATORS = {"depth": ("depth_node", "Z_Depth"),
               "normals": ("normals_node", "NORMALS"),
-              "motionblur": ("motionblur_node", "MotionBlur")}
+              "motionblur": ("motionblur_node", "MotionBlur"),
+              "retime": ("retime_node", "Retime")}
 
 
 def estimator(t):
@@ -2617,7 +2622,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "merge": ("EXR", "Merge"),
              "depth": ("Z Depth", "VDA Small"),
              "normals": ("Normals", "MoGe-2 S"),
-             "motionblur": ("Adjust", "MotionBlur")}
+             "motionblur": ("Adjust", "MotionBlur"),
+             "retime": ("Retime", "RIFE")}
 
 
 def block_type(t):
@@ -3930,7 +3936,7 @@ class NodeGraphUI:
             self._depth_panel(n, head, line, buttons, choose, entry, tick)
         elif t == "normals":
             self._normals_panel(n, head, line, buttons, choose, tick)
-        elif t == "motionblur":
+        elif t in ("motionblur", "retime"):
             self._motionblur_panel(n, head)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
@@ -4154,28 +4160,70 @@ class NodeGraphUI:
                 pass
 
     def _motionblur_panel(self, n, head):
-        """AdjustMotionBlur's settings."""
+        """AdjustMotionBlur's settings -- and Retime's, which are the
+        same plus the speed."""
         import motionblur_node as mb
-        app, nid = self.app, n["id"]
-        opts = mb.options(n)
-        head("AdjustMotionBlur", "Adds motion blur: RIFE makes the moments "
-             "between the frames, and each frame becomes the average of "
-             "what its shutter saw.")
+        import retime_node as rt
+        from shutter_graphic import ShutterGraphic
+        app, nid, t = self.app, n["id"], n["type"]
+        retime = t == "retime"
+        mod = rt if retime else mb
+        key = "retime" if retime else "motionblur"
+        opts = mod.options(n)
+        if retime:
+            head("Retime", "Changes the clip's speed — speeds up a "
+                 "generation that came out in slow motion. RIFE makes the "
+                 "moments between frames; the shutter blurs them as a "
+                 "camera at that speed would.")
+        else:
+            head("AdjustMotionBlur", "Adds motion blur: RIFE makes the "
+                 "moments between the frames, and each frame becomes the "
+                 "average of what its shutter saw.")
         self._p_missing(n)
 
-        def put(key, value):
-            st = dict(((n.get("settings") or {}).get("motionblur") or {}))
-            if key in st and st[key] == value:
+        def put(k, value):
+            st = dict(((n.get("settings") or {}).get(key) or {}))
+            if k in st and st[k] == value:
                 return
-            st[key] = value
-            self.set_node(nid, settings={"motionblur": st})
+            st[k] = value
+            self.set_node(nid, settings={key: st})
+        if retime:
+            c = app._card(self.block_body, "Speed")
+            speeds = list(rt.SPEEDS)
+            if opts["speed"] not in dict(speeds):
+                speeds.append((opts["speed"], f"{opts['speed']}×"))
+            self._p_combo(c, "Speed", speeds, opts["speed"],
+                          lambda v: put("speed", v),
+                          tip="2× plays twice as fast: 120 frames become "
+                              "60.\nA generation made at 60 fps meant for "
+                              "24:\n2.5×. Below 1 slows the clip down "
+                              "(RIFE\nmakes the frames in between).\n\n"
+                              "The clip's length changes; frames are\n"
+                              "numbered on from its first frame number.")
+            fr = self.frame_count()
+            if fr:
+                tk.Label(c, text=f"{fr} frames in → "
+                                 f"{rt.out_count(fr, float(opts['speed']))} "
+                                 "frames out", font=self.at.FSM,
+                         bg=self.at.S, fg=self.at.G,
+                         anchor="w").pack(anchor="w", pady=(2, 0))
         c = app._card(self.block_body, "Shutter")
-        self._p_combo(c, "Shutter", mb.SHUTTERS, opts["shutter"],
+        g = ShutterGraphic(
+            c, lambda: (opts["shutter"], opts["samples"], opts["weight"],
+                        float(opts["speed"]) if retime else 1.0),
+            lambda a: put("shutter", str(int(a))), bg=self.at.S)
+        g.pack(anchor="w", pady=(2, 6))
+        self._shutter_graphic = g
+        shutters = list(mb.SHUTTERS)
+        if opts["shutter"] not in dict(shutters):
+            shutters.append((opts["shutter"], f"{opts['shutter']}°"))
+            shutters.sort(key=lambda kv: float(kv[0]))
+        self._p_combo(c, "Shutter", shutters, opts["shutter"],
                       lambda v: put("shutter", v),
                       tip="How long the shutter is open, centred on the\n"
-                          "frame. 180\u00b0 is half a frame \u2014 the film\n"
-                          "look. 360\u00b0 is a whole frame; more than that\n"
-                          "smears across neighbouring frames.\n\n"
+                          "frame. Turn the disk, or pick here. 180° is\n"
+                          "half a frame — the film look. 360° is a\n"
+                          "whole frame; more smears across frames.\n\n"
                           "It adds to the blur already in the picture;\n"
                           "blur that is there cannot be taken away.")
         self._p_combo(c, "Weighting", mb.WEIGHTS, opts["weight"],
@@ -4183,17 +4231,21 @@ class NodeGraphUI:
                       tip="Even: every moment counts the same, as with\n"
                           "a real shutter.\n"
                           "Soft: the middle of the exposure counts most\n"
-                          "\u2014 a gentler trail.")
+                          "— a gentler trail.")
         c = app._card(self.block_body, "Quality")
         self._p_combo(c, "Samples", mb.SAMPLES, opts["samples"],
                       lambda v: put("samples", v),
-                      tip="How many moments are averaged for a frame.\n"
-                          "Too few shows as steps in a fast move; each\n"
-                          "extra one is another frame for RIFE to make.")
+                      tip="How many moments are averaged for a frame\n"
+                          "(the balls in the picture above). Too few\n"
+                          "shows as steps in a fast move; each extra\n"
+                          "one is another frame for RIFE to make."
+                          + ("\nRetime adds more on its own when the\n"
+                             "shutter spans several source frames."
+                             if retime else ""))
         self._p_combo(c, "Flow scale", mb.SCALES, opts["scale"],
                       lambda v: put("scale", v),
                       tip="The size RIFE works out the motion at.\n"
-                          "Auto: full up to 2K, half above \u2014 RIFE's\n"
+                          "Auto: full up to 2K, half above — RIFE's\n"
                           "own advice for 4K. The picture itself is\n"
                           "always full size. Out of memory steps it\n"
                           "down by itself, and the log says so.")
@@ -5187,6 +5239,8 @@ class NodeGraphUI:
                                  "the left.",
                       "motionblur": "AdjustMotionBlur \u2014 the shutter is "
                                     "on the left.",
+                      "retime": "Retime \u2014 the speed and the shutter are "
+                                "on the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
                       "input": "Input \u2014 what the script reads is on the "

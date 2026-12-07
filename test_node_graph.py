@@ -1574,6 +1574,84 @@ class TestAdjustMotionBlur(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(out, ".work")))
 
 
+class TestRetime(unittest.TestCase):
+    """Retime: speed a clip up (or down) on AdjustMotionBlur's engine."""
+
+    def test_it_is_a_node_that_takes_the_whole_clip(self):
+        import retime_node as rt
+        self.assertIn("retime", ng.ADDABLE)
+        self.assertIs(ng.estimator("retime"), rt)
+        s, (a, b) = chain("retime", "organic")
+        self.assertIsNone(ng.run_window(s, b, 50, 100)[0])
+        self.assertEqual(rt.options(ng.node(s, a))["speed"], "2")
+
+    def test_the_plan(self):
+        import retime_node as rt
+        self.assertEqual(rt.out_count(120, 2), 60)
+        self.assertEqual(rt.out_count(121, 2), 61)
+        self.assertEqual(rt.out_count(100, 2.5), 40)
+        self.assertEqual(rt.out_count(10, 0.5), 19)
+        o = dict(rt.DEFAULTS, speed="2", shutter="180", samples="5")
+        p = rt.plan(10, o)
+        self.assertEqual(len(p), 5)
+        # frame j sits on source frame 2j; 180 deg at 2x spans one
+        # source frame, centred
+        self.assertAlmostEqual(min(t for t, _w in p[2]), 3.5)
+        self.assertAlmostEqual(max(t for t, _w in p[2]), 4.5)
+        self.assertAlmostEqual(sum(w for _t, w in p[2]), 1.0)
+        big = rt.plan(40, dict(o, speed="8"))     # long smear: more samples
+        self.assertGreater(len(big[0]), 5)
+        self.assertEqual(rt.numbered(["sh010.1001.exr", "sh010.1002.exr"], 3),
+                         ["sh010.1001.exr", "sh010.1002.exr",
+                          "sh010.1003.exr"])
+
+    def test_a_run_makes_the_shorter_clip(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        import retime_node as rt
+
+        class App:
+            def _ups_raw_float(self, p):
+                return dn.exr_rgb(*dn.read_exr(p))
+        with tempfile.TemporaryDirectory() as src, \
+                tempfile.TemporaryDirectory() as out:
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            for i in range(8):
+                a = np.full((8, 8, 3), float(i), np.float32)
+                hdr = OpenEXR.Header(8, 8)
+                hdr["channels"] = {c: half for c in "RGB"}
+                f = OpenEXR.OutputFile(
+                    os.path.join(src, f"p.{1001 + i}.exr"), hdr)
+                f.writePixels({c: a[:, :, 0].astype(np.float16).tobytes()
+                               for c in "RGB"})
+                f.close()
+            rt.run(App(), src, out, {"speed": "2", "shutter": "0"},
+                   log=lambda m: None, frame_files=lambda d: sorted(
+                       f for f in os.listdir(d) if f.endswith(".exr")),
+                   weights=False)
+            got = sorted(f for f in os.listdir(out) if f.endswith(".exr"))
+            self.assertEqual(got, [f"p.{n}.exr" for n in range(1001, 1005)])
+            v = dn.exr_rgb(*dn.read_exr(os.path.join(out, "p.1003.exr")))
+            self.assertAlmostEqual(float(v.mean()), 4.0, places=2)  # source 4
+
+
+class TestShutterGraphic(unittest.TestCase):
+    def test_the_disk_and_the_ball(self):
+        import shutter_graphic as sg
+        self.assertEqual(sg.angle_at(56, 0, 56, 56), 0.0)
+        self.assertEqual(sg.angle_at(112, 56, 56, 56), 90.0)
+        self.assertEqual(sg.snap(97), 90)
+        self.assertEqual(sg.snap(2), 360)        # all the way round
+        self.assertEqual(sg.draw_disk(180).size, (sg.DISK, sg.DISK))
+        self.assertEqual(sg.draw_ball(180, 5, "box", 2).size,
+                         (sg.BALL_W, sg.BALL_H))
+
+
 class TestPatienceNotice(unittest.TestCase):
     """Blip Blop from the graph: only when a node that will run has a
     fal.ai video model switched on."""
