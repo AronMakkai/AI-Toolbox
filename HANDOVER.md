@@ -557,3 +557,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - `carry_plan(came_in, out)` / `carry_channels(plan)` in `node_graph.py`: when a node lands (`_landed`), channels in the incoming frames that its result lacks are written back into the result (resized if the node changed the size), in a thread, logged as "kept from the stream: …". Not for Output, EXR Merge or the estimators (already additive). Frames must pair up one to one, EXR both sides.
 - SAM 3 nodes take only `SAM_EXR` as their result (never the `SAM` cut-out PNGs).
 - On main (`_sam_write_multichannel_exr`): the plate's RGB is read with OpenEXR, ffmpeg only as fallback (ffmpeg cannot read DWAA/DWAB → black RGB before); mattes at another size are resized to the picture instead of the picture being blacked out.
+
+## 2026-12-07 — SAM 3: no "Add as EXR layer"
+
+- The tick is gone (main, `ai_toolbox.py`); `sam_exr_var` stays as an unused variable for saved scripts.
+- `_sam_write_multichannel_exr`: A = Object 1's matte (no longer the max of all); each further object is a channel named for the object (lower case, letters/digits/_ only, made unique).
