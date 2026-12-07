@@ -3181,8 +3181,17 @@ class NodeGraphUI:
             setattr(app, name, held)
         # one Activity Log, above the timeline, for every node
         bar = app._tl_bar
+        # A grip along the top of the log: drag it up for more lines,
+        # down for fewer -- the same handle the settings column has,
+        # turned on its side.
+        grip = tk.Frame(bar, bg="#2A2A2A", height=7, cursor="sb_v_double_arrow")
+        grip.pack(fill="x", padx=12, pady=(4, 0))
+        grip.pack_propagate(False)
+        dots = tk.Label(grip, text="\u00b7\u00b7\u00b7", font=("Helvetica Neue", 7),
+                        bg="#2A2A2A", fg="#666666", cursor="sb_v_double_arrow")
+        dots.place(relx=0.5, rely=0.5, anchor="center")
         box = tk.Frame(bar, bg=at.BG)
-        box.pack(fill="x", padx=12, pady=(4, 0))
+        box.pack(fill="x", padx=12, pady=(0, 0))
         tk.Label(box, text="Activity Log", font=at.FSM, bg=at.BG,
                  fg=at.G, anchor="w").pack(fill="x")
         holder = tk.Frame(box, bg=at.S2, highlightthickness=1,
@@ -3204,6 +3213,29 @@ class NodeGraphUI:
             line = 15
         holder.configure(height=self.SHARED_LOG_LINES * line + 12)
         holder.pack_propagate(False)
+        self._log_holder, self._log_line = holder, line
+        drag = {}
+
+        def press(e):
+            drag.update(y=e.y_root, h=holder.winfo_height())
+
+        def move(e):
+            if "y" not in drag:
+                return
+            h = drag["h"] + (drag["y"] - e.y_root)         # up = more
+            lo = 2 * line + 12
+            hi = max(lo, app.winfo_height() // 2)
+            holder.configure(height=int(min(hi, max(lo, h))))
+
+        def hover(on):
+            c = ("#383838", "#AAAAAA") if on else ("#2A2A2A", "#666666")
+            grip.configure(bg=c[0])
+            dots.configure(bg=c[0], fg=c[1])
+        for w in (grip, dots):
+            w.bind("<Button-1>", press)
+            w.bind("<B1-Motion>", move)
+            w.bind("<Enter>", lambda e: hover(True))
+            w.bind("<Leave>", lambda e: hover(False))
         for tag, col in (("ok", getattr(at, "GR", "#66CC66")),
                          ("err", getattr(at, "RB", "#E0584F")),
                          ("hi", at.W), ("dim", "#5A5A5A"),
