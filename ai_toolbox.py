@@ -50008,23 +50008,28 @@ print("EXR write complete")
         # RGB -- so the choice between them can be made in comp, on
         # the whole shot, instead of up front on one frame.
         _mmrow = tk.Frame(c_of, bg=S); _mmrow.pack(fill="x", pady=(4, 0))
-        self.usc_multi_var = tk.BooleanVar(value=False)
+        # "Add as EXR layer", the name every node uses, on by default:
+        # one layer for each model ticked.
+        self.usc_multi_var = tk.BooleanVar(value=True)
         self.usc_multi_chk = tk.Checkbutton(
-            _mmrow, text="Multi model output", variable=self.usc_multi_var,
-            bg=S, fg=W, selectcolor="#222222", activebackground=S,
-            activeforeground=W, disabledforeground="#3A3A3A",
-            font=FSM, bd=0, command=self._usc_multi_changed)
+            _mmrow, text="Add as EXR layer", variable=self.usc_multi_var,
+            bg=S, fg=LAYER_FG, selectcolor="#2A2A14", activebackground=S,
+            activeforeground=LAYER_FG, disabledforeground="#3A3A3A",
+            font=LAYER_FONT, bd=0, command=self._usc_multi_changed)
         self.usc_multi_chk.pack(side="left")
         _mm_i = tk.Label(_mmrow, text="\u24d8", font=FSM, bg=S,
                          fg="#555555", cursor="hand2")
         _mm_i.pack(side="left", padx=(4, 0))
         self._tooltip_dynamic(_mm_i, lambda: (
-            "Writes every ticked model into the same EXR, each in\n"
-            "its own layer:\n\n"
+            "Add as EXR layer: every ticked model goes into the\n"
+            "same EXR, each in a layer of its own \u2014 tick several\n"
+            "models and several layers are added:\n\n"
             "  tonemap.R/G/B\n  topaz.R/G/B\n  wan_inpaint.R/G/B\n\n"
             "The main RGB holds the model you are viewing, so the\n"
             "file reads normally anywhere; switch layers in Nuke or\n"
             "Resolve to compare the rest on the whole shot.\n\n"
+            "Off: only the model you are viewing is written, as the\n"
+            "picture.\n\n"
             "EXR only. Each paid model ticked is generated for the\n"
             "whole range, so this costs what running each would."))
         self.usc_multi_lbl = tk.Label(c_of, text="", font=FSM, bg=S,
@@ -54399,10 +54404,10 @@ print("EXR write complete")
         _mmrow = tk.Frame(c_of, bg=S); _mmrow.pack(fill="x", pady=(4, 0))
         self.ups_multi_var = tk.BooleanVar(value=False)
         self.ups_multi_chk = tk.Checkbutton(
-            _mmrow, text="Multi model output", variable=self.ups_multi_var,
-            bg=S, fg=W, selectcolor="#222222", activebackground=S,
-            activeforeground=W, disabledforeground="#3A3A3A",
-            font=FSM, bd=0, command=self._ups_multi_changed)
+            _mmrow, text="Add as EXR layer", variable=self.ups_multi_var,
+            bg=S, fg=LAYER_FG, selectcolor="#2A2A14", activebackground=S,
+            activeforeground=LAYER_FG, disabledforeground="#3A3A3A",
+            font=LAYER_FONT, bd=0, command=self._ups_multi_changed)
         self.ups_multi_chk.pack(side="left")
         _mm_i = tk.Label(_mmrow, text="ⓘ", font=FSM, bg=S, fg="#555555",
                          cursor="hand2")
@@ -57574,10 +57579,10 @@ print("EXR write complete")
         _mmrow = tk.Frame(c_of, bg=S); _mmrow.pack(fill="x", pady=(4, 0))
         self.det_multi_var = tk.BooleanVar(value=False)
         self.det_multi_chk = tk.Checkbutton(
-            _mmrow, text="Multi model output", variable=self.det_multi_var,
-            bg=S, fg=W, selectcolor="#222222", activebackground=S,
-            activeforeground=W, disabledforeground="#3A3A3A",
-            font=FSM, bd=0, command=self._det_multi_changed)
+            _mmrow, text="Add as EXR layer", variable=self.det_multi_var,
+            bg=S, fg=LAYER_FG, selectcolor="#2A2A14", activebackground=S,
+            activeforeground=LAYER_FG, disabledforeground="#3A3A3A",
+            font=LAYER_FONT, bd=0, command=self._det_multi_changed)
         self.det_multi_chk.pack(side="left")
         _mm_i = tk.Label(_mmrow, text="ⓘ", font=FSM, bg=S, fg="#555555",
                          cursor="hand2")
