@@ -1689,5 +1689,48 @@ class TestFalCancelInTheGraph(unittest.TestCase):
         self.assertEqual(ui._shots_queue, [])
         self.assertIn("2 shot(s)", said[0])
 
+
+class TestCompare(unittest.TestCase):
+    """Compare in the viewport: wipe / difference / dissolve against
+    the previous node or any node upstream."""
+
+    def test_the_three_modes(self):
+        import numpy as np
+        import compare_view as cv
+        a = np.full((4, 8, 3), 200, np.uint8)
+        b = np.full((4, 8, 3), 100, np.uint8)
+        w = cv.compose(a, b, "Wipe", 0.5, 0.5, 0.0)
+        self.assertEqual((int(w[0, 0, 0]), int(w[0, 7, 0])), (200, 100))
+        up = cv.compose(a, b, "Wipe", 0.5, 0.5, 90.0)      # turned: top / bottom
+        self.assertEqual((int(up[0, 3, 0]), int(up[3, 3, 0])), (200, 100))
+        self.assertEqual(int(cv.compose(a, b, "Difference", gain=2)[0, 0, 0]),
+                         200)
+        self.assertEqual(int(cv.compose(a, b, "Dissolve", mix=0.25)[0, 0, 0]),
+                         125)
+        self.assertEqual(int(cv.compose(a, a, "Difference")[0, 0, 0]), 0)
+
+    def test_a_right_click_counts_only_on_the_line(self):
+        import compare_view as cv
+        self.assertTrue(cv.near_line(105, 300, 100, 50, 0))
+        self.assertFalse(cv.near_line(160, 300, 100, 50, 0))
+        self.assertTrue(cv.near_line(50, 100, 100, 50, 45))     # along it
+
+    def test_the_target_is_the_previous_node_or_any_upstream(self):
+        import compare_view as cv
+        s, (a, b, c) = chain("organic", "depth", "organic")
+
+        class Var:
+            def __init__(self, v): self.v = v
+            def get(self): return self.v
+        view = cv.CompareView.__new__(cv.CompareView)
+        view.ui = type("U", (), {"script": s})()
+        view.target = Var(cv.PREVIOUS)
+        self.assertEqual(view.target_id(c), b)
+        labels = [l for l, _i in view.choices(c)]
+        self.assertEqual(labels, ["Z Depth", "Lens Studio #1", "Input"])
+        view.target = Var("Input")
+        self.assertEqual(view.target_id(c), ng.the(s, "input")["id"])
+        self.assertEqual(view.choices(a), [("Input", ng.the(s, "input")["id"])])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

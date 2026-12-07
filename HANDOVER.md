@@ -302,6 +302,13 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Compare in the viewport (7 Dec 2026, nodes_optimised)
+- `compare_view.py`, `CompareView` (ui.compare), installed by `_one_layout` on every module tab + BLOCK_TAB: a bar packed at the top of the viewer pane (under the docked graph strip) — Compare tick, "vs" dropdown ("Previous node" + every upstream node, nearest first, `choices`), Wipe / Difference / Dissolve, Mix/Gain slider — and a canvas `place`d over the module's viewer while on. State is shared across tabs.
+- A = open node's cached result, B = target's (`result_path`: cache, or the Input's own folder), at the shared playhead frame (`ui._frame`, window offset honoured); read as the viewers do (`_ups_raw_float` → `_cs_to_lin709` → `_e2m_exposed_display`), small picture cache. Not rendered → says so.
+- Wipe: drag moves the line, right-click within 14 px of it turns it 45° (`near_line`, `wipe_side`). `compose()` is pure (tested).
+- Refreshed via `ui._compare_soon()` from `_select`, `_frame_picked`, `_cache_changed`.
+- Note: Tk `Canvas.lift` is tag_raise — use `tk.Misc.lift(cv)`.
+
 ## Cancel fal render (7 Dec 2026, all branches)
 - `App._fal_cancel_btn` in the window's progress bar, packed only while `_fal_hold_n > 0` (`_fal_cancel_show` from `_fal_hold_begin/_end` and `progress(-1)`). Click → `_fal_cancel_all()`: confirm, `_fal_cancel_req = True` (every `_fal_call_with_watchdog_inner` wait raises at its next poll, whatever its own cancel_check), raises `FAL_CANCEL_FLAGS` (`_usc_cancel`, `_ups_cancel`, `_det_cancel`, `_ip_vace_cancel`), runs `_fal_cancel_hooks`. `VACE_FAL_POLL_S` 5 → 1 s.
 - Graph (`install`) registers `NodeGraphUI._fal_cancelled`: sets the run's `cancel` (`_next` stops) and empties Run on shots' remaining queue (`_shots_queue`).

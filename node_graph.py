@@ -2976,6 +2976,14 @@ class NodeGraphUI:
             self._view_rb = None
         self._hide_run_buttons()
         self._add_render_buttons()
+        # Compare: one bar on every node's viewer (compare_view.py)
+        try:
+            from compare_view import CompareView
+            self.compare = CompareView(self)
+            self.compare.install([m for m in dict.fromkeys(_MODULE.values())
+                                  if m] + [self.BLOCK_TAB])
+        except Exception:
+            self.compare = None
         # one heading over every timeline
         def walk(w):
             for c in w.winfo_children():
@@ -3466,6 +3474,7 @@ class NodeGraphUI:
         f = int(i) + off
         if f != self._frame:
             self._frame = f
+            self._compare_soon(120)
             if self._docked in self.__dict__.get("_strip_lbls", {}):
                 self._strip_label(self._docked)
             # the boxes are green for the frame in view: look again
@@ -5202,6 +5211,7 @@ class NodeGraphUI:
         return self._batched(lambda: self._select(nid, n))
 
     def _select(self, nid, n):
+        self.app.after(0, lambda: self._compare_soon(80))
         self.stash()
         again = nid == self.sel
         self.sel, self.sel_edge = nid, None
@@ -5889,11 +5899,28 @@ class NodeGraphUI:
             pass
         return None
 
+    def _compare_soon(self, ms=60):
+        """The compare picture is looked at again, once, shortly (the
+        tab shown has to be laid out first; a dragged playhead calls
+        this many times)."""
+        cmp_ = self.__dict__.get("compare")
+        if cmp_ is None or not cmp_.on.get():
+            return
+        if self.__dict__.get("_cmp_due"):
+            return
+        self._cmp_due = True
+
+        def go():
+            self._cmp_due = False
+            cmp_.refresh()
+        self.app.after(ms, go)
+
     def _cache_changed(self):
         """A run ended, or the cache was cleared: the boxes and the
         timeline are looked at afresh."""
         for k in ("_hit_memo", "_win_memo", "_cf_memo"):
             self.__dict__.pop(k, None)
+        self._compare_soon()
         try:
             self._view_tl.refresh()
         except Exception:
