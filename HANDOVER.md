@@ -566,3 +566,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 ## 2026-12-07 — Backspace deletes the selected node
 
 - Backspace / Delete are bound app-wide (`_delete_key`), not on the strip only: opening a node moves the focus to its panel. Ignored while typing in a box (`TYPING`), from another window, and during a run.
+
+## 2026-12-07 — AdjustMotionBlur / Retime on a Mac (MPS)
+
+- Error was "Input type (MPSFloatType) and weight type (torch.FloatTensor)": RIFE's own code only knows CUDA or CPU, so `model.device()` left the weights on the CPU while the worker sent frames to MPS.
+- `motionblur_node._worker`: on MPS the model is moved there (`place`: the nets, plus the `device` global and warp grid cache of every module under the RIFE folder), then checked on a small pair against the CPU answer (`probe`). If it fails or differs, it runs on the CPU and says so in the log. Not testable in the sandbox (no MPS, no real RIFE).

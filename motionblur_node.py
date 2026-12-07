@@ -213,6 +213,53 @@ def _worker(job_path):
         model.eval()
         model.device()
         exact = ver >= 3.9
+        # RIFE's own code knows two places to run: CUDA, else the CPU
+        # (model.device() just put the weights there, and its warp
+        # builds its grids there). On a Mac that left the weights on
+        # the CPU while the frames went to MPS: "Input type
+        # (MPSFloatType) and weight type (torch.FloatTensor)". So the
+        # model is MOVED to MPS here -- weights and RIFE's own idea of
+        # where it is -- then tried on a small pair against the CPU's
+        # answer; anything wrong, and it runs on the CPU as before.
+        root = os.path.realpath(job["rife"])
+
+        def place(d):
+            for m in list(sys.modules.values()):
+                f = getattr(m, "__file__", None)
+                if not f or not os.path.realpath(f).startswith(root):
+                    continue
+                if isinstance(getattr(m, "device", None), torch.device):
+                    m.device = d
+                if isinstance(getattr(m, "backwarp_tenGrid", None), dict):
+                    m.backwarp_tenGrid.clear()
+            for part in ("flownet", "contextnet", "fusionnet", "unet"):
+                net = getattr(model, part, None)
+                if net is not None and hasattr(net, "to"):
+                    net.to(d)
+
+        def probe(d):
+            g = torch.Generator().manual_seed(7)
+            a = torch.rand(1, 3, 128, 128, generator=g).to(d)
+            b = torch.rand(1, 3, 128, 128, generator=g).to(d)
+            o = model.inference(a, b, 0.5, 1.0) if exact \
+                else model.inference(a, b, scale=1.0)
+            return o.float().cpu()
+
+        if dev.type == "mps":
+            cpu = torch.device("cpu")
+            try:
+                place(cpu)
+                want = probe(cpu)
+                place(dev)
+                got = probe(dev)
+                if not bool(torch.isfinite(got).all()) \
+                        or float((got - want).abs().max()) > 0.05:
+                    raise RuntimeError("its answer differs from the CPU's")
+            except Exception as ex:
+                say("L", f"  RIFE does not run on mps here ({ex}) "
+                         "\u2014 using the CPU (slower)")
+                dev = cpu
+                place(dev)
         if not exact:
             steps = LEGACY_STEPS
         h, w = read(0).shape[:2]
