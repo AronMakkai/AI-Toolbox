@@ -150,6 +150,13 @@ class CompareView:
         self.layer = tk.StringVar(value=RGB)
         self.amount = tk.DoubleVar(value=50.0)
         self.px, self.py, self.angle = 0.5, 0.5, 0.0
+        # the view: zoom (1 = fit), where its middle is in the picture,
+        # and the exposure / gamma it is looked at with
+        self.zoom, self.cx, self.cy = 1.0, 0.5, 0.5
+        self.ev = tk.DoubleVar(value=0.0)
+        self.gamma = tk.DoubleVar(value=1.0)
+        for v in (self.ev, self.gamma):
+            v.trace_add("write", lambda *_: self.draw())
         self.bars = {}            # tab key -> {"bar", "combo", "cv", ...}
         self.pics = {}            # (path, name) -> uint8 picture
         self._token = 0
@@ -234,12 +241,46 @@ class CompareView:
         cv.bind("<Configure>", lambda e: self.draw())
         cv.bind("<Button-1>", self._drag)
         cv.bind("<B1-Motion>", self._drag)
+        cv.bind("<MouseWheel>",
+                lambda e: self.zoom_by(1.15 if e.delta > 0 else 1 / 1.15))
+        cv.bind("<Button-4>", lambda e: self.zoom_by(1.15))
+        cv.bind("<Button-5>", lambda e: self.zoom_by(1 / 1.15))
+        for mod in ("Option", "Alt"):
+            cv.bind(f"<{mod}-Button-1>", self._pan_start)
+            cv.bind(f"<{mod}-B1-Motion>", self._pan_move)
+        # Along the bottom, as under every module's viewer: exposure
+        # and gamma; and the view buttons -- out, in, 1:1, home.
+        foot = tk.Frame(rf, bg=BAR_BG)
+        for text, var, lo, hi in (("Exposure", self.ev, -6.0, 6.0),
+                                  ("Gamma", self.gamma, 0.2, 3.0)):
+            tk.Label(foot, text=text, font=fsm, bg=BAR_BG,
+                     fg=ui.at.G).pack(side="left", padx=(12, 4))
+            tk.Scale(foot, variable=var, from_=lo, to=hi, resolution=0.05,
+                     orient="horizontal", showvalue=True, length=150,
+                     bg=BAR_BG, fg=ui.at.W, troughcolor="#222222",
+                     highlightthickness=0, bd=0, sliderlength=12,
+                     font=fsm).pack(side="left")
+        rst = tk.Label(foot, text="Reset", font=fsm, bg=BAR_BG, fg=ui.at.G,
+                       padx=8, cursor="hand2")
+        rst.pack(side="left", padx=(8, 0))
+        rst.bind("<Button-1>",
+                 lambda e: (self.ev.set(0.0), self.gamma.set(1.0)))
+        for sym, fn in (("\u2299", self.zoom_home), ("1:1", self.zoom_1to1),
+                        ("+", lambda: self.zoom_by(1.25)),
+                        ("\u2212", lambda: self.zoom_by(0.8))):
+            z = tk.Label(foot, text=sym, font=fsm, bg="#1A1A1A", fg=ui.at.W,
+                         padx=9, pady=2, cursor="hand2")
+            z.pack(side="right", padx=(2, 0), pady=3)
+            z.bind("<Button-1>", lambda e, fn=fn: fn())
+        tk.Label(foot, text="scroll to zoom  \u00b7  \u2325-drag to pan",
+                 font=fsm, bg=BAR_BG, fg="#555555").pack(side="right",
+                                                         padx=(0, 10))
         for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
             cv.bind(seq, self._rotate)
         self.bars[key] = {"bar": bar, "combo": combo, "show": show,
                           "tile": (tile, box, word), "btns": btns,
                           "amt": amt, "amt_lbl": amt_lbl, "note": note,
-                          "cv": cv, "rf": rf}
+                          "cv": cv, "rf": rf, "foot": foot}
         self._style(key)
 
     def _style(self, key):
@@ -369,29 +410,36 @@ class CompareView:
         if self.layer.get() not in [l for l, _c in shows]:
             self.layer.set(RGB)
             return                          # (the trace calls again)
-        on = self.on.get() or self.layer.get() != RGB
-        for key, b in self.bars.items():
+        key = self._visible_key()
+        # The Input / Output / Merge / Z Depth / Normals... panel has no
+        # viewer of a module's: its picture is always shown here, so it
+        # has the same exposure, gamma and view buttons as the rest.
+        own = key == getattr(ui, "BLOCK_TAB", None) and bool(pa)
+        on = self.on.get() or self.layer.get() != RGB or own
+        self._on_now = on
+        for k, b in self.bars.items():
             b["combo"].configure(values=labels)
             b["show"].configure(values=[l for l, _c in shows])
-            self._style(key)
-            if not on:
+            self._style(k)
+            if not on or k != key:
                 b["cv"].place_forget()
+                b["foot"].place_forget()
+            if not on:
                 b["note"].configure(text="")
-        if not on:
-            return
-        key = self._visible_key()
-        if key is None:
+        if not on or key is None:
             return
         b = self.bars[key]
-        # under the bar (which sits under the node graph's strip)
+        # under the bar (which sits under the node graph's strip), with
+        # the exposure / view strip along the bottom
         b["bar"].update_idletasks()
         bh = b["bar"].winfo_y() + max(24, b["bar"].winfo_height())
+        fh = self.FOOT_H
         b["cv"].place(in_=b["rf"], x=0, y=bh, relwidth=1, relheight=1,
-                      height=-bh)
+                      height=-(bh + fh))
+        b["foot"].place(in_=b["rf"], x=0, rely=1, y=-fh, relwidth=1,
+                        height=fh)
         tk.Misc.lift(b["cv"])
-        for other, ob in self.bars.items():
-            if other != key:
-                ob["cv"].place_forget()
+        tk.Misc.lift(b["foot"])
         if not self.on.get():
             return self._show_only(b, n, nid, pa, frame)
         if n is None or n["type"] == "input" and self.target.get() == PREVIOUS:
@@ -553,6 +601,7 @@ class CompareView:
             # nothing to compare yet: SAM 3's own viewer stays in view
             # (prompts are placed on it), the bar says what to do
             b["cv"].place_forget()
+            b["foot"].place_forget()
             self._shown = None
             b["note"].configure(text=f"{self._label(n)} not rendered at "
                                      "this frame \u2014 Preview mask to "
@@ -645,17 +694,65 @@ class CompareView:
         self.pics[key] = pic
         return pic
 
+    FOOT_H = 40
+
     def _fit(self, cv, shape):
+        """How the picture (H, W) sits in the canvas at this zoom:
+        canvas w, h; the source rectangle in view (x0, y0, x1, y1); the
+        size it is drawn at; where its corner goes."""
         w, h = max(8, cv.winfo_width()), max(8, cv.winfo_height())
-        f = min(w / shape[1], h / shape[0])
-        size = (max(1, int(shape[1] * f)), max(1, int(shape[0] * f)))
-        return w, h, size, (w - size[0]) // 2, (h - size[1]) // 2
+        H, W = shape[0], shape[1]
+        sc = min(w / W, h / H) * max(0.05, self.zoom)
+        vw, vh = min(W, w / sc), min(H, h / sc)
+        x0 = min(max(0.0, self.cx * W - vw / 2), W - vw)
+        y0 = min(max(0.0, self.cy * H - vh / 2), H - vh)
+        box = (int(x0), int(y0), max(int(x0) + 1, int(round(x0 + vw))),
+               max(int(y0) + 1, int(round(y0 + vh))))
+        size = (max(1, int(round(vw * sc))), max(1, int(round(vh * sc))))
+        self._sc = sc
+        return w, h, box, size, (w - size[0]) // 2, (h - size[1]) // 2
+
+    # ── the view: zoom and pan ───────────────────────────────────────
+    def zoom_by(self, f):
+        self.zoom = min(64.0, max(1.0, self.zoom * float(f)))
+        self.draw()
+
+    def zoom_home(self):
+        self.zoom, self.cx, self.cy = 1.0, 0.5, 0.5
+        self.draw()
+
+    def zoom_1to1(self):
+        """One picture pixel to one screen pixel."""
+        key = self._visible_key()
+        if key is None or self._shown is None:
+            return
+        cv = self.bars[key]["cv"]
+        a = self._shown[0]
+        fit = min(max(8, cv.winfo_width()) / a.shape[1],
+                  max(8, cv.winfo_height()) / a.shape[0])
+        self.zoom = max(1.0, 1.0 / fit) if fit < 1 else 1.0 / fit
+        self.draw()
+
+    def _pan_start(self, e):
+        self._pan = (e.x, e.y, self.cx, self.cy)
+        return "break"
+
+    def _pan_move(self, e):
+        p = getattr(self, "_pan", None)
+        if not p or self._shown is None:
+            return "break"
+        H, W = self._shown[0].shape[:2]
+        sc = getattr(self, "_sc", 1.0) or 1.0
+        self.cx = min(1.0, max(0.0, p[2] - (e.x - p[0]) / sc / W))
+        self.cy = min(1.0, max(0.0, p[3] - (e.y - p[1]) / sc / H))
+        self.draw()
+        return "break"
 
     def draw(self):
         from PIL import Image, ImageTk
         import numpy as np
         key = self._visible_key()
-        if key is None or not (self.on.get() or self.layer.get() != RGB):
+        if key is None or not getattr(self, "_on_now", False):
             return
         cv = self.bars[key]["cv"]
         if self._shown is None:
@@ -668,16 +765,27 @@ class CompareView:
                            width=max(100, w - 60))
             return
         a, b = self._shown
-        w, h, size, ox, oy = self._fit(cv, a.shape)
-        A = np.asarray(Image.fromarray(a).resize(size, Image.BILINEAR))
+        w, h, box, size, ox, oy = self._fit(cv, a.shape)
+        how = Image.NEAREST if self._sc > 2 else Image.BILINEAR
+
+        def view(x):
+            return np.asarray(Image.fromarray(x).crop(box).resize(size, how))
+        A = view(a)
         mode = self.mode.get()
         if b is None:                         # Show alone: no compare
             out, mode = A, None
         else:
-            B = np.asarray(Image.fromarray(b).resize(size, Image.BILINEAR))
+            if b.shape != a.shape:
+                b = np.asarray(Image.fromarray(b).resize(
+                    (a.shape[1], a.shape[0]), Image.BILINEAR))
+            B = view(b)
             amt = float(self.amount.get()) / 100.0
             out = compose(A, B, mode, self.px, self.py, self.angle,
                           mix=amt, gain=1.0 + amt * 15.0)
+        ev, gm = float(self.ev.get()), max(0.05, float(self.gamma.get()))
+        if abs(ev) > 1e-3 or abs(gm - 1.0) > 1e-3:
+            f = out.astype(np.float32) / 255.0 * (2.0 ** ev)
+            out = (np.clip(f, 0, 1) ** (1.0 / gm) * 255).astype(np.uint8)
         self._photo = ImageTk.PhotoImage(Image.fromarray(out))
         cv.delete("all")
         cv.create_image(ox, oy, image=self._photo, anchor="nw")

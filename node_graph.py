@@ -3010,11 +3010,67 @@ class NodeGraphUI:
     # it finds is shown by the viewport's Compare: _sam_no_wipe.)
     # SAM 3's "Open output folder" goes too: a node's frames are in the
     # cache, and the Output node is where a script's result lands.
-    OWN_COMPARES = ("sam_wipe_btn", "sam_jump")
+    OWN_COMPARES = ("sam_wipe_btn", "sam_jump",
+                    # every studio's own Wipe and Diff (ROI stays)
+                    "organic_wipe_btn", "organic_diff_btn",
+                    "usc_wipe_btn", "usc_diff_btn")
+
+    def _one_compare(self):
+        """One compare for every node -- the viewport's. The studios'
+        own wipes are taken out of play: their Wipe / Diff buttons are
+        hidden (_hide_run_buttons), and their viewers show the result
+        whole (the wipe they draw is held at the left edge, wherever
+        it is dragged)."""
+        app = self.app
+        cls = type(app)
+        for name in ("_usc_wipe_t", "_ups_wipe_t", "_det_wipe_t"):
+            try:
+                app.__dict__.pop(name, None)
+                setattr(cls, name, property(lambda s: 0.0,
+                                            lambda s, v: None))
+            except Exception:
+                pass
+        for attr, modes in (("_usc_mode", ("diff",)), ("_ups_mode", ("diff",)),
+                            ("_det_mode", ("diff",))):
+            if getattr(app, attr, None) in modes:
+                setattr(app, attr, "wipe")
+        if getattr(app, "organic_mode", None) in ("wipe", "diff"):
+            app.organic_mode = "edit"
+
+    def _plain_ticks(self, root=None):
+        """Every tick box as Lens Studio's: white words, the box dark
+        with a clear mark. ("Add as EXR layer" keeps its red.)"""
+        at = self.at
+        red = getattr(at, "LAYER_FG", "#FF4444")
+
+        def walk(w):
+            for c in w.winfo_children():
+                if c.winfo_class() == "Checkbutton":
+                    try:
+                        layer = str(c.cget("text")).strip() == self.ADD_LAYER
+                        fg = red if layer else at.W
+                        c.configure(fg=fg, activeforeground=fg,
+                                    selectcolor="#2A2A14", bd=0,
+                                    highlightthickness=0,
+                                    font=getattr(at, "LAYER_FONT", at.FSM)
+                                    if layer else at.FSM)
+                    except Exception:
+                        pass
+                walk(c)
+        try:
+            walk(root or self.app)
+        except Exception:
+            pass
 
     def _hide_run_buttons(self):
-        for name in self.RUN_BUTTONS + self.OWN_COMPARES:
-            b = getattr(self.app, name, None)
+        hide = list(self.RUN_BUTTONS + self.OWN_COMPARES)
+        for attr in ("_ups_mode_btns", "_det_mode_btns"):
+            for mode, b in (getattr(self.app, attr, None) or {}).items():
+                if mode in ("wipe", "diff"):
+                    hide.append(b)
+        for name in hide:
+            b = getattr(self.app, name, None) if isinstance(name, str) \
+                else name
             if b is None:
                 continue
             try:
@@ -3043,6 +3099,8 @@ class NodeGraphUI:
             self._view_rb = None
         self._hide_run_buttons()
         self._add_render_buttons()
+        self._one_compare()
+        self._plain_ticks()
         # Compare: one bar on every node's viewer (compare_view.py)
         try:
             from compare_view import CompareView
@@ -3877,7 +3935,7 @@ class NodeGraphUI:
         def tick(c, text, value, apply):
             v = tk.BooleanVar(value=bool(value))
             tk.Checkbutton(c, text=text, variable=v, font=at.FSM, bg=at.S,
-                           fg=at.W, selectcolor=at.BD, activebackground=at.S,
+                           fg=at.W, selectcolor="#2A2A14", activebackground=at.S,
                            activeforeground=at.W, highlightthickness=0, bd=0,
                            cursor="hand2", anchor="w", wraplength=340,
                            justify="left",
@@ -4079,7 +4137,7 @@ class NodeGraphUI:
         fg = getattr(at, "LAYER_FG", "#FF4444") if layer else at.W
         font = getattr(at, "LAYER_FONT", at.FSM) if layer else at.FSM
         tk.Checkbutton(row, text=text, variable=v, bg=at.S, fg=fg,
-                       selectcolor="#222222", activebackground=at.S,
+                       selectcolor="#2A2A14", activebackground=at.S,
                        activeforeground=fg, font=font, bd=0,
                        highlightthickness=0,
                        command=lambda: apply(v.get())).pack(side="left")
@@ -7474,7 +7532,7 @@ class NodeGraphUI:
         tk.Checkbutton(
             adv, text="Publish every result to ShotGrid (a Version and a "
                       "Published File on the shot)",
-            variable=self._setup_publish, bg=at.S, fg=at.W, selectcolor=at.BD,
+            variable=self._setup_publish, bg=at.S, fg=at.W, selectcolor="#2A2A14",
             activebackground=at.S, activeforeground=at.W, font=at.FSM,
             highlightthickness=0, bd=0, anchor="w").pack(anchor="w", pady=(8, 2))
         br = tk.Frame(foot, bg=at.S)

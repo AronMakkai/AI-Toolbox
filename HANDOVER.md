@@ -302,6 +302,11 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## One compare, one look (7 Dec 2026, nodes_optimised)
+- `_one_compare()`: the studios' own Wipe / Diff buttons are hidden (`OWN_COMPARES` + `_ups_mode_btns` / `_det_mode_btns` "wipe","diff"; Lens ROI, "Hi on black", "Detail on black" stay) and their wipes are pinned shut by class-level properties `_usc_wipe_t` / `_ups_wipe_t` / `_det_wipe_t` (always 0.0, sets ignored — a data descriptor on `type(app)`, graph builds only), so each viewer shows its result whole. Modes left in "diff" are put back.
+- `_plain_ticks()`: every `Checkbutton` in the app restyled as Lens Studio's (fg white, selectcolor #2A2A14, FSM); "Add as EXR layer" keeps red/bold.
+- CompareView: zoom/pan (`zoom`, `cx`, `cy`; `_fit` crops the source rect; scroll, ⌥-drag, − + 1:1 ⊙ buttons) and Exposure / Gamma (`ev`, `gamma`, applied to the drawn picture) in a foot strip (`FOOT_H`) under the overlay. On the BLOCK_TAB (Input / Output / Merge / Z Depth / Normals / AdjustMotionBlur / Retime) the overlay is always the viewer when the node has a result (`own`), so those nodes have the same exposure, gamma and view buttons as the module tabs.
+
 ## Render = the one frame (7 Dec 2026, nodes_optimised)
 - `FRAME_PAD` 5 → 0: Render / Run to Selected renders only the playhead's frame (`run_window` → (f, f+1)). Wider only when a node needs it (`min_frames`): AdjustMotionBlur `max(3, 2·ceil(shutter/720)+1)`, SAM 3 (text) `SAM_MIN` 3, Z Depth temporal-on 32, Fix Missing Frames 25, fal video models 17. Whole clip still for SAM 3 – Shot (marks on the clip's frames), Retime, Wan inpaint. Whenever it is more than one frame, `frames_notice(text)` pops a small non-blocking window (auto-closes after 9 s) saying why and which frames; `ui.last_frames_notice` for tests. Run Chain / Run on shots / right-click "all frames" unchanged.
 - Compare's wipe sides are labelled Selected / Other (were A / B), in the bar's note too.
