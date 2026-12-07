@@ -231,6 +231,10 @@ M   = "#3C3C3C"
 GR  = "#4A8A4A"
 FS  = ("Helvetica Neue", 11)
 FSM = ("Helvetica Neue", 10)
+# "Add as EXR layer": the one tick every node that adds data to the
+# picture has -- red and bold, so it is seen at a glance.
+LAYER_FONT = ("Helvetica Neue", 10, "bold")
+LAYER_FG = "#FF4444"
 FM  = ("Menlo", 10)
 
 # ── SETUP STEP STATES ────────────────────────────────────────────────
@@ -32664,9 +32668,10 @@ def cs_convert(a, src, dst):
         self.organic_layer_var = tk.BooleanVar(value=True)
         tk.Checkbutton(_lyrow,
             text="Add as EXR layer",
-            bg=BG, fg=W, variable=self.organic_layer_var,
-            selectcolor="#2A2A14", activebackground=BG, activeforeground=W,
-            font=FSM, highlightthickness=0, bd=0).pack(side="left")
+            bg=BG, fg=LAYER_FG, variable=self.organic_layer_var,
+            selectcolor="#2A2A14", activebackground=BG,
+            activeforeground=LAYER_FG,
+            font=LAYER_FONT, highlightthickness=0, bd=0).pack(side="left")
         _lyi = tk.Label(_lyrow, text="\u24d8", font=FSM, bg=BG,
                         fg="#555555", cursor="hand2")
         _lyi.pack(side="left", padx=(6, 0))
@@ -38642,9 +38647,9 @@ def cs_convert(a, src, dst):
         self.sam_exr_var = tk.BooleanVar(value=True)
         tk.Checkbutton(_exr_row2, text="Add as EXR layer",
             variable=self.sam_exr_var,
-            bg=S, fg=W, selectcolor="#222222",
-            activebackground=S, activeforeground=W,
-            font=FSM, bd=0).pack(side="left")
+            bg=S, fg=LAYER_FG, selectcolor="#222222",
+            activebackground=S, activeforeground=LAYER_FG,
+            font=LAYER_FONT, bd=0).pack(side="left")
         _exr_info = tk.Label(_exr_row2, text="ⓘ", font=FSM, bg=S,
             fg="#555555", cursor="hand2")
         _exr_info.pack(side="left", padx=(4,0))
