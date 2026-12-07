@@ -13301,7 +13301,7 @@ class TestDetailStudio(unittest.TestCase):
         for frag in ("self._det_build_model_tiles(c_m)", "Preview & Compare",
                      "frequency distribution", "self.det_freq_canvas",
                      "SeedVR2 noise", "FlashVSR speed", "self.det_cache_btn",
-                     "Multi model output", "self.det_multi_var",
+                     "Add as EXR layer", "self.det_multi_var",
                      '"\u2b1b Wipe", "wipe"', '"\u25b3 Diff", "diff"',
                      '"\u25d0 Detail on black"'):
             with self.subTest(fragment=frag):
