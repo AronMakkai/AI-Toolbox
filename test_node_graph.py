@@ -1426,6 +1426,66 @@ class TestNormals(unittest.TestCase):
                              {"R", "G", "B"})
 
 
+class TestAddAsExrLayer(unittest.TestCase):
+    """"Add as EXR layer": one tick, one name, on by default."""
+
+    def test_defaults_and_older_nodes(self):
+        import depth_node as dn
+        import normals_node as mn
+        self.assertEqual(ng.NodeGraphUI.ADD_LAYER, "Add as EXR layer")
+        self.assertTrue(dn.options({})["layer"])
+        self.assertTrue(mn.options({})["layer"])
+        self.assertEqual(dn.options({})["output"], "add_z")
+        off = {"settings": {"depth": {"layer": False}}}
+        self.assertEqual(dn.options(off)["output"], "depth_only")
+        old = {"settings": {"depth": {"output": "depth_only"}}}
+        self.assertFalse(dn.options(old)["layer"])
+        src = open(ng.__file__.replace("node_graph", "ai_toolbox"),
+                   encoding="utf-8").read()
+        self.assertEqual(src.count('text="Add as EXR layer"'), 2)   # Lens, SAM 3
+
+    def test_normals_go_in_beside_the_picture(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "a.exr"), os.path.join(tmp, "b.exr")
+            hdr = OpenEXR.Header(4, 3)
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            hdr["channels"] = {c: half for c in "RGB"}
+            data = {c: np.random.rand(3, 4).astype(np.float16).tobytes()
+                    for c in "RGB"}
+            f = OpenEXR.OutputFile(src, hdr)
+            f.writePixels(data)
+            f.close()
+            h, ch = dn.read_exr(src)
+            n = np.full((3, 4), 0.5, np.float32)
+            dn.add_channels(dst, h, ch, {"N.R": (n, "half"),
+                                         "N.G": (n, "half"),
+                                         "N.B": (n, "half")})
+            h2, ch2 = dn.read_exr(dst)
+            self.assertEqual(set(ch2), {"R", "G", "B", "N.R", "N.G", "N.B"})
+            for c in "RGB":
+                self.assertEqual(ch2[c], data[c])
+
+    def test_every_node_has_a_render_button(self):
+        self.assertTrue(hasattr(ng.NodeGraphUI, "_add_render_buttons"))
+        calls = []
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        ui.run = lambda: calls.append("run")
+        ui.execute = lambda: calls.append("execute")
+        s, (d,) = chain("depth")
+        ui.script, ui.sel = s, d
+        ui.render()
+        ui.sel = ng.the(s, "output")["id"]
+        ui.render()
+        self.assertEqual(calls, ["execute", "run"])
+
+
 class TestPatienceNotice(unittest.TestCase):
     """Blip Blop from the graph: only when a node that will run has a
     fal.ai video model switched on."""

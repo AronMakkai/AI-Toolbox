@@ -57,7 +57,9 @@ LOOKS = (("camera_gl", "Camera space, y up, z to camera (render N)"),
          ("picture", "Normal-map picture (0..1, facing = blue)"))
 QUALITY = (("1200", "Fast"), ("2400", "Standard"), ("3600", "Fine"))
 STEADY = (("0", "Off"), ("1", "Light (±1 frame)"), ("2", "Strong (±2 frames)"))
-DEFAULTS = {"look": "camera_gl", "tokens": "3600", "steady": "1"}
+DEFAULTS = {"look": "camera_gl", "tokens": "3600", "steady": "1",
+            "layer": True}
+LAYER = "N"            # "Add as EXR layer": N.R / N.G / N.B
 MAX_SIDE = 1280
 BATCH = 4
 
@@ -89,6 +91,7 @@ _lock = threading.Lock()
 def options(n):
     d = dict(DEFAULTS)
     d.update(((n or {}).get("settings") or {}).get("normals") or {})
+    d["layer"] = bool(d["layer"])
     return d
 
 
@@ -324,19 +327,46 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
     del pics
     nrm = steady(nrm, opts["steady"])
     os.makedirs(out_dir, exist_ok=True)
+    exr_in = all(f.lower().endswith(".exr") for f in names)
+    layer = bool(opts.get("layer", True))
+    if layer and not exr_in:
+        log("  the frames are not EXR \u2014 writing normal pictures instead")
+        layer = False
     aspect = depth_node._aspect(os.path.join(src, names[0])) \
-        if names[0].lower().endswith(".exr") else None
+        if exr_in else None
     for i, f in enumerate(names):
+        if layer:
+            hdr, chans = depth_node.read_exr(os.path.join(src, f))
+            dw = hdr["dataWindow"]
+            fw, fh = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
         a = nrm[i]
         if a.shape[:2] != (fh, fw):
             a = cv2.resize(a, (fw, fh), interpolation=cv2.INTER_LINEAR)
             a = a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True),
                                1e-6)
-        write_frame(os.path.join(out_dir, os.path.splitext(f)[0] + ".exr"),
-                    convert(a, opts["look"]), aspect)
-    try:                      # data, not colour: nothing converts it
-        from node_graph import WORKING_CS
-        app._adw_write_colorspace(out_dir, *app._cs_sidecar(WORKING_CS))
+        out = os.path.join(out_dir, os.path.splitext(f)[0] + ".exr")
+        if layer:
+            # the frame as it was, the normals beside it as N.R/G/B
+            c = convert(a, opts["look"])
+            depth_node.add_channels(out, hdr, chans, {
+                f"{LAYER}.{ch}": (c[:, :, k], "half")
+                for k, ch in enumerate("RGB")})
+        else:
+            write_frame(out, convert(a, opts["look"]), aspect)
+    try:
+        if layer:             # the picture is the picture it was
+            for note in os.listdir(src):
+                if note.startswith("_adw_") and note.endswith(".json"):
+                    shutil.copy2(os.path.join(src, note),
+                                 os.path.join(out_dir, note))
+        else:                 # data, not colour: nothing converts it
+            from node_graph import WORKING_CS
+            app._adw_write_colorspace(out_dir, *app._cs_sidecar(WORKING_CS))
+        import json
+        with open(os.path.join(out_dir, "_adw_normals.json"), "w") as fh:
+            json.dump({"model": "MoGe-2 small", "licence": "MIT",
+                       "layer": LAYER if layer else None,
+                       "look": opts["look"]}, fh, indent=1)
     except Exception:
         pass
     log(f"  {len(names)} normal frame(s) → {out_dir}")

@@ -302,6 +302,11 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## "Add as EXR layer" everywhere + Render button (7 Dec 2026)
+- One name, `NodeGraphUI.ADD_LAYER` = "Add as EXR layer", default on: Z Depth (`settings.depth.layer`; `options()` derives `output` add_z / depth_only, old `output` still read), Normals (`settings.normals.layer` → source EXR copied + `N.R/G/B` half via `depth_node.add_channels`; off = normal picture), Lens Studio (`organic_layer_var`, label renamed), SAM 3 (`sam_exr_var`, was "Multi-layer (+ per-object channels)", now default on). Lens/SAM renames are in ai_toolbox.py on all branches.
+- Normals writes `_adw_normals.json`; panel has a View card (Picture / Normals, `_n_image`) via shared `_view_card`.
+- **Render** button fixed at the bottom of every node's settings column (`_add_render_buttons`, packed side=bottom before the column's first child, for every module tab + BLOCK_TAB; `render_btns`): `render()` = `execute()` (Run to Selected), `run()` on the Output.
+
 ## Two SAM 3 nodes (7 Dec 2026, nodes_optimised)
 - `sam` = "SAM 3": text prompts only, procedural, never auto-bypassed, not in SHOT_SPECIFIC (no work file). `samshot` = "SAM 3 – Shot": same module (`_MODULE` "sam"), Include / Exclude / Box + text, work saved per shot (`SHOT_SPECIFIC["samshot"] = "sam"`), in `SHOT_ONLY` → gun icon, bypassed with Shot Mode off. `SAM_TYPES` = both.
 - UI: `_sam_tools(on)` on opening either node hides/shows `sam_inc_btn/exc/box`, clears points+bbox for the text node; `_sam_gate_clicks` rebinds the SAM canvas mouse once so nothing is placed while a text node is open (Pick Opaque/Transparent still work).

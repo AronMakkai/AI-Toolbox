@@ -73,7 +73,8 @@ QUALITY = (("518", "Standard (518 px)"), ("756", "Fine (756 px)"),
            ("1024", "Finest (1024 px)"))
 TEMPORAL = (("on", "On — steady"),
             ("off", "Off — each frame alone"))
-DEFAULTS = {"output": "add_z", "convention": "norm", "size": "518",
+DEFAULTS = {"layer": True, "output": "add_z", "convention": "norm",
+            "size": "518",
             "near": 1.0, "far": 100.0, "sky_far": True, "edge": True,
             "temporal": "on"}
 MAX_SIDE = 1280        # frames are read at most this wide for the model
@@ -91,7 +92,13 @@ def options(n):
     if look and "convention" not in st:
         st["convention"] = {"near_black": "norm_inv"}.get(look, "norm")
         st.setdefault("output", "depth_only")
+    # "Add as EXR layer" (the tick) is what decides; an older node
+    # that only says "output" is read through it.
+    if "layer" not in st and "output" in st:
+        st["layer"] = st["output"] == "add_z"
     d.update(st)
+    d["layer"] = bool(d["layer"])
+    d["output"] = "add_z" if d["layer"] else "depth_only"
     for k in ("near", "far"):
         try:
             d[k] = float(d[k])
@@ -565,8 +572,6 @@ def add_z(src_path, dst_path, z, header=None, chans=None):
     channel it had, and its header, untouched. A Z it already had is
     replaced."""
     import numpy as np
-    import Imath
-    import OpenEXR
     if header is None:
         header, chans = read_exr(src_path)
     dw = header["dataWindow"]
@@ -575,12 +580,27 @@ def add_z(src_path, dst_path, z, header=None, chans=None):
     if z.shape != (h, w):
         raise ValueError(f"Z is {z.shape[1]}×{z.shape[0]}, the frame "
                          f"{w}×{h}")
+    add_channels(dst_path, header, chans, {"Z": (z, "float")})
+
+
+def add_channels(dst_path, header, chans, extra):
+    """An EXR written from read_exr()'s (header, chans) -- every
+    channel and the header as they were -- plus `extra`:
+    {name: ((H, W) array, "half" | "float")}. A channel of the same
+    name is replaced."""
+    import numpy as np
+    import Imath
+    import OpenEXR
     hdr = dict(header)
     ch = dict(header["channels"])
-    ch["Z"] = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
-    hdr["channels"] = ch
     data = dict(chans)
-    data["Z"] = z.tobytes()
+    for name, (arr, kind) in extra.items():
+        full = kind == "float"
+        ch[name] = Imath.Channel(Imath.PixelType(
+            Imath.PixelType.FLOAT if full else Imath.PixelType.HALF))
+        data[name] = np.ascontiguousarray(np.asarray(arr, np.float32).astype(
+            np.float32 if full else np.float16)).tobytes()
+    hdr["channels"] = ch
     f = OpenEXR.OutputFile(dst_path, hdr)
     try:
         f.writePixels(data)

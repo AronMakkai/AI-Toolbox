@@ -2966,6 +2966,7 @@ class NodeGraphUI:
         except Exception:
             self._view_rb = None
         self._hide_run_buttons()
+        self._add_render_buttons()
         # one heading over every timeline
         def walk(w):
             for c in w.winfo_children():
@@ -3635,6 +3636,30 @@ class NodeGraphUI:
             self._view_draw()
         self._bg(work, done)
 
+    def _n_image(self, path):
+        """A frame's normals as the usual blue-ish picture: its N.R/G/B
+        layer, or (a normal picture on its own) its R, G, B. None if it
+        cannot be read."""
+        import numpy as np
+        from PIL import Image
+        import depth_node as dn
+        import normals_node as mn
+        try:
+            hdr, chans = dn.read_exr(path)
+            names = [f"{mn.LAYER}.{c}" for c in "RGB"]
+            if not all(c in chans for c in names):
+                names = list("RGB")
+            hdr2 = dict(hdr)
+            hdr2["channels"] = {c: hdr["channels"][k]
+                                for c, k in zip("RGB", names)}
+            a = dn.exr_rgb(hdr2, {c: chans[k] for c, k in zip("RGB", names)})
+        except Exception:
+            return None
+        if float(np.nanmin(a)) < -0.01:           # -1..1: to a picture
+            a = a * 0.5 + 0.5
+        return Image.fromarray((np.clip(np.nan_to_num(a), 0, 1) * 255
+                                ).astype(np.uint8))
+
     def _z_image(self, folder, name, chan):
         """A frame's Z channel as a picture: grey (near white) or a heat
         map (near red), scaled by the folder's _adw_depth.json. None if
@@ -3642,6 +3667,8 @@ class NodeGraphUI:
         import numpy as np
         from PIL import Image
         import depth_node as dn
+        if chan == "n":
+            return self._n_image(os.path.join(folder, name))
         z = dn.read_z(os.path.join(folder, name))
         if z is None:
             return None
@@ -3899,7 +3926,7 @@ class NodeGraphUI:
         elif t == "depth":
             self._depth_panel(n, head, line, buttons, choose, entry, tick)
         elif t == "normals":
-            self._normals_panel(n, head, line, buttons, choose)
+            self._normals_panel(n, head, line, buttons, choose, tick)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
                  "layer of the stream passing through.")
@@ -3934,7 +3961,9 @@ class NodeGraphUI:
             st = dict(((n.get("settings") or {}).get("depth") or {}))
             if "look" in st:              # (the first version's setting)
                 st.pop("look")
-                st.update({k: opts[k] for k in ("output", "convention")})
+                st.update({k: opts[k] for k in ("layer", "convention")})
+            st.pop("output", None)        # ("layer" says it now)
+            st.setdefault("layer", opts["layer"])
             st[key] = value
             self.set_node(nid, settings={"depth": st})
 
@@ -3943,12 +3972,9 @@ class NodeGraphUI:
             choose(c, label, [v for _k, v in table],
                    names.get(str(opts[key]), names[str(dn.DEFAULTS[key])]),
                    lambda v: put(key, {b: a for a, b in table}[v]))
-        c = app._card(self.block_body, "Output")
-        pick(c, "Write", dn.OUTPUTS, "output")
+        c = app._card(self.block_body, "Values")
         pick(c, "Values", dn.CONVENTIONS, "convention")
-        line(c, "Add Z keeps the frame as it was — RGB(A) and every "
-                "other channel copied bit for bit — and adds Z (Nuke: "
-                "depth.Z, straight into ZDefocus). Normalised near = 1 is "
+        line(c, "Normalised near = 1 is "
                 "ZDefocus's “far = 0”. 1/Z and Distance put the clip's "
                 "nearest point at Near and its farthest at Far, in scene "
                 "units — a consistent depth, not a measured one.")
@@ -3981,30 +4007,87 @@ class NodeGraphUI:
         line(c, "Temporal off works frame by frame (each frame scaled on its "
                 "own): for stills, or cuts inside the clip; it can flicker. "
                 "Finer detail is slower and needs more memory.")
-        c = app._card(self.block_body, "View")
-        mode = self._view_state.get("chan", "rgb")
-        row = tk.Frame(c, bg=at.S)
-        row.pack(fill="x", pady=(2, 2))
-        for key, text in (("rgb", "Picture"), ("z", "Z grey"),
-                          ("heat", "Z heat")):
-            app._mkbtn(row, ("● " if key == mode else "") + text,
-                       lambda k=key: self._view_chan(k)).pack(side="left",
-                                                              padx=(0, 4))
-        line(c, "What the viewer shows of this node's result (run it "
-                "first). Under the picture: the frame's nearest and farthest "
-                "Z.")
+        self._view_card(n, line, (("rgb", "Picture"), ("z", "Z grey"),
+                                  ("heat", "Z heat")),
+                        "What the viewer shows of this node's result (render "
+                        "it first). Under the picture: the frame's nearest "
+                        "and farthest Z.")
+        c = app._card(self.block_body, "Output")
+        tick(c, self.ADD_LAYER, opts["layer"],
+             lambda v: put("layer", bool(v)))
+        line(c, "On: the frame stays as it was — RGB(A) and every other "
+                "channel copied bit for bit — with the depth added as Z "
+                "(Nuke: depth.Z, straight into ZDefocus). Off: a depth "
+                "picture on its own (R = G = B = depth, and Z).")
         self._model_card(n, line, buttons, "Video Depth Anything Small — "
                          "ByteDance, Apache-2.0 (free for commercial use).")
 
+    ADD_LAYER = "Add as EXR layer"     # the one name for it, in every node
+
+    def _view_card(self, n, line, modes, note):
+        """Buttons for what the viewer shows of an estimator's result."""
+        app, at = self.app, self.at
+        c = app._card(self.block_body, "View")
+        mode = self._view_state.get("chan", "rgb")
+        if mode not in dict(modes):
+            mode = self._view_state["chan"] = "rgb"
+        row = tk.Frame(c, bg=at.S)
+        row.pack(fill="x", pady=(2, 2))
+        for key, text in modes:
+            app._mkbtn(row, ("● " if key == mode else "") + text,
+                       lambda k=key: self._view_chan(k)).pack(side="left",
+                                                              padx=(0, 4))
+        line(c, note)
+
     def _view_chan(self, key):
-        """The viewer: the picture, or its Z channel (grey or heat)."""
+        """The viewer: the picture, or a data layer of it (Z grey /
+        heat, the normals)."""
         self._view_state["chan"] = key
         self._view_load()
         n = node(self.script, self.sel) if self.sel else None
-        if n is not None and n["type"] == "depth":
+        if n is not None and n["type"] in ESTIMATORS:
             self._block_panel(n)
 
-    def _normals_panel(self, n, head, line, buttons, choose):
+    def render(self):
+        """The Render button under every node's settings: what Run to
+        Selected does -- the nodes before this one that are not cached
+        are rendered, then this one with its settings as they are now.
+        (On the Output it is Run Chain.)"""
+        n = node(self.script, self.sel) if self.sel else None
+        if n is not None and n["type"] == "output":
+            return self.run()
+        return self.execute()
+
+    def _add_render_buttons(self):
+        """A Render button fixed at the bottom of every node's settings
+        column (each module's tab, and the Input / Output / Merge /
+        Z Depth / Normals panel)."""
+        app = self.app
+        keys = [m for m in dict.fromkeys(_MODULE.values()) if m]
+        for key in keys + [self.BLOCK_TAB]:
+            try:
+                pw = self._tab_split(key)
+                if pw is None:
+                    continue
+                lf = app.nametowidget(pw.panes()[0])
+                first = (lf.pack_slaves() or [None])[0]
+                bar = tk.Frame(lf, bg=self.at.BG)
+                b = app._mkbtn(bar, "▶  Render", self.render,
+                               bg="#0A2A0A", fg="#66CC66")
+                try:
+                    tk.Label.configure(b._lbl, width=0, pady=8)
+                except Exception:
+                    pass
+                b.pack(fill="x", padx=16, pady=(6, 8))
+                if first is not None:
+                    bar.pack(side="bottom", fill="x", before=first)
+                else:
+                    bar.pack(side="bottom", fill="x")
+                self.__dict__.setdefault("render_btns", {})[key] = b
+            except Exception:
+                pass
+
+    def _normals_panel(self, n, head, line, buttons, choose, tick):
         """Normals' settings: how they are written, and the model."""
         import normals_node as mn
         app, nid = self.app, n["id"]
@@ -4032,12 +4115,19 @@ class NodeGraphUI:
                 "strong softens fast motion). Fine is the model's own "
                 "setting; Fast and Standard look at the frame more coarsely "
                 "and are quicker.")
-        c = app._card(self.block_body, "What it writes")
-        line(c, "The normal in R, G, B (half float). The first choice "
-                "matches a renderer's camera-space N pass: x right, y up, z "
-                "towards the camera, \u22121\u20261. To carry it beside "
-                "the picture: + Branch \u2192 Normals, then EXR Merge it "
-                "back as a layer (e.g. N).")
+        line(c, "The first choice of \u201cWritten as\u201d matches a "
+                "renderer's camera-space N pass: x right, y up, z towards "
+                "the camera, \u22121\u20261.")
+        self._view_card(n, line, (("rgb", "Picture"), ("n", "Normals")),
+                        "What the viewer shows of this node's result (render "
+                        "it first).")
+        c = app._card(self.block_body, "Output")
+        tick(c, self.ADD_LAYER, opts["layer"],
+             lambda v: put("layer", bool(v)))
+        line(c, "On: the frame stays as it was \u2014 every channel copied "
+                f"bit for bit \u2014 with the normals added as {mn.LAYER}.R / "
+                f"{mn.LAYER}.G / {mn.LAYER}.B (half float). Off: a normal "
+                "picture on its own (R, G, B).")
         self._model_card(n, line, buttons, "MoGe-2 \u2014 Microsoft "
                          "Research, MIT licence, code and weights (free for "
                          "commercial use).")
