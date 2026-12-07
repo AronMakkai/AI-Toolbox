@@ -2982,7 +2982,9 @@ class NodeGraphUI:
 
     # SAM 3's own Wipe (and its direction menu): the viewport's Compare
     # bar is the one compare in the graph, on both SAM 3 nodes.
-    OWN_COMPARES = ("sam_wipe_btn",)
+    # ... and its "Preview mask on first frame", which the Render
+    # button does (and caches).
+    OWN_COMPARES = ("sam_wipe_btn", "sam_preview_btn")
 
     def _hide_run_buttons(self):
         for name in self.RUN_BUTTONS + self.OWN_COMPARES:
@@ -5992,6 +5994,10 @@ class NodeGraphUI:
         timeline are looked at afresh."""
         for k in ("_hit_memo", "_win_memo", "_cf_memo"):
             self.__dict__.pop(k, None)
+        try:
+            self._sam_no_wipe()         # (a run leaves SAM 3 in its wipe)
+        except Exception:
+            pass
         self._compare_soon()
         try:
             self._view_tl.refresh()
@@ -6034,6 +6040,7 @@ class NodeGraphUI:
         app = self.app
         self._sam_text_only = not on
         self._sam_gate_clicks()
+        self._sam_no_wipe()
         btns = [getattr(app, b, None) for b in self.SAM_PICK_BUTTONS]
         btns = [b for b in btns if b is not None]
         try:
@@ -6055,6 +6062,27 @@ class NodeGraphUI:
                 app._sam_redraw()
             except Exception:
                 pass
+
+    def _sam_no_wipe(self):
+        """SAM 3's own wipe is not used in the graph (the viewport's
+        Compare is): the module is kept out of its "wipe" mode, which
+        it used to switch itself into after a preview or a run and
+        which left the picture stuck in a wipe nobody could turn off."""
+        app = self.app
+        plain = getattr(app, "_sam_set_mode", None)
+        if plain is None:
+            return
+        if not getattr(self, "_sam_mode_wrapped", False):
+            self._sam_mode_wrapped = True
+
+            def set_mode(mode, _plain=plain):
+                return _plain("include" if mode == "wipe" else mode)
+            app._sam_set_mode = set_mode
+        try:
+            if getattr(app, "sam_mode", None) == "wipe":
+                app._sam_set_mode("include")
+        except Exception:
+            pass
 
     def _sam_gate_clicks(self):
         """Once: the SAM picture's mouse goes through a gate that lets

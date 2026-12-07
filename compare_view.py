@@ -154,6 +154,8 @@ class CompareView:
         self._token = 0
         self._shown = None        # (a, b) of the last draw
         self._was = None          # the node the last refresh was for
+        self._sam = False         # a SAM 3 node is open
+        self._on_before = None    # Compare as it was before a SAM 3 node
         col = getattr(self.app, "sam_removal_color", None)
         if col is not None:
             try:                  # the swatch changed: the compare follows
@@ -250,6 +252,11 @@ class CompareView:
         for m, w in b["btns"].items():
             w.configure(bg="#1A0808" if m == mode else BAR_BG,
                         fg="#CC4444" if m == mode else self.ui.at.G)
+        # (a SAM 3 node compares by wipe alone)
+        for m in MODES[1:]:
+            b["btns"][m].pack_forget()
+            if not self._sam:
+                b["btns"][m].pack(side="left", padx=(0, 2), before=b["note"])
         b["amt"].pack_forget()
         b["amt_lbl"].pack_forget()
         if mode in ("Dissolve", "Difference"):
@@ -329,9 +336,27 @@ class CompareView:
         if sam:
             labels.insert(0, MASKED)
         came, self._was = nid != self._was, nid
-        if sam and came and self.target.get() != MASKED:
-            self.target.set(MASKED)         # a SAM 3 node opens on it
-            return                          # (the trace calls again)
+        was_sam, self._sam = self._sam, sam
+        if came and sam:
+            # A SAM 3 node opens comparing: its masked element over
+            # the colour, by wipe. (What Compare was is put back when
+            # another node is opened.)
+            if not was_sam:
+                self._on_before = self.on.get()
+            if self.target.get() != MASKED or not self.on.get() \
+                    or self.mode.get() != "Wipe":
+                self.target.set(MASKED)
+                self.mode.set("Wipe")
+                self.on.set(True)
+                return                      # (the traces called again)
+        elif came and was_sam and self._on_before is not None:
+            before, self._on_before = self._on_before, None
+            if self.on.get() != before:
+                self.on.set(before)
+                return
+        if sam and self.mode.get() != "Wipe":
+            self.mode.set("Wipe")
+            return
         if self.target.get() not in labels:
             self.target.set(PREVIOUS)
             return                          # (the trace calls again)
@@ -503,8 +528,14 @@ class CompareView:
         ui = self.ui
         pa = self.result_path(nid)
         if not pa:
-            return self._say(b, f"{self._label(n)} not rendered at this "
-                                "frame \u2014 Render it first.")
+            # nothing to compare yet: SAM 3's own viewer stays in view
+            # (prompts are placed on it), the bar says what to do
+            b["cv"].place_forget()
+            self._shown = None
+            b["note"].configure(text=f"{self._label(n)} not rendered at "
+                                     "this frame \u2014 Render to see the "
+                                     "masked element.")
+            return
         frame = int(getattr(ui, "_frame", 0) or 0)
         try:
             colour = self.app.sam_removal_color.get()

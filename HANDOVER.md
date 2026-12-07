@@ -316,6 +316,7 @@ prefixes. Use this table before searching.
 - Wipe: drag moves the line, right-click within 14 px of it turns it 45° (`near_line`, `wipe_side`). `compose()` is pure (tested).
 - Refreshed via `ui._compare_soon()` from `_select`, `_frame_picked`, `_cache_changed`.
 - SAM 3 nodes (`sam`, `samshot`): extra target `MASKED` ("Masked element over colour"), first in the dropdown and auto-chosen when a SAM node is opened: A = plate, B = `over_colour(pic, A channel, app.sam_removal_color)` (swatch colours, Checker, B&W = matte) from the node's own cached frames; follows the swatch. SAM's own Wipe button is hidden in the graph (`OWN_COMPARES`).
+- SAM nodes (7 Dec, later): opening one turns Compare ON with MASKED + Wipe (the on-state from before is restored on leaving, `_on_before`); Difference / Dissolve are not packed (`_sam`). Not rendered → no overlay (SAM's own viewer stays for placing prompts), bar says to Render. `_sam_no_wipe()` wraps `app._sam_set_mode` so "wipe" becomes "include" (the module put itself in wipe after preview/run; with its button hidden it was stuck) and resets `sam_mode` on node open and after runs. `sam_preview_btn` hidden (`OWN_COMPARES`).
 - Note: Tk `Canvas.lift` is tag_raise — use `tk.Misc.lift(cv)`.
 
 ## Cancel fal render (7 Dec 2026, all branches)
