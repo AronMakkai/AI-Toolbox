@@ -9,6 +9,55 @@ install, the fal.ai client and the Wan VACE helpers stay because Fix
 Missing Frames, Expansion Studio and Upscale Studio use them.
 """
 import tkinter as tk
+import os as _os_pf
+import subprocess as _sp_pf
+import sys as _sys_pf
+
+# ── Platform ────────────────────────────────────────────────────────
+# One place for what differs between macOS and Windows; everything
+# else in the app is plain Python + Tk and runs on both as it is.
+IS_WIN = _sys_pf.platform == "win32"
+RIFE_HOME = _os_pf.path.expanduser("~/RifeApp")
+
+
+def venv_python(venv):
+    """The Python inside a venv: bin/python3, or Scripts\\python.exe
+    on Windows."""
+    if IS_WIN:
+        return _os_pf.path.join(venv, "Scripts", "python.exe")
+    return _os_pf.path.join(venv, "bin", "python3")
+
+
+# The venv the Setup tab builds for RIFE and SAM 3 (and the nodes that
+# run on it).
+RIFE_VENV_PY = venv_python(_os_pf.path.join(RIFE_HOME, "venv"))
+
+
+def console_python():
+    """This Python, the console one: on Windows the app is started with
+    pythonw.exe (no black window), whose output a pipe cannot read
+    the same way -- installers are run with python.exe beside it."""
+    exe = _sys_pf.executable or "python"
+    if IS_WIN and _os_pf.path.basename(exe).lower() == "pythonw.exe":
+        alt = _os_pf.path.join(_os_pf.path.dirname(exe), "python.exe")
+        if _os_pf.path.exists(alt):
+            return alt
+    return exe
+
+
+if IS_WIN:
+    # Started without a console (pythonw), every console program the
+    # app runs -- ffmpeg, the RIFE / SAM 3 Python, git -- would flash a
+    # black window of its own. CREATE_NO_WINDOW unless a call asks
+    # for something else.
+    _popen_init = _sp_pf.Popen.__init__
+
+    def _quiet_popen(self, *a, **k):
+        if "creationflags" not in k and len(a) < 13:
+            k["creationflags"] = 0x08000000      # CREATE_NO_WINDOW
+        _popen_init(self, *a, **k)
+    _sp_pf.Popen.__init__ = _quiet_popen
+
 AMGM_LOGO_B64 = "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"
 
 # ── ADW-owned RIFE inference script ─────────────────────────────────
@@ -508,8 +557,10 @@ class App(tk.Tk):
         """Add ~/RifeApp/venv site-packages and Homebrew to PATH."""
         import glob, sys
         for lib in glob.glob(os.path.expanduser(
-                "~/RifeApp/venv/lib/python*/site-packages")):
-            if lib not in sys.path:
+                "~/RifeApp/venv/lib/python*/site-packages")) + (
+                [os.path.expanduser(r"~\RifeApp\venv\Lib\site-packages")]
+                if IS_WIN else []):
+            if os.path.isdir(lib) and lib not in sys.path:
                 sys.path.insert(0, lib)
         # Ensure Homebrew and common tool paths are in os.environ PATH.
         # os.pathsep, not a literal ":" -- Windows uses ";", and a
@@ -521,7 +572,13 @@ class App(tk.Tk):
         # ffmpeg install is usually already on PATH via its installer,
         # or sits in one of a small number of common locations.
         if sys.platform == "win32":
-            extra = [os.path.expanduser(r"~\ffmpeg\bin"),
+            # A conda env keeps its programs (ffmpeg, git) in
+            # Library\bin -- on PATH only when the env is "activated",
+            # which a double-clicked app never is.
+            pre = sys.prefix
+            extra = [os.path.join(pre, "Library", "bin"),
+                     os.path.join(pre, "Scripts"), pre,
+                     os.path.expanduser(r"~\ffmpeg\bin"),
                      r"C:\ffmpeg\bin",
                      r"C:\Program Files\ffmpeg\bin"]
         else:
@@ -4979,6 +5036,17 @@ class App(tk.Tk):
                      "~/mambaforge", "/opt/homebrew/Caskroom/miniconda/base",
                      "/opt/miniconda3", "/opt/anaconda3"):
             cands.append(os.path.expanduser(root + "/bin/conda"))
+        if IS_WIN:
+            # Windows conda: <root>\Scripts\conda.exe (condabin\conda.bat
+            # needs a shell); the env sits in <root>\envs\<name>.
+            root = os.path.dirname(os.path.dirname(prefix))
+            cands = [os.environ.get("CONDA_EXE") or ""] + [
+                os.path.join(r, "Scripts", "conda.exe") for r in
+                (prefix, root,
+                 os.path.expanduser(r"~\.ai_toolbox\miniforge3"),
+                 os.path.expanduser(r"~\miniforge3"),
+                 os.path.expanduser(r"~\miniconda3"),
+                 os.path.expanduser(r"~\anaconda3"))]
         for c in cands:
             if c and os.path.isfile(c) and os.access(c, os.X_OK):
                 return prefix, c
@@ -4996,14 +5064,15 @@ class App(tk.Tk):
                 "All present in " + short + " — click Test to verify")
 
         # ffmpeg
-        ok = subprocess.run(["which", "ffmpeg"], capture_output=True).returncode == 0
+        import shutil as _shw
+        ok = _shw.which("ffmpeg") is not None
         if ok:
             self._step_set("ffmpeg", ST_DETECTED, "ffmpeg found in PATH — click Test to verify")
         else:
             self._step_set("ffmpeg", ST_MISSING, "Not installed")
 
         # RIFE
-        venv_ok = os.path.exists(os.path.expanduser("~/RifeApp/venv/bin/python3"))
+        venv_ok = os.path.exists(RIFE_VENV_PY)
         repo_ok = os.path.exists(os.path.expanduser("~/RifeApp/practical-RIFE/inference_img.py"))
         tlog    = os.path.expanduser("~/RifeApp/practical-RIFE/train_log")
         wts_ok  = os.path.exists(tlog) and len(os.listdir(tlog)) > 0
@@ -5024,7 +5093,8 @@ class App(tk.Tk):
 
         # Real-ESRGAN
         _esrgan_bin = os.path.expanduser(
-            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan")
+            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan"
+            + (".exe" if IS_WIN else ""))
         if os.path.exists(_esrgan_bin):
             self._step_set("esrgan", ST_DETECTED,
                 "Real-ESRGAN ncnn-vulkan ready")
@@ -5078,7 +5148,7 @@ class App(tk.Tk):
                     detail = "ffmpeg -version failed"
 
             elif key == "rife":
-                venv = os.path.expanduser("~/RifeApp/venv/bin/python3")
+                venv = RIFE_VENV_PY
                 r = subprocess.run(
                     [venv, "-c", "import torch; print('torch', torch.__version__)"],
                     capture_output=True, text=True)
@@ -5087,7 +5157,7 @@ class App(tk.Tk):
                           else "torch import failed: " + r.stderr[:120])
 
             elif key == "sam":
-                venv = os.path.expanduser("~/RifeApp/venv/bin/python3")
+                venv = RIFE_VENV_PY
                 r = subprocess.run(
                     [venv, "-c",
                      "import transformers as t; from transformers import Sam3VideoProcessor; "
@@ -5100,7 +5170,8 @@ class App(tk.Tk):
 
             elif key == "esrgan":
                 bin_path = os.path.expanduser(
-                    "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan")
+                    "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan"
+            + (".exe" if IS_WIN else ""))
                 if not os.path.exists(bin_path):
                     ok, detail = False, "Binary not found — click Install"
                 else:
@@ -5147,14 +5218,14 @@ class App(tk.Tk):
             return
 
         if key == "ffmpeg":
-            if sys.platform == "win32":
-                # The Homebrew install flow below cannot work here at
-                # all -- curl-piped-to-bash has nothing to run on
-                # Windows. A clear message beats attempting it and
-                # failing on a cryptic shell error.
+            if sys.platform == "win32" and not all(self._conda_env_of()):
+                # No conda env to install it into, and the Homebrew
+                # flow below cannot work here at all. A clear message
+                # beats attempting it and failing on a shell error.
                 self.log(self.setup_log,
-                    "Automatic install isn't available on Windows. "
-                    "Install ffmpeg via winget (winget install "
+                    "Automatic install needs the app's own Python (run "
+                    "\"Set Up Python\" from the Start menu). Otherwise "
+                    "install ffmpeg via winget (winget install "
                     "ffmpeg), or download a build from "
                     "https://www.gyan.dev/ffmpeg/builds/ and add its "
                     "bin folder to PATH.", "err")
@@ -5174,9 +5245,19 @@ class App(tk.Tk):
                     code = self.runcmd([conda, "install", "-y", "-p", prefix,
                                         "-c", "conda-forge", "ffmpeg"],
                                        self.setup_log)
-                    if code == 0 and os.path.isfile(os.path.join(prefix, "bin", "ffmpeg")):
+                    if code == 0 and (os.path.isfile(os.path.join(prefix, "bin", "ffmpeg"))
+                                      or os.path.isfile(os.path.join(
+                                          prefix, "Library", "bin", "ffmpeg.exe"))):
                         self.log(self.setup_log, "ffmpeg installed \u2713", "ok")
                         self.after(0, self._setup_detect)
+                        self.after(0, lambda: self.progress(-1))
+                        return
+                    if IS_WIN:
+                        self.log(self.setup_log,
+                                 "conda install did not work \u2014 install "
+                                 "ffmpeg with: winget install ffmpeg", "err")
+                        self.after(0, lambda: self._step_set(
+                            "ffmpeg", ST_BROKEN, "Install manually -- see log"))
                         self.after(0, lambda: self.progress(-1))
                         return
                     self.log(self.setup_log,
@@ -5227,7 +5308,8 @@ class App(tk.Tk):
             def _install_esrgan():
                 import urllib.request, zipfile, stat
                 url = ("https://github.com/xinntao/Real-ESRGAN/releases/download"
-                       "/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip")
+                       "/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-"
+                       + ("windows" if IS_WIN else "macos") + ".zip")
                 zip_path = os.path.expanduser("~/RifeApp/_esrgan_tmp.zip")
                 try:
                     self.log(self.setup_log,
@@ -5262,7 +5344,8 @@ class App(tk.Tk):
                 "import os, sys, subprocess, shutil\n"
                 "BASE    = os.path.expanduser('~/RifeApp')\n"
                 "VENV    = os.path.join(BASE, 'venv')\n"
-                "VENV_PY = os.path.join(VENV, 'bin', 'python3')\n"
+                "VENV_PY = (os.path.join(VENV, 'Scripts', 'python.exe') if os.name == 'nt'\n"
+                "           else os.path.join(VENV, 'bin', 'python3'))\n"
                 "RIFE    = os.path.join(BASE, 'practical-RIFE')\n"
                 "TLOG    = os.path.join(RIFE, 'train_log')\n"
                 "\n"
@@ -5278,6 +5361,12 @@ class App(tk.Tk):
                 "print('Installing packages…', flush=True)\n"
                 "pkgs = ['torch','torchvision','numpy','opencv-python','pillow','imageio','tqdm','transformers','huggingface_hub']\n"
                 "subprocess.run([VENV_PY,'-m','pip','install','-q','--upgrade','pip'])\n"
+                "# Windows + an Nvidia card: torch built for CUDA (the plain\n"
+                "# Windows wheel runs on the CPU only).\n"
+                "if os.name == 'nt' and shutil.which('nvidia-smi'):\n"
+                "    print('Nvidia GPU found: installing torch for CUDA…', flush=True)\n"
+                "    subprocess.run([VENV_PY,'-m','pip','install','-q','torch','torchvision',\n"
+                "                    '--index-url','https://download.pytorch.org/whl/cu126'])\n"
                 "r = subprocess.run([VENV_PY,'-m','pip','install','-q'] + pkgs)\n"
                 "if r.returncode != 0:\n"
                 "    print('pip install failed.', flush=True); sys.exit(1)\n"
@@ -5359,7 +5448,7 @@ class App(tk.Tk):
                 fh.write(script_body)
 
             def go_rife():
-                code = self.runcmd(["python3", installer], self.setup_log)
+                code = self.runcmd([console_python(), installer], self.setup_log)
                 self.after(0, lambda: self.progress(-1))
                 if code == 0:
                     self.after(0, self._setup_detect)
@@ -5405,22 +5494,18 @@ class App(tk.Tk):
                     return
 
                 # Step 1: install SAM3 transformers branch + torchvision + sentencepiece
-                # Genuinely macOS/Linux-only as written: "source
-                # venv/bin/activate" is bash syntax with no argv-list
-                # equivalent, and a Windows venv activates completely
-                # differently (venv\\Scripts\\activate.bat, or just
-                # calling venv\\Scripts\\python.exe directly) --
-                # kept as a shell string rather than forced into a
-                # list that would not actually fix anything here.
-                # Windows support for SAM3 install would need its own
-                # separate pipeline, not a quoting fix.
-                code = self.runcmd(
-                    "cd ~/RifeApp && source venv/bin/activate && "
-                    "pip install -q --upgrade pip && "
-                    "pip install -q torchvision sentencepiece && "
-                    "pip install -q 'git+https://github.com/huggingface/transformers' && "
-                    "echo 'transformers install OK'",
-                    self.setup_log)
+                # The venv's own Python runs pip: no activation, the
+                # same on macOS and Windows.
+                code = 0
+                for _args in (["--upgrade", "pip"],
+                              ["torchvision", "sentencepiece"],
+                              ["git+https://github.com/huggingface/transformers"]):
+                    code = self.runcmd([RIFE_VENV_PY, "-m", "pip", "install",
+                                        "-q"] + _args, self.setup_log)
+                    if code != 0:
+                        break
+                if code == 0:
+                    self.log(self.setup_log, "transformers install OK", "ok")
                 if code != 0:
                     self.after(0, lambda: self._step_set("sam", ST_BROKEN, "transformers install failed"))
                     self.after(0, lambda: self.progress(-1))
@@ -5462,14 +5547,9 @@ class App(tk.Tk):
                         ")\n"
                         "print('SAM 3 weights downloaded.', flush=True)\n"
                     )
-                # Same bash-pipeline limitation as the transformers
-                # install above -- left as a shell string, not a
-                # Windows-compatible path.
-                code = self.runcmd(
-                    "cd ~/RifeApp && source venv/bin/activate && "
-                    "mkdir -p ~/RifeApp/sam3-weights && "
-                    f'python3 "{dl_script}"',
-                    self.setup_log)
+                os.makedirs(os.path.join(RIFE_HOME, "sam3-weights"),
+                            exist_ok=True)
+                code = self.runcmd([RIFE_VENV_PY, dl_script], self.setup_log)
                 self.after(0, lambda: self.progress(-1))
                 self.after(0, self._setup_detect)
                 if code != 0:
@@ -11966,10 +12046,11 @@ def cs_convert(a, src, dst):
                 for f in os.listdir(rife_out):
                     try: os.remove(os.path.join(rife_out, f))
                     except Exception: pass
-                cmd = (f'cd "{script_dir}" && "{venv}" "{script}" '
-                       f'--img "{pa}" "{pb}" --exp 1' + extra_flags)
+                import shlex as _shlex
+                cmd = ([venv, script, "--img", pa, pb, "--exp", "1"]
+                       + _shlex.split(extra_flags))
                 self._rife_proc = subprocess.Popen(
-                    cmd, shell=True,
+                    cmd, cwd=script_dir,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._rife_proc.wait()
                 _ret = self._rife_proc.returncode
@@ -12042,7 +12123,8 @@ def cs_convert(a, src, dst):
 
         # Try Real-ESRGAN if model is available
         esrgan_bin = os.path.expanduser(
-            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan")
+            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan"
+            + (".exe" if IS_WIN else ""))
         if os.path.exists(esrgan_bin):
             try:
                 import tempfile, subprocess as _sp
@@ -13970,7 +14052,8 @@ def cs_convert(a, src, dst):
     def _esrgan_bin(self):
         """The Real-ESRGAN binary, or None if it is not installed."""
         p = os.path.expanduser(
-            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan")
+            "~/RifeApp/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan"
+            + (".exe" if IS_WIN else ""))
         return p if os.path.exists(p) else None
 
     def _vace_upscale_dir(self, src_dir, files, target, on_log=None):
@@ -16165,6 +16248,8 @@ def cs_convert(a, src, dst):
         self.sm_canvas.bind("<Alt-B1-Motion>",  self._smudge_pan_move)
         self.sm_canvas.bind("<Option-Button-1>",  self._smudge_pan_start)
         self.sm_canvas.bind("<Option-B1-Motion>", self._smudge_pan_move)
+        self.sm_canvas.bind("<Alt-Button-1>",  self._smudge_pan_start)
+        self.sm_canvas.bind("<Alt-B1-Motion>", self._smudge_pan_move)
 
     # ── frame IO ──────────────────────────────────────────────────────
     def _smudge_load_frame(self, path):
@@ -22268,6 +22353,8 @@ def cs_convert(a, src, dst):
         self.organic_canvas.bind("<Button-5>",        self._organic_canvas_scroll)
         self.organic_canvas.bind("<Option-Button-1>",  self._organic_pan_start)
         self.organic_canvas.bind("<Option-B1-Motion>", self._organic_pan_move)
+        self.organic_canvas.bind("<Alt-Button-1>",  self._organic_pan_start)
+        self.organic_canvas.bind("<Alt-B1-Motion>", self._organic_pan_move)
         self.organic_canvas.bind("<Alt-Button-1>",     self._organic_pan_start)
         self.organic_canvas.bind("<Alt-B1-Motion>",    self._organic_pan_move)
         self.organic_canvas.bind("<ButtonRelease-1>",
@@ -25660,7 +25747,7 @@ def cs_convert(a, src, dst):
         import numpy as np
         tmp_in = None
         try:
-            venv = os.path.expanduser("~/RifeApp/venv/bin/python3")
+            venv = RIFE_VENV_PY
             script = self._rife_inference_script()
             script_dir = os.path.expanduser("~/RifeApp/practical-RIFE")
             rife_out = os.path.join(script_dir, "output")
@@ -25701,9 +25788,9 @@ def cs_convert(a, src, dst):
             ok = self._rife_run_pair_stepped(
                 venv, script, script_dir, f1, f2, 1, "", tmp_in, rife_out)
             if not ok:
-                cmd = (f'cd "{script_dir}" && "{venv}" "{script}" '
-                      f'--img "{f1}" "{f2}" --exp 1')
-                r = subprocess.run(cmd, shell=True, capture_output=True)
+                r = subprocess.run([venv, script, "--img", f1, f2,
+                                    "--exp", "1"], cwd=script_dir,
+                                   capture_output=True)
                 ok = r.returncode == 0
 
             got = sorted(f for f in os.listdir(rife_out)
@@ -28286,6 +28373,8 @@ def cs_convert(a, src, dst):
         self.sam_canvas.bind("<Button-5>",        self._sam_canvas_scroll)
         self.sam_canvas.bind("<Option-Button-1>",  self._sam_pan_start_ev)
         self.sam_canvas.bind("<Option-B1-Motion>", self._sam_pan_move)
+        self.sam_canvas.bind("<Alt-Button-1>",  self._sam_pan_start_ev)
+        self.sam_canvas.bind("<Alt-B1-Motion>", self._sam_pan_move)
         self.sam_canvas.bind("<Alt-Button-1>",     self._sam_pan_start_ev)
         self.sam_canvas.bind("<Alt-B1-Motion>",    self._sam_pan_move)
 
@@ -29740,7 +29829,7 @@ def cs_convert(a, src, dst):
         proc = getattr(self, '_sam_server', None)
         if proc is not None and proc.poll() is None:
             return
-        venv = os.path.expanduser('~/RifeApp/venv/bin/python3')
+        venv = RIFE_VENV_PY
         if not os.path.exists(venv):
             return
         ok = self._ensure_sam_server()
@@ -29753,7 +29842,7 @@ def cs_convert(a, src, dst):
         """Start persistent SAM server if not running; block until READY."""
         if self._sam_server and self._sam_server.poll() is None:
             return True   # already running
-        venv   = os.path.expanduser("~/RifeApp/venv/bin/python3")
+        venv   = RIFE_VENV_PY
         server = self._sam_server_path()
         if not os.path.exists(venv):
             self.log(self.sam_log_txt, "venv not found — run Setup first.", "err")
@@ -30514,7 +30603,7 @@ if __name__ == '__main__':
             _sbase = _sbase.rstrip("._- ") or "frame"
             self.log(self.sam_log_txt, "Created: " + out, "ok")
 
-            venv   = os.path.expanduser("~/RifeApp/venv/bin/python3")
+            venv   = RIFE_VENV_PY
             # Force-delete stale runner so _sam_runner_path() always writes fresh
             try:
                 import pathlib
@@ -31196,7 +31285,7 @@ if __name__ == '__main__':
         if obj_mask_dirs is None:
             obj_mask_dirs = {active_obj: sam_out}
 
-        venv = os.path.expanduser("~/RifeApp/venv/bin/python3")
+        venv = RIFE_VENV_PY
 
         # Ensure OpenEXR is available
         _chk = subprocess.run([venv, "-c", "import OpenEXR"],
@@ -32694,6 +32783,8 @@ print("EXR write complete")
         self.usc_canvas.bind("<Button-5>",       self._usc_canvas_scroll)
         self.usc_canvas.bind("<Option-Button-1>",  self._usc_pan_start)
         self.usc_canvas.bind("<Option-B1-Motion>", self._usc_pan_move)
+        self.usc_canvas.bind("<Alt-Button-1>",  self._usc_pan_start)
+        self.usc_canvas.bind("<Alt-B1-Motion>", self._usc_pan_move)
         self.usc_canvas.bind("<Alt-Button-1>",     self._usc_pan_start)
         self.usc_canvas.bind("<Alt-B1-Motion>",    self._usc_pan_move)
         self.usc_canvas.bind("<Configure>",        self._usc_canvas_cfg)
