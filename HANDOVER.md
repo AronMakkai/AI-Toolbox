@@ -562,3 +562,7 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 
 - The tick is gone (main, `ai_toolbox.py`); `sam_exr_var` stays as an unused variable for saved scripts.
 - `_sam_write_multichannel_exr`: A = Object 1's matte (no longer the max of all); each further object is a channel named for the object (lower case, letters/digits/_ only, made unique).
+
+## 2026-12-07 — Backspace deletes the selected node
+
+- Backspace / Delete are bound app-wide (`_delete_key`), not on the strip only: opening a node moves the focus to its panel. Ignored while typing in a box (`TYPING`), from another window, and during a run.

@@ -2868,10 +2868,14 @@ class NodeGraphUI:
         cv.bind("<Double-Button-1>", self._double)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             cv.bind(ev, self._context)
-        cv.bind("<Delete>", lambda e: self.delete_selected())
         for key in ("<Key-d>", "<Key-D>"):
             cv.bind(key, lambda e: self.toggle_bypass())
-        cv.bind("<BackSpace>", lambda e: self.delete_selected())
+        # Backspace / Delete remove the selected node (or wire) wherever
+        # the keyboard is -- opening a node hands the focus to its
+        # panel, so a binding on the strip alone never heard the key.
+        # Not while typing in a box, and not from another window.
+        for key in ("<BackSpace>", "<Delete>"):
+            self.app.bind_all(key, self._delete_key, add="+")
         cv.bind("<Configure>", lambda e: self.redraw())
         cv.bind("<MouseWheel>", self._wheel)
         self._bind_unlock()
@@ -5360,6 +5364,21 @@ class NodeGraphUI:
         self.status.pop(nid, None)
         self.redraw()
         self._block_refresh()
+
+    TYPING = ("Entry", "TEntry", "Text", "Spinbox", "TSpinbox",
+              "TCombobox", "Listbox")
+
+    def _delete_key(self, e):
+        w = e.widget
+        try:
+            if w.winfo_toplevel() is not self.app \
+                    or w.winfo_class() in self.TYPING:
+                return
+        except Exception:
+            return
+        if getattr(self.app, "_pipeline_state", None) is not None:
+            return                          # not while a run is on
+        self.delete_selected()
 
     def delete_selected(self):
         if self.sel_edge:
