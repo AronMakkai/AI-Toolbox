@@ -578,3 +578,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - `run`: every frame keeps all its channels; the chosen layer is copied into the main R, G, B (a single channel as grey, its own pixel type kept). A frame without the layer stops the run with what it does hold.
 - Panel `_exrselect_panel`: the Layer dropdown lists the layers of the frames that arrive (`_upstream_path`, at the playhead's frame, via `compare_view.layers_of`); empty until the node before it is rendered.
 - Use: + Branch → EXR Select → EXR Merge: the layer joins the stream under the Merge's name.
+
+## 2026-12-07 — AdjustMotionBlur / Retime: "Add as EXR layer"
+
+- `settings.motionblur.layer` / `settings.retime.layer`, OFF by default (these nodes exist to change the picture). On: `_write(..., layer)` leaves R, G, B as they came and adds the result as `motionblur.R/G/B` or `retime.R/G/B` (`motionblur_node.LAYER`). Retime: each new frame keeps the picture of the nearest source frame.
+- Frames that pass through untouched (nothing to blur) get no layer.

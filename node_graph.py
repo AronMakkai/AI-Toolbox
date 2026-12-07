@@ -4541,6 +4541,21 @@ class NodeGraphUI:
                      tip="Each in-between frame is made twice (once\n"
                          "mirrored) and averaged. Twice the time;\n"
                          "steadier on complex motion.")
+        lay = mb.LAYER["Retime" if retime else "AdjustMotionBlur"]
+        c = app._card(self.block_body, "Output")
+        self._p_tick(c, self.ADD_LAYER, opts["layer"],
+                     lambda v: put("layer", bool(v)),
+                     tip="Off: the result is the picture (the main\n"
+                         "R, G, B) \u2014 what the nodes after this\n"
+                         "one work on.\n\n"
+                         "On: the picture stays as it came in and the\n"
+                         f"result is added as {lay}.R / {lay}.G /\n"
+                         f"{lay}.B. See it with the viewport's Show\n"
+                         "dropdown."
+                         + ("\n\nRetime changes the number of frames:\n"
+                            "each new frame keeps the picture of the\n"
+                            "source frame nearest to it." if retime
+                            else ""))
 
     def _exrselect_panel(self, n, head, line):
         """EXR Select: which layer of what arrives becomes the picture."""

@@ -49,7 +49,10 @@ WEIGHTS = (("box", "Even (a real shutter)"), ("soft", "Soft (centre-weighted)"))
 SCALES = (("auto", "Auto"), ("1.0", "Full"), ("0.5", "Half (4K, big moves)"),
           ("0.25", "Quarter"))
 DEFAULTS = {"shutter": "180", "samples": "5", "weight": "box",
-            "scale": "auto", "tta": False}
+            "scale": "auto", "tta": False, "layer": False}
+# "Add as EXR layer": the result goes beside the picture under this
+# name (<name>.R / .G / .B), by the node that made it.
+LAYER = {"AdjustMotionBlur": "motionblur", "Retime": "retime"}
 LEGACY_STEPS = 8           # an older RIFE only halves: times snap to 1/8
 
 
@@ -66,6 +69,7 @@ def options(n):
             d[k] = DEFAULTS[k]
         d[k] = str(d[k])
     d["tta"] = bool(d["tta"])
+    d["layer"] = bool(d.get("layer"))
     return d
 
 
@@ -365,10 +369,11 @@ def _worker(job_path):
 
 
 # ── the node's side ─────────────────────────────────────────────────
-def _write(src, dst, rgb):
+def _write(src, dst, rgb, layer=None):
     """`src` EXR copied to `dst` with its R, G, B replaced by `rgb`
     (each in the type it had); every other channel and the header as
-    they were."""
+    they were. With `layer`: R, G, B stay as they were too, and `rgb`
+    is added as <layer>.R / .G / .B."""
     import Imath
     import depth_node as dn
     hdr, chans = dn.read_exr(src)
@@ -376,7 +381,8 @@ def _write(src, dst, rgb):
     for i, c in enumerate("RGB"):
         if c in chans:
             full = hdr["channels"][c].type.v == Imath.PixelType.FLOAT
-            extra[c] = (rgb[:, :, i], "float" if full else "half")
+            extra[f"{layer}.{c}" if layer else c] = (
+                rgb[:, :, i], "float" if full else "half")
     dn.add_channels(dst, hdr, chans, extra)
 
 
@@ -461,7 +467,9 @@ def run_times(app, src, out_dir, names, times, outs, chans_from, opts,
                 i, path = rest.split(" ", 1)
                 rgb = np.load(path).astype(np.float32)
                 _write(os.path.join(src, names[chans_from[int(i)]]),
-                       os.path.join(out_dir, outs[int(i)]), rgb)
+                       os.path.join(out_dir, outs[int(i)]), rgb,
+                       LAYER.get(label, "motionblur")
+                       if opts.get("layer") else None)
                 os.remove(path)
             if cancel and cancel():
                 p.kill()

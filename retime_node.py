@@ -30,7 +30,7 @@ SPEEDS = (("0.25", "0.25× (4× slower)"), ("0.5", "0.5× (2× slower)"),
           ("2", "2×"), ("2.5", "2.5× (60 → 24 fps)"),
           ("3", "3×"), ("4", "4×"), ("6", "6×"), ("8", "8×"))
 DEFAULTS = {"speed": "2", "shutter": "180", "samples": "5", "weight": "box",
-            "scale": "auto", "tta": False}
+            "scale": "auto", "tta": False, "layer": False}
 MAX_SAMPLES = 33
 
 
@@ -44,7 +44,9 @@ def options(n):
         d["speed"] = DEFAULTS["speed"]
     m = mb.options({"settings": {"motionblur": {
         k: d[k] for k in ("shutter", "samples", "weight", "scale", "tta")}}})
+    layer = bool(d.get("layer"))
     d.update(m)
+    d["layer"] = layer
     return d
 
 
