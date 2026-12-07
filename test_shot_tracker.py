@@ -685,12 +685,12 @@ class TestShotsThroughAScript(unittest.TestCase):
         self.assertEqual(open(first_frame(out["n2"])).read(),
                          "sh020:v1:1")                          # the plate, as it was
         self.assertEqual(ng.SHOT_SPECIFIC, {"smudge": "paint", "fixframes": "fixframes",
-                                            "sam": "sam"})
+                                            "samshot": "sam"})
 
     def test_sam3_runs_a_shots_saved_prompts_and_passes_others_through(self):
         root = storage()
         cfg = dict(stk.DEFAULTS, storage=root)
-        s, (sam,) = self._script("sam")
+        s, (sam,) = self._script("samshot")
         self.assertNotIn("points", json.dumps(s))               # never in the script
         a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
         b = stk.shot_context("SHOWA", "sq01", "sh020", "plate")
@@ -732,7 +732,7 @@ class TestShotsThroughAScript(unittest.TestCase):
         ok, out = self._run(s, app, shot=b, cfg=cfg)
         self.assertTrue(ok, app.logs)
         self.assertEqual([r[0] for r in app.sam_ran], ["person"])
-        self.assertEqual(ng.SHOT_ONLY, ("smudge", "sam"))
+        self.assertEqual(ng.SHOT_ONLY, ("smudge", "samshot"))
 
     def test_output_is_registered_in_shotgrid_only_when_asked(self):
         import unittest.mock as um
@@ -911,7 +911,7 @@ class TestShotMode(unittest.TestCase):
         cfg = dict(stk.DEFAULTS, storage=root)
         a = stk.shot_context("SHOWA", "sq01", "sh010", "plate")
         s = ng.new_script("t")
-        sam = ng.insert_after(s, "n1", "sam")["id"]
+        sam = ng.insert_after(s, "n1", "samshot")["id"]
         pnt = ng.insert_after(s, sam, "smudge")["id"]
         ng.save_sam_work(stk.work_file(cfg, a, sam, "sam"),
                          [{"name": "Car", "points": [(1.0, 2.0, 1)], "bbox": None}])
