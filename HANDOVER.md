@@ -302,6 +302,15 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## AdjustMotionBlur node (7 Dec 2026, nodes_optimised)
+ADW-Blur (main's `_tab_rife`, ~6k lines, not on the studio branches) rebuilt as an engine-native node: `motionblur_node.py`, type `motionblur`, in `ESTIMATORS` (folder `MotionBlur_vNN`), panel `_motionblur_panel`.
+- What was optimised: ONE worker under RIFE's venv Python (`~/RifeApp/venv/bin/python3 motionblur_node.py --worker job.json`) loads the model once and walks the clip (ADW-Blur spawned a process per pair per doubling); float EXR in/out, no 8-bit PNG cache; frames encoded for RIFE with a reversible curve `encode`/`decode` ((x/(1+x))^(1/2.2)), in-betweens decoded and averaged in LINEAR; exact timesteps on RIFE ≥ 3.9 (`model.inference(a, b, t, scale)`), halving to 1/8 on older; shared moments made once (`made` cache); OOM → flow-scale ladder 1 → 0.5 → 0.25.
+- `sample_plan(shutter°, samples, weight)` → centred offsets/weights; `moment(i, offset, count, steps)` → (k, f), clip ends clamp.
+- Worker reads EXR with cv2 (`OPENCV_IO_ENABLE_OPENEXR=1`); if it cannot ("E noexr"), the app hands it float16 .npy frames instead. Worker emits "F i path" per finished frame; the app writes the EXR at once (`_write`: source copied, R/G/B replaced in their own type, all else untouched) and deletes the .npy. Progress + Stop as Z Depth.
+- Not carried over from ADW-Blur: re-time / speed-up (a node keeps the frame count), motion mask, blend bias, caches, upscale. It only adds blur.
+- Install = Setup's existing RIFE row (`SETUP_ROW = False`, `SETUP_NAME = "RIFE"`); MIT.
+- Not verified: real RIFE (not installable in the sandbox — weights are on Google Drive). Tested with `weights=False` (a cross-fade stand-in under sys.executable). Tests: `TestAdjustMotionBlur`.
+
 ## Z Depth / Normals: install in Setup only, panels like the studios (7 Dec 2026)
 - `setup_models_card` now adds two rows to Setup → **Components** with the app's own `_step_ui` / `_step_set` (keys `ng_depth`, `ng_normals`; button command re-pointed after each `_step_set`: Install → `ensure()` in a thread, Working → re-check). The separate "Local models" card and the nodes' Model card / Download button (`_model_card`, `_model_download`) are gone. A run still fetches a missing model; the panel shows one amber line pointing to Setup while it is missing (`_p_missing`).
 - Panels rebuilt from module parts: `_p_combo` (app._combo + ⓘ tip), `_p_tick` (module-style tick + ⓘ); long explanations moved into tooltips; View buttons styled like the app's toggles (`_view_card(n, modes)`).

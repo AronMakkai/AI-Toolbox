@@ -63,6 +63,7 @@ NODE_TYPES = (
     ("smudge",    "Paint Studio",       "smudge"),
     ("depth",     "Z Depth",            None),
     ("normals",   "Normals",            None),
+    ("motionblur", "AdjustMotionBlur",  None),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -2127,7 +2128,8 @@ def _start_merge(app, st, n, cur):
 # (its module, the folder name its results go in). Licences: Video
 # Depth Anything Small Apache-2.0, MoGe-2 MIT (code and weights).
 ESTIMATORS = {"depth": ("depth_node", "Z_Depth"),
-              "normals": ("normals_node", "NORMALS")}
+              "normals": ("normals_node", "NORMALS"),
+              "motionblur": ("motionblur_node", "MotionBlur")}
 
 
 def estimator(t):
@@ -2614,7 +2616,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "samshot": ("SAM 3", "Shot"),
              "merge": ("EXR", "Merge"),
              "depth": ("Z Depth", "VDA Small"),
-             "normals": ("Normals", "MoGe-2 S")}
+             "normals": ("Normals", "MoGe-2 S"),
+             "motionblur": ("Adjust", "MotionBlur")}
 
 
 def block_type(t):
@@ -3927,6 +3930,8 @@ class NodeGraphUI:
             self._depth_panel(n, head, line, buttons, choose, entry, tick)
         elif t == "normals":
             self._normals_panel(n, head, line, buttons, choose, tick)
+        elif t == "motionblur":
+            self._motionblur_panel(n, head)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
                  "layer of the stream passing through.")
@@ -3989,7 +3994,8 @@ class NodeGraphUI:
             tk.Label(self.block_body, font=self.at.FSM, bg=self.at.BG,
                      fg="#DDAA44", anchor="w", justify="left", wraplength=380,
                      text="Model not installed — Setup → Components "
-                          f"→ {_LABEL[n['type']]} → Install."
+                          "→ " + getattr(estimator(n["type"]), "SETUP_NAME",
+                          _LABEL[n["type"]]) + " → Install."
                      ).pack(anchor="w", padx=16, pady=(0, 6))
 
     def _depth_panel(self, n, head, line, buttons, choose, entry, tick):
@@ -4146,6 +4152,56 @@ class NodeGraphUI:
                 self.__dict__.setdefault("render_btns", {})[key] = b
             except Exception:
                 pass
+
+    def _motionblur_panel(self, n, head):
+        """AdjustMotionBlur's settings."""
+        import motionblur_node as mb
+        app, nid = self.app, n["id"]
+        opts = mb.options(n)
+        head("AdjustMotionBlur", "Adds motion blur: RIFE makes the moments "
+             "between the frames, and each frame becomes the average of "
+             "what its shutter saw.")
+        self._p_missing(n)
+
+        def put(key, value):
+            st = dict(((n.get("settings") or {}).get("motionblur") or {}))
+            if key in st and st[key] == value:
+                return
+            st[key] = value
+            self.set_node(nid, settings={"motionblur": st})
+        c = app._card(self.block_body, "Shutter")
+        self._p_combo(c, "Shutter", mb.SHUTTERS, opts["shutter"],
+                      lambda v: put("shutter", v),
+                      tip="How long the shutter is open, centred on the\n"
+                          "frame. 180\u00b0 is half a frame \u2014 the film\n"
+                          "look. 360\u00b0 is a whole frame; more than that\n"
+                          "smears across neighbouring frames.\n\n"
+                          "It adds to the blur already in the picture;\n"
+                          "blur that is there cannot be taken away.")
+        self._p_combo(c, "Weighting", mb.WEIGHTS, opts["weight"],
+                      lambda v: put("weight", v),
+                      tip="Even: every moment counts the same, as with\n"
+                          "a real shutter.\n"
+                          "Soft: the middle of the exposure counts most\n"
+                          "\u2014 a gentler trail.")
+        c = app._card(self.block_body, "Quality")
+        self._p_combo(c, "Samples", mb.SAMPLES, opts["samples"],
+                      lambda v: put("samples", v),
+                      tip="How many moments are averaged for a frame.\n"
+                          "Too few shows as steps in a fast move; each\n"
+                          "extra one is another frame for RIFE to make.")
+        self._p_combo(c, "Flow scale", mb.SCALES, opts["scale"],
+                      lambda v: put("scale", v),
+                      tip="The size RIFE works out the motion at.\n"
+                          "Auto: full up to 2K, half above \u2014 RIFE's\n"
+                          "own advice for 4K. The picture itself is\n"
+                          "always full size. Out of memory steps it\n"
+                          "down by itself, and the log says so.")
+        self._p_tick(c, "TTA (slower, steadier)", opts["tta"],
+                     lambda v: put("tta", bool(v)),
+                     tip="Each in-between frame is made twice (once\n"
+                         "mirrored) and averaged. Twice the time;\n"
+                         "steadier on complex motion.")
 
     def _normals_panel(self, n, head, line, buttons, choose, tick):
         """Normals' settings."""
@@ -5129,6 +5185,8 @@ class NodeGraphUI:
                                "the left.",
                       "normals": "Normals \u2014 how they are written is on "
                                  "the left.",
+                      "motionblur": "AdjustMotionBlur \u2014 the shutter is "
+                                    "on the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
                       "input": "Input \u2014 what the script reads is on the "
@@ -8047,5 +8105,7 @@ def setup_models_card(app):
         app.after(300, pump)
 
     for t in ESTIMATORS:
+        if not getattr(estimator(t), "SETUP_ROW", True):
+            continue          # (installed by a row Setup already has)
         app._step_ui(comp, "ng_" + t, _LABEL[t], DESC.get(t, ""))
         check(t)

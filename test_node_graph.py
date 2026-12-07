@@ -1486,6 +1486,94 @@ class TestAddAsExrLayer(unittest.TestCase):
         self.assertEqual(calls, ["execute", "run"])
 
 
+class TestAdjustMotionBlur(unittest.TestCase):
+    """AdjustMotionBlur: ADW-Blur's idea as a node (RIFE in-betweens
+    averaged over a shutter), one worker, float, linear."""
+
+    def test_it_is_a_node(self):
+        import motionblur_node as mb
+        self.assertIn("motionblur", ng.ADDABLE)
+        self.assertEqual(ng._LABEL["motionblur"], "AdjustMotionBlur")
+        self.assertIs(ng.estimator("motionblur"), mb)
+        self.assertFalse(mb.SETUP_ROW)             # RIFE's row installs it
+        s, (d,) = chain("motionblur")
+        n = ng.node(s, d)
+        self.assertEqual(mb.options(n), mb.DEFAULTS)
+        a = ng.node_signature(s, d, "/in", None, "x", True, None)
+        n["settings"] = {"motionblur": {"shutter": "360", "samples": "99"}}
+        self.assertEqual(mb.options(n)["shutter"], "360")
+        self.assertEqual(mb.options(n)["samples"], "5")     # not offered
+        self.assertNotEqual(
+            a, ng.node_signature(s, d, "/in", None, "x", True, None))
+
+    def test_the_shutter_is_centred_and_sums_to_one(self):
+        import motionblur_node as mb
+        plan = mb.sample_plan(180, 5)
+        self.assertEqual([o for o, _w in plan],
+                         [-0.25, -0.125, 0.0, 0.125, 0.25])
+        self.assertAlmostEqual(sum(w for _o, w in plan), 1.0)
+        soft = mb.sample_plan(360, 5, "soft")
+        self.assertGreater(soft[2][1], soft[0][1])
+        self.assertEqual(mb.sample_plan(0, 5), [(0.0, 1.0)])
+        # the ends of the clip hold; a moment on a frame is the frame
+        self.assertEqual(mb.moment(0, -0.25, 6), (0, 0.0))
+        self.assertEqual(mb.moment(5, 0.25, 6), (5, 0.0))
+        self.assertEqual(mb.moment(2, 0.5, 6), (2, 0.5))
+        self.assertEqual(mb.moment(2, 1.0, 6), (3, 0.0))
+        self.assertEqual(mb.moment(2, 0.3, 6, steps=8), (2, 0.25))
+
+    def test_highlights_survive_the_trip_to_the_model(self):
+        import numpy as np
+        import motionblur_node as mb
+        x = np.array([0.0, 0.18, 1.0, 8.0, 60.0], np.float32)
+        e = mb.encode(x)
+        self.assertTrue(((e >= 0) & (e < 1)).all())
+        self.assertTrue(np.allclose(mb.decode(e), x, rtol=2e-3, atol=1e-5))
+
+    def test_a_run_blurs_the_picture_and_keeps_the_rest(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        import motionblur_node as mb
+
+        class App:
+            def _ups_raw_float(self, p):
+                return dn.exr_rgb(*dn.read_exr(p))
+        with tempfile.TemporaryDirectory() as src, \
+                tempfile.TemporaryDirectory() as out:
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            for i in range(4):
+                a = np.zeros((16, 32, 3), np.float32)
+                a[4:12, 2 + i * 6:10 + i * 6] = 4.0      # a bright box, moving
+                hdr = OpenEXR.Header(32, 16)
+                hdr["channels"] = {c: half for c in "RGBA"}
+                f = OpenEXR.OutputFile(os.path.join(src, f"p.{i:04d}.exr"), hdr)
+                f.writePixels(dict(
+                    {c: a[:, :, k].astype(np.float16).tobytes()
+                     for k, c in enumerate("RGB")},
+                    A=np.ones((16, 32), np.float16).tobytes()))
+                f.close()
+            names = sorted(os.listdir(src))
+            mb.run(App(), src, out, {"shutter": "360", "samples": "5"},
+                   log=lambda m: None, frame_files=lambda d: sorted(
+                       f for f in os.listdir(d) if f.endswith(".exr")),
+                   weights=False)                 # a cross-fade for RIFE
+            self.assertEqual(sorted(f for f in os.listdir(out)
+                                    if f.endswith(".exr")), names)
+            h0, c0 = dn.read_exr(os.path.join(src, names[1]))
+            h1, c1 = dn.read_exr(os.path.join(out, names[1]))
+            self.assertEqual(c1["A"], c0["A"])              # untouched
+            before, after = dn.exr_rgb(h0, c0), dn.exr_rgb(h1, c1)
+            self.assertLess(float(after.max()), float(before.max()))  # smeared
+            self.assertAlmostEqual(float(after.sum() / before.sum()), 1.0,
+                                   places=2)     # the light is all there
+            self.assertFalse(os.path.exists(os.path.join(out, ".work")))
+
+
 class TestPatienceNotice(unittest.TestCase):
     """Blip Blop from the graph: only when a node that will run has a
     fal.ai video model switched on."""
