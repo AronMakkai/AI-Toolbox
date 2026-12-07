@@ -546,3 +546,7 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 
 - On SAM 3 and SAM 3 – Shot the vs dropdown holds only `MASKED` and the new `INVERTED` ("Inverted mask over colour": everything but the element, over the Colour). No Previous node / upstream nodes there.
 - `_masked(..., invert)` does both; a preview carries its matte (`app._wipe_alpha_base`, set in `ai_toolbox.py` on main) so the inverted view works before a render too.
+
+## 2026-12-07 — SAM 3: no AI-Removal, no Out .MOV
+
+- In the graph `_sam_tools` hides the AI-Removal / Out .MOV row (`app._sam_removal_row`, handle added on main) and holds both variables off. The standalone module keeps them.

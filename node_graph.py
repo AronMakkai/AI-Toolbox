@@ -6125,6 +6125,16 @@ class NodeGraphUI:
         self._sam_text_only = not on
         self._sam_gate_clicks()
         self._sam_no_wipe()
+        # No AI-Removal and no Out .MOV in the graph: a SAM 3 node adds
+        # its mattes to the stream, nothing else. Both are held off, and
+        # their row is gone.
+        try:
+            for v in ("sam_removal_var", "sam_out_mov_var"):
+                if getattr(app, v).get():
+                    getattr(app, v).set(False)
+            app._sam_removal_row.pack_forget()
+        except Exception:
+            pass
         btns = [getattr(app, b, None) for b in self.SAM_PICK_BUTTONS]
         btns = [b for b in btns if b is not None]
         try:
