@@ -1,0 +1,157 @@
+# Builds the two installers on real machines and publishes them as the
+# "nodes-latest" pre-release:
+#   Studio-Toolbox-Nodes-Setup.exe      (Windows, Inno Setup)
+#   Studio-Toolbox-Nodes-Installer.dmg  (macOS, build_dmg.sh)
+# Each platform also runs the node-graph tests and opens the app once
+# (closed again after a few seconds) -- the check that it starts there.
+name: Build installers
+
+on:
+  push:
+    branches: [nodes_optimised]
+    paths-ignore: ["**.md", "tests_baseline.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: installers
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Python packages (no torch, start-up does not load it)
+        run: python -m pip install numpy pillow opencv-python-headless OpenEXR
+      - name: Node graph tests
+        run: python test_node_graph.py
+        continue-on-error: true
+        id: tests
+      - name: The app opens
+        run: |
+          python -c "import ai_toolbox as a; app = a.App(); app.after(6000, app.destroy); app.mainloop(); print('app opened and closed')"
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          $env:APP_VERSION = "1.0.${{ github.run_number }}"
+          & $iscc windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: The installer installs
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\Studio-Toolbox-Nodes-Setup.exe -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+          $d = Join-Path $env:LOCALAPPDATA "Programs\Studio Toolbox Nodes"
+          foreach ($f in "ai_toolbox.py","node_graph.py","compare_view.py","exrselect_node.py","launch.ps1","setup_python.ps1","AppIcon.ico") {
+            if (-not (Test-Path (Join-Path $d $f))) { Write-Error "missing after install: $f"; exit 1 }
+          }
+          if (Test-Path (Join-Path $d "test_node_graph.py")) { Write-Error "tests were installed"; exit 1 }
+          Write-Host "installed OK (exit $($p.ExitCode))"
+      - name: Test result
+        if: steps.tests.outcome == 'failure'
+        run: echo "::warning::Node graph tests failed on Windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Studio-Toolbox-Nodes-Setup.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Python packages
+        run: python -m pip install numpy pillow opencv-python-headless OpenEXR
+      - name: Node graph tests
+        run: python test_node_graph.py
+        continue-on-error: true
+        id: tests
+      - name: The app opens
+        run: |
+          python -c "import ai_toolbox as a; app = a.App(); app.after(6000, app.destroy); app.mainloop(); print('app opened and closed')"
+      - name: Build the DMG
+        run: |
+          chmod +x build_dmg.sh
+          ./build_dmg.sh
+          ls -la *.dmg
+          hdiutil attach Studio-Toolbox-Nodes-Installer.dmg -mountpoint /tmp/stn -nobrowse
+          ls /tmp/stn/Studio-Toolbox-Nodes.app/Contents/Resources/
+          for f in ai_toolbox.py node_graph.py compare_view.py exrselect_node.py motionblur_node.py; do
+            test -f "/tmp/stn/Studio-Toolbox-Nodes.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
+          done
+          hdiutil detach /tmp/stn
+      - name: Test result
+        if: steps.tests.outcome == 'failure'
+        run: echo "::warning::Node graph tests failed on macOS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: Studio-Toolbox-Nodes-Installer.dmg
+
+  # The whole first-run path on a clean Windows machine: the one-time
+  # Python setup (Miniforge, the env, torch...), then the Start-menu
+  # launcher opening the app. Slow (10+ min), and it does not hold up
+  # the installers.
+  windows-first-run:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The two scripts parse
+        shell: pwsh
+        run: |
+          foreach ($f in "windows\setup_python.ps1","windows\launch.ps1") {
+            $err = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$err) | Out-Null
+            if ($err) { $err | ForEach-Object { Write-Error "$f : $_" }; exit 1 }
+          }
+          "both parse"
+      - name: One-time Python setup
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup_python.ps1 -OpenApp
+          $py = Get-Content "$env:USERPROFILE\.ai_toolbox\python"
+          "remembered: $py"
+          & $py -c "import torch, cv2, numpy, PIL, OpenEXR; print('imports OK, torch', torch.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $py -c "import shutil; print('ffmpeg:', shutil.which('ffmpeg')); print('git:', shutil.which('git'))"
+      - name: The launcher opens the app
+        shell: powershell
+        run: |
+          Get-Process pythonw -ErrorAction SilentlyContinue | Stop-Process -Force
+          powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File windows\launch.ps1
+          Start-Sleep -Seconds 25
+          $p = Get-Process pythonw -ErrorAction SilentlyContinue
+          "--- app_errors.log"; Get-Content "$env:USERPROFILE\.ai_toolbox\app_errors.log" -ErrorAction SilentlyContinue | Select-Object -Last 30
+          if (-not $p) { Write-Error "the app is not running 25 s after the launcher"; exit 1 }
+          "app running: pid $($p.Id)"
+          $p | Stop-Process -Force
+
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: out, merge-multiple: true}
+      - name: Publish as the nodes-latest pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la out
+          gh release delete nodes-latest --yes --cleanup-tag || true
+          gh release create nodes-latest out/* \
+            --target "${{ github.sha }}" --prerelease \
+            --title "Studio Toolbox Nodes - latest build (${GITHUB_SHA::7})" \
+            --notes "Built from nodes_optimised at ${GITHUB_SHA::7}, run ${{ github.run_number }}.
+
+          Windows: run Studio-Toolbox-Nodes-Setup.exe (SmartScreen: More info -> Run anyway).
+          Mac: open the DMG, drag the app to Applications, run Fix Permissions.command.
+          Both: the first launch offers a one-time Python setup (10-20 min)."

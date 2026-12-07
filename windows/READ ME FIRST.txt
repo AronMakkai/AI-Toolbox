@@ -1,0 +1,46 @@
+STUDIO TOOLBOX NODES - INSTALL (Windows)
+========================================
+
+1. RUN THE INSTALLER
+   Double-click Studio-Toolbox-Nodes-Setup.exe. It installs for your
+   user only (no administrator password) into
+       %LOCALAPPDATA%\Programs\Studio Toolbox Nodes
+   and adds "Studio Toolbox Nodes" to the Start menu.
+
+   The installer is not signed with a paid code-signing certificate,
+   so Windows may say "Windows protected your PC". Click
+   "More info", then "Run anyway".
+
+2. PYTHON (one time, automatic)
+   At the end of the installer, leave "Set up Python now" ticked.
+   A window installs a private Python with every library into
+   %USERPROFILE%\.ai_toolbox (a few GB, 10-20 minutes, nothing else
+   on the PC is touched) and opens the app when it is done.
+   With an Nvidia graphics card, torch is installed for CUDA, so the
+   local models run on the GPU. Without one they run on the CPU.
+
+   Skipped it? Start menu -> "Set Up Python", or just open the app:
+   it offers the setup when it finds no Python.
+
+3. FIRST RUN - SETUP PAGE
+   Open Setup (top right) and press Install for the parts you use:
+      RIFE          - Fix Missing Frames, AdjustMotionBlur, Retime
+      Real-ESRGAN   - local upscaler
+      SAM 3         - segmentation (asks for a Hugging Face token)
+      Z Depth / Normals
+   For the fal.ai cloud models enter a fal.ai key on the same page.
+
+IF THE APP DOES NOT OPEN
+   What it printed is in %USERPROFILE%\.ai_toolbox\app_errors.log.
+
+UPDATING
+   Run the new installer over the old one. Your settings, the Python
+   in .ai_toolbox and the model installs in %USERPROFILE%\RifeApp are
+   kept.
+
+UNINSTALLING
+   Settings -> Apps -> Studio Toolbox Nodes -> Uninstall. The Python
+   and the models stay in .ai_toolbox and RifeApp; delete those two
+   folders to remove them too.
+
+Questions: Aron Makkai

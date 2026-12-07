@@ -81,13 +81,16 @@ else
     echo "No AppIcon.icns found -- shipping without a custom icon"
 fi
 
-cp "$TOOLBOX" "$APP/Contents/Resources/ai_toolbox.py"
-[ -f "$DIR/pipeline.py" ] && cp "$DIR/pipeline.py" "$APP/Contents/Resources/pipeline.py"
-# The node graph that replaces the tab bar on this branch: ai_toolbox.py
-# picks it up simply by finding it beside itself.
-cp "$DIR/node_graph.py" "$APP/Contents/Resources/node_graph.py"
-# Shots, shared storage and ShotGrid for the node graph.
-cp "$DIR/shot_tracker.py" "$APP/Contents/Resources/shot_tracker.py"
+# Every .py of the app (not the tests): ai_toolbox.py, the node graph,
+# the viewer, every node module (Z Depth, Normals, AdjustMotionBlur,
+# Retime, EXR Select ...). Listing them by name went stale every time a
+# node was added -- a build then opened with nodes missing.
+n=0
+for f in "$DIR"/*.py; do
+    case "$(basename "$f")" in test_*) continue ;; esac
+    cp "$f" "$APP/Contents/Resources/"; n=$((n+1))
+done
+echo "$n Python files included"
 # The studio's own tracker values (ShotGrid key ...): not in git; goes
 # into the app when the file is here beside this script.
 if [ -f "$DIR/tracker_site.json" ]; then
@@ -278,4 +281,5 @@ echo "Done — $DMG_NAME"
 echo "    Open DMG → drag Studio-Toolbox-Nodes to Applications →"
 echo "    double-click 'Fix Permissions.command' (or follow READ ME FIRST) → launch"
 echo ""
-open "$DIR"
+# (Not on a build server: nobody to show the folder to.)
+if [ -z "${CI:-}" ]; then open "$DIR"; fi

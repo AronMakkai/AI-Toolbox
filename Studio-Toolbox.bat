@@ -22,11 +22,18 @@ if not exist "%SCRIPT%" (
 
 set "PYTHON="
 
+:: The Python the one-time setup (windows\setup_python.ps1) installed
+:: and remembered comes first.
+if exist "%USERPROFILE%\.ai_toolbox\python" (
+    set /p REMEMBERED=<"%USERPROFILE%\.ai_toolbox\python"
+    if exist "!REMEMBERED!" set "PYTHON=!REMEMBERED!"
+)
+
 :: Try, in order: an active conda env, then common install locations,
 :: then whatever "python" resolves to on PATH -- checking each one
 :: actually has the real dependencies installed before accepting it,
 :: not just that a python.exe exists.
-if defined CONDA_PREFIX (
+if not defined PYTHON if defined CONDA_PREFIX (
     call :try_python "%CONDA_PREFIX%\python.exe"
 )
 if not defined PYTHON call :try_python "%USERPROFILE%\miniconda3\python.exe"
