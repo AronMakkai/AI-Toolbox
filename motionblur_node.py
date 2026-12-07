@@ -36,7 +36,9 @@ import sys
 import threading
 
 RIFE_DIR = os.path.expanduser("~/RifeApp/practical-RIFE")
-RIFE_PY = os.path.expanduser("~/RifeApp/venv/bin/python3")
+RIFE_PY = os.path.expanduser(
+    r"~\RifeApp\venv\Scripts\python.exe" if os.name == "nt"
+    else "~/RifeApp/venv/bin/python3")
 SETUP_ROW = False          # (its install is the RIFE row Setup already has)
 SETUP_NAME = "RIFE"
 
