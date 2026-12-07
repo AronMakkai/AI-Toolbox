@@ -496,6 +496,13 @@ class App(tk.Tk):
         self._prog_label = tk.Label(bar_frame, text="", font=FM,
                                     bg="#0D0D0D", fg=G, anchor="w")
         self._prog_label.pack(side="left", padx=(10, 8))
+        # Shown only while the app is waiting on fal.ai (_fal_hold_*):
+        # stops waiting, whichever module or node sent the job.
+        self._fal_cancel_btn = tk.Label(
+            bar_frame, text="\u2715  Cancel fal render", font=FSM,
+            bg="#2A0A0A", fg="#FF4444", padx=10, pady=3, cursor="hand2")
+        self._fal_cancel_btn.bind("<Button-1>",
+                                  lambda e: self._fal_cancel_all())
         cv_wrap = tk.Frame(bar_frame, bg="#0D0D0D")
         cv_wrap.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=7)
         self._prog_dither = self._dither_bar(cv_wrap, rows=6, cell=3,
@@ -548,6 +555,8 @@ class App(tk.Tk):
         self._fal_hold_n = n
         if n != 1:
             return
+        self._fal_cancel_req = False
+        self._fal_cancel_show(True)
         import time as _t
         self._fal_hold_t0 = _t.time()
         bar = getattr(self, "_prog_dither", None)
@@ -560,12 +569,71 @@ class App(tk.Tk):
         self._fal_hold_n = n
         if n:
             return
+        self._fal_cancel_show(False)
         bar = getattr(self, "_prog_dither", None)
         if bar is not None and hasattr(bar, "hold"):
             bar.hold(False)
         lbl = getattr(self, "_prog_label", None)
         if lbl is not None:
             lbl.configure(text=getattr(self, "_prog_last_label", ""))
+
+    # ── Cancel fal render ────────────────────────────────────────────
+    # The modules' own cancel flags, all raised by the one button (only
+    # the one whose job is out is looking at its flag at the time).
+    FAL_CANCEL_FLAGS = ("_usc_cancel", "_ups_cancel", "_det_cancel",
+                        "_ip_vace_cancel")
+    _fal_cancel_req = False
+
+    def _fal_cancel_show(self, on):
+        b = self.__dict__.get("_fal_cancel_btn")
+        if b is None:
+            return
+        try:
+            if on:
+                b.configure(text="\u2715  Cancel fal render", fg="#FF4444")
+                if not b.winfo_ismapped():
+                    b.pack(side="right", padx=(0, 10), before=b.master.
+                           pack_slaves()[-1])
+            else:
+                b.pack_forget()
+        except Exception:
+            pass
+
+    def _fal_cancel_all(self, ask=True):
+        """Stop waiting on the fal.ai job that is out, wherever it was
+        sent from: every fal wait (_fal_call_with_watchdog) gives up at
+        its next poll, the module that sent it stops, and so does a
+        node-graph run (its hooks). fal may still finish -- and charge
+        for -- work it had already started."""
+        if not getattr(self, "_fal_hold_n", 0):
+            return False
+        if ask:
+            from tkinter import messagebox as _mb
+            try:
+                if not _mb.askyesno(
+                        "Cancel fal render",
+                        "Stop waiting for the fal.ai render?\n\nWhat fal "
+                        "has already started may still finish on their "
+                        "side, and be charged."):
+                    return False
+            except Exception:
+                pass
+        self._fal_cancel_req = True
+        for flag in self.FAL_CANCEL_FLAGS:
+            setattr(self, flag, True)
+        for hook in list(getattr(self, "_fal_cancel_hooks", ()) or ()):
+            try:
+                hook()
+            except Exception:
+                pass
+        b = self.__dict__.get("_fal_cancel_btn")
+        if b is not None:
+            b.configure(text="Cancelling\u2026", fg="#888888")
+        try:
+            self._prog_last_label = "cancelling the fal.ai render"
+        except Exception:
+            pass
+        return True
 
     def _fal_hold_text(self, label):
         """The bar's label while held: whose turn it is, and for how
@@ -601,6 +669,7 @@ class App(tk.Tk):
         if value is not None and value < 0:
             # a reset ends any fal hold along with everything else
             self._fal_hold_n = 0
+            self._fal_cancel_show(False)
         self._prog_last_label = label
         if getattr(self, "_fal_hold_n", 0):
             label = self._fal_hold_text(label)
@@ -23233,7 +23302,7 @@ def cs_convert(a, src, dst):
     VACE_FAL_UPLOAD_TIMEOUT_S = 6 * 60
     VACE_FAL_HEARTBEAT_S = 60   # how often to reassure the person we're
                                 # still waiting, once fal's own logs stop
-    VACE_FAL_POLL_S = 5         # how often cancellation is re-checked
+    VACE_FAL_POLL_S = 1         # how often cancellation is re-checked
 
     VACE_FAL_HARD_CAP_S = 4 * 60 * 60   # a job that keeps talking may run this long
 
@@ -23303,7 +23372,8 @@ def cs_convert(a, src, dst):
 
         threading.Thread(target=_run, daemon=True).start()
         while True:
-            if cancel_check is not None and cancel_check():
+            if (cancel_check is not None and cancel_check()) \
+                    or getattr(self, "_fal_cancel_req", False):
                 if on_log:
                     on_log(f"Cancelled \u2014 no longer waiting on "
                           f"{label} (the request may still finish on "

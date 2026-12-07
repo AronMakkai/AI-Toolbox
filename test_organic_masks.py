@@ -22522,5 +22522,41 @@ class TestFixFramesMarkers(unittest.TestCase):
         App._tickbox_draw(CV(), False, 14)
         self.assertEqual(calls[1:], [("box", "#FFFFFF", "#000000")])
 
+
+class TestFalCancel(unittest.TestCase):
+    """One "Cancel fal render" button for every fal.ai wait."""
+
+    def test_the_button_stops_any_fal_wait(self):
+        import threading, time
+        app = App.__new__(App)
+        app.VACE_FAL_POLL_S = 0.05
+        app._fal_hold_n = 1
+        hooked = []
+        app._fal_cancel_hooks = [lambda: hooked.append(1)]
+        gate = threading.Event()
+        threading.Timer(0.2, lambda: app._fal_cancel_all(ask=False)).start()
+        t0 = time.time()
+        with self.assertRaises(RuntimeError):
+            app._fal_call_with_watchdog_inner(
+                lambda: gate.wait(5), None, None, 60, "fal-test")
+        gate.set()
+        self.assertLess(time.time() - t0, 2)
+        self.assertTrue(app._usc_cancel and app._ups_cancel
+                        and app._det_cancel and app._ip_vace_cancel)
+        self.assertEqual(hooked, [1])
+
+    def test_nothing_to_cancel_when_nothing_is_out(self):
+        app = App.__new__(App)
+        app._fal_hold_n = 0
+        self.assertFalse(app._fal_cancel_all(ask=False))
+        self.assertFalse(app._fal_cancel_req)
+
+    def test_the_button_shows_only_while_waiting(self):
+        import inspect
+        self.assertIn("_fal_cancel_show(True)",
+                      inspect.getsource(App._fal_hold_begin))
+        self.assertIn("_fal_cancel_show(False)",
+                      inspect.getsource(App._fal_hold_end))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
