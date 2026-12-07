@@ -38636,32 +38636,15 @@ def cs_convert(a, src, dst):
         _exr_row = tk.Frame(c3, bg=S); _exr_row.pack(fill="x", pady=(0,4))
         tk.Label(_exr_row, text="EXR", font=FSM, bg=S, fg=G,
                  width=8, anchor="w").pack(side="left")
-        tk.Label(_exr_row, text="Single-layer  (RGBA, combined α)",
+        tk.Label(_exr_row, text="A = Object 1  ·  more objects: a channel each, by name",
                  font=FSM, bg=S, fg="#555555").pack(side="left")
 
         self.sam_exr_single_var = tk.BooleanVar(value=True)  # always True — single layer is default
-        _exr_row2 = tk.Frame(c3, bg=S); _exr_row2.pack(fill="x", pady=(0,6))
-        tk.Label(_exr_row2, text="", width=8, bg=S).pack(side="left")
-        # ("Add as EXR layer": the name every node uses for data added
-        # beside the picture; on by default, as in the others.)
+        # No "Add as EXR layer" tick here: it is not a choice. A is
+        # Object 1's matte; every further object gets a channel of its
+        # own, named for the object. (The variable stays for scripts
+        # saved with it.)
         self.sam_exr_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(_exr_row2, text="Add as EXR layer",
-            variable=self.sam_exr_var,
-            bg=S, fg=LAYER_FG, selectcolor="#222222",
-            activebackground=S, activeforeground=LAYER_FG,
-            font=LAYER_FONT, bd=0).pack(side="left")
-        _exr_info = tk.Label(_exr_row2, text="ⓘ", font=FSM, bg=S,
-            fg="#555555", cursor="hand2")
-        _exr_info.pack(side="left", padx=(4,0))
-        _info_popup(
-            "Single-layer EXR is always written:\n"
-            "  R, G, B  — original colour\n"
-            "  A        — additive sum of all masks\n\n"
-            "Add as EXR layer adds one named channel per object:\n"
-            "  object_1, object_2, …\n\n"
-            "Load in Nuke with Read → Shuffle to access\n"
-            "each object mask independently."
-        )(_exr_info)
 
         # ── AI-Removal + Out .MOV on same row ────────────────────────────
         _bottom_row = tk.Frame(c3, bg=S)
@@ -41705,14 +41688,17 @@ if __name__ == '__main__':
                                      obj_mask_dirs=None,
                                      multi=False):
         """Write one EXR per frame into SAM_EXR/.
-        Always includes R,G,B,A (A = max of all object masks).
-        multi=True adds one named channel per object on top.
+        R, G, B = the picture; A = Object 1's matte; every further
+        object is a channel of its own, named for the object.
+        (`multi` is no longer a choice and is ignored.)
         Returns True on success, False on failure.
         """
         import subprocess, shutil
-        mode = "multi-layer" if multi else "single-layer"
         self.log(self.sam_log_txt,
-            f"Writing {mode} EXR — {len(objects)} object(s)…", "hi")
+            f"Writing EXR — {len(objects)} object(s): A"
+            + ("" if len(objects) < 2 else
+               " + a channel for each of the other "
+               f"{len(objects) - 1}") + "…", "hi")
 
         if obj_mask_dirs is None:
             obj_mask_dirs = {active_obj: sam_out}
@@ -41741,7 +41727,17 @@ if __name__ == '__main__':
         if _cs_out != _cs_in:
             self.log(self.sam_log_txt, f"RGB written as {self._cs_name(_cs_out)} "
                      f"(source {self._cs_name(_cs_in)}).", "dim")
-        obj_names = [o["name"].replace(" ", "_").lower() for o in objects]
+        import re as _re
+        obj_names = []
+        for _i, o in enumerate(objects):
+            # a channel name: letters, digits and _ only, never one the
+            # picture already uses, never the same twice
+            _n = _re.sub(r"[^0-9a-z_]+", "_",
+                         str(o.get("name", "")).strip().lower()).strip("_") \
+                or f"object_{_i + 1}"
+            if _n in ("r", "g", "b", "a", "z") or _n in obj_names:
+                _n = f"{_n}_{_i + 1}"
+            obj_names.append(_n)
         obj_dirs  = [obj_mask_dirs.get(i, "") for i in range(len(objects))]
 
         merger = """
@@ -41852,19 +41848,16 @@ for fi, fname in enumerate(frames):
         if cs_in and cs_out and cs_in != cs_out:
             rgb = cs_convert(np.maximum(rgb, 0), cs_in, cs_out)
 
-    # Combined alpha = max across all objects
-    combined_a = np.zeros((h, w), np.float32)
-    for m in masks:
-        if m is not None:
-            combined_a = np.maximum(combined_a, m)
-
     safe_msks = [m if m is not None else np.zeros((h, w), np.float32)
                  for m in masks]
 
     base     = os.path.splitext(fname)[0]
     out_path = os.path.join(exr_dir, base + "_SAM.exr")
 
-    chan_names = ["R","G","B","A"] + (obj_names if do_multi else [])
+    # A = Object 1's matte. Each object after it: a channel of its
+    # own, named for the object.
+    extra = list(zip(obj_names[1:], safe_msks[1:]))
+    chan_names = ["R","G","B","A"] + [n for n, _m in extra]
     hdr = OpenEXR.Header(w, h)
     hdr["channels"] = {{n: Imath.Channel(FT) for n in chan_names}}
     exr = OpenEXR.OutputFile(out_path, hdr)
@@ -41872,11 +41865,10 @@ for fi, fname in enumerate(frames):
         "R": to_bytes(rgb[:,:,0]),
         "G": to_bytes(rgb[:,:,1]),
         "B": to_bytes(rgb[:,:,2]),
-        "A": to_bytes(combined_a),
+        "A": to_bytes(safe_msks[0]),
     }}
-    if do_multi:
-        for name, m in zip(obj_names, safe_msks):
-            data[name] = to_bytes(m)
+    for name, m in extra:
+        data[name] = to_bytes(m)
     exr.writePixels(data)
     exr.close()
     print(f"Frame {{fi+1}}/{{len(frames)}}: {{base}}")
