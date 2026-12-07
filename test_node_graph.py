@@ -1893,5 +1893,40 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(view.target_id(c), ng.the(s, "input")["id"])
         self.assertEqual(view.choices(a), [("Input", ng.the(s, "input")["id"])])
 
+
+class TestStopStopsEverything(unittest.TestCase):
+    def test_stop(self):
+        class Proc:
+            ended = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.ended = True
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        said = []
+        ui.say = lambda m, err=False: said.append(m)
+        fal = []
+        app = type("A", (), {})()
+        app._pipeline_state = {"queue": ["x"]}
+        app._sam_proc = Proc()
+        app._fal_hold_n = 1
+        app._fal_cancel_all = lambda ask=True: fal.append(ask)
+        ui.app = app
+        ui._shots_queue = ["sh020"]
+        ui.stop_run()
+        self.assertTrue(app._pipeline_state["cancel"])
+        self.assertEqual(ui._shots_queue, [])
+        self.assertTrue(app._sam_proc.ended)
+        self.assertEqual(fal, [False])                # no question asked
+        for flag in ("_usc_cancel", "_ups_cancel", "_det_cancel",
+                     "_organic_cancel", "_sm_run_cancel"):
+            self.assertTrue(getattr(app, flag), flag)
+        idle = type("A", (), {"_pipeline_state": None})()
+        ui.app, ui._shots_queue = idle, []
+        ui.stop_run()
+        self.assertEqual(said[-1], "Nothing is running.")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

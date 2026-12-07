@@ -6161,15 +6161,54 @@ class NodeGraphUI:
             if h is not None:
                 cv.bind(seq, gate(h))
 
+    # Every module's own "stop after the frame in hand" flag.
+    STOP_FLAGS = ("_usc_cancel", "_ups_cancel", "_det_cancel",
+                  "_organic_cancel", "_sm_run_cancel", "_ip_vace_cancel",
+                  "_rife_cancel", "_usc_prev_cancelled",
+                  "_ups_prev_cancelled", "_det_prev_cancelled")
+
     def stop_run(self):
-        """Stop the run: a Z Depth stops at once; any other node
-        finishes the step it is on, and nothing after it runs."""
-        st = self.app._pipeline_state
-        if st is None:
+        """Stop: everything that is rendering stops. The script run and
+        the shots still queued (Run on shots); Z Depth, Normals,
+        AdjustMotionBlur and Retime at once; SAM 3's process is ended;
+        a wait on fal.ai is given up; the studios stop after the frame
+        in hand; previews too. (MOV -> EXR and Fix Missing Frames have
+        no way to be interrupted: they finish their step, and nothing
+        after them runs.)"""
+        app = self.app
+        st = app._pipeline_state
+        busy = st is not None
+        if st is not None:
+            st["cancel"] = True
+        q = self.__dict__.get("_shots_queue")
+        if q:
+            busy = True
+            del q[:]
+        for flag in self.STOP_FLAGS:
+            try:
+                setattr(app, flag, True)
+            except Exception:
+                pass
+        try:                                   # SAM 3: its own process
+            proc = getattr(app, "_sam_proc", None)
+            if proc is not None and proc.poll() is None:
+                busy = True
+                proc.terminate()
+        except Exception:
+            pass
+        try:                                   # anything out at fal.ai
+            if getattr(app, "_fal_hold_n", 0):
+                busy = True
+                app._fal_cancel_all(ask=False)
+        except Exception:
+            pass
+        for name in ("_usc_previewing", "_ups_previewing", "_det_previewing",
+                     "_organic_running", "_usc_running", "_ups_running",
+                     "_det_running", "_sm_running"):
+            busy = busy or bool(getattr(app, name, False))
+        if not busy:
             return self.say("Nothing is running.")
-        st["cancel"] = True
-        self.say("Stopping\u2026 (a module part-way through finishes its "
-                 "step first)")
+        self.say("Stopping every render\u2026")
 
     def frames_notice(self, text):
         """A small pop-up saying why a Render is doing more than the
