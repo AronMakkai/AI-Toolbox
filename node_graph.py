@@ -3948,14 +3948,57 @@ class NodeGraphUI:
                  if src else "Nothing is wired to the layer input yet: drag a "
                              "branch's right dot onto this node's lower dot.")
 
+    # ── Z Depth / Normals: panels built from the modules' own parts ──
+    # (app._card, app._combo with its (i) tip, the modules' tick box):
+    # short labels, the explanation behind the (i), as in every studio.
+    def _p_combo(self, c, label, table, value, apply, tip=None):
+        names = dict(table)
+        v = self.app._combo(c, label, [t for _k, t in table],
+                            default=names.get(str(value)), tip=tip, width=24)
+        back = {t: k for k, t in table}
+        v.trace_add("write", lambda *_: apply(back[v.get()]))
+        self._block_vars[label] = v
+        return v
+
+    def _p_tick(self, c, text, value, apply, tip=None):
+        app, at = self.app, self.at
+        row = tk.Frame(c, bg=at.S)
+        row.pack(fill="x", pady=2)
+        v = tk.BooleanVar(value=bool(value))
+        tk.Checkbutton(row, text=text, variable=v, bg=at.S, fg=at.W,
+                       selectcolor="#222222", activebackground=at.S,
+                       activeforeground=at.W, font=at.FSM, bd=0,
+                       highlightthickness=0,
+                       command=lambda: apply(v.get())).pack(side="left")
+        if tip:
+            i = tk.Label(row, text="ⓘ", font=at.FSM, bg=at.S,
+                         fg="#555555", cursor="hand2")
+            i.pack(side="left", padx=(6, 0))
+            app._tooltip(tip)(i)
+        self._block_vars[text] = v
+        return v
+
+    def _p_missing(self, n):
+        """One line when the node's model is not installed yet (the
+        install is in Setup & Install; a run fetches it if need be)."""
+        try:
+            ready, _said = estimator(n["type"]).status()
+        except Exception:
+            ready = True
+        if not ready:
+            tk.Label(self.block_body, font=self.at.FSM, bg=self.at.BG,
+                     fg="#DDAA44", anchor="w", justify="left", wraplength=380,
+                     text="Model not installed — Setup → Components "
+                          f"→ {_LABEL[n['type']]} → Install."
+                     ).pack(anchor="w", padx=16, pady=(0, 6))
+
     def _depth_panel(self, n, head, line, buttons, choose, entry, tick):
-        """Z Depth's settings, the Z view, and the model."""
+        """Z Depth's settings."""
         import depth_node as dn
-        app, nid = self.app, n["id"]
+        app, at, nid = self.app, self.at, n["id"]
         opts = dn.options(n)
-        head("Z Depth — Video Depth Anything Small",
-             "Depth for every frame, steady from frame to frame, as a Z "
-             "channel. It runs on this computer; nothing is uploaded.")
+        head("Z Depth", "Depth for every frame, as a Z channel.")
+        self._p_missing(n)
 
         def put(key, value):
             st = dict(((n.get("settings") or {}).get("depth") or {}))
@@ -3964,25 +4007,24 @@ class NodeGraphUI:
                 st.update({k: opts[k] for k in ("layer", "convention")})
             st.pop("output", None)        # ("layer" says it now)
             st.setdefault("layer", opts["layer"])
+            if st.get(key, opts.get(key)) == value and key in st:
+                return
             st[key] = value
             self.set_node(nid, settings={"depth": st})
-
-        def pick(c, label, table, key):
-            names = dict(table)
-            choose(c, label, [v for _k, v in table],
-                   names.get(str(opts[key]), names[str(dn.DEFAULTS[key])]),
-                   lambda v: put(key, {b: a for a, b in table}[v]))
-        c = app._card(self.block_body, "Values")
-        pick(c, "Values", dn.CONVENTIONS, "convention")
-        line(c, "Normalised near = 1 is "
-                "ZDefocus's “far = 0”. 1/Z and Distance put the clip's "
-                "nearest point at Near and its farthest at Far, in scene "
-                "units — a consistent depth, not a measured one.")
-        c = app._card(self.block_body, "Near / Far")
-        at = self.at
+        c = app._card(self.block_body, "Depth")
+        self._p_combo(c, "Values", dn.CONVENTIONS, opts["convention"],
+                      lambda v: put("convention", v),
+                      tip="What the Z channel holds.\n\n"
+                          "Normalised, near = 1: 0–1 over the whole\n"
+                          "clip. This is ZDefocus's “far = 0”.\n\n"
+                          "1/Z and Distance: the clip's nearest point\n"
+                          "is put at Near and its farthest at Far, in\n"
+                          "scene units. A consistent depth, not a\n"
+                          "measured one — the model knows near from\n"
+                          "far, not metres.")
         for key, label in (("near", "Near"), ("far", "Far")):
             row = tk.Frame(c, bg=at.S)
-            row.pack(fill="x")
+            row.pack(fill="x", pady=2)
             tk.Label(row, text=label, font=at.FSM, bg=at.S, fg=at.G, width=12,
                      anchor="w").pack(side="left")
 
@@ -3995,37 +4037,51 @@ class NodeGraphUI:
                     return
                 if x > 0 and x != float(opts[key]):
                     put(key, x)
-            entry(row, f"{opts[key]:g}", apply)
-        tick(c, "Sky = far: nothing is farther than Far (off: the sky is "
-                "infinitely far)", opts["sky_far"],
-             lambda v: put("sky_far", bool(v)))
+            v = tk.StringVar(value=f"{opts[key]:g}")
+            e = tk.Entry(row, textvariable=v, font=at.FSM, bg="#0D0D0D",
+                         fg=at.W, insertbackground=at.W, relief="flat",
+                         highlightthickness=1, highlightbackground=at.BD,
+                         width=10)
+            e.pack(side="left", padx=4, ipady=2)
+            e.bind("<Return>", lambda _e, v=v, a=apply: a(v.get()))
+            e.bind("<FocusOut>", lambda _e, v=v, a=apply: a(v.get(), quiet=True))
+        self._p_tick(c, "Sky = far", opts["sky_far"],
+                     lambda v: put("sky_far", bool(v)),
+                     tip="On: nothing is farther than Far.\n"
+                         "Off: what lies beyond the clip's far end\n"
+                         "(the sky) is infinitely far.")
         c = app._card(self.block_body, "Quality")
-        pick(c, "Detail", dn.QUALITY, "size")
-        pick(c, "Temporal", dn.TEMPORAL, "temporal")
-        tick(c, "Edge refine: depth edges follow the plate's own edges at "
-                "full resolution", opts["edge"], lambda v: put("edge", bool(v)))
-        line(c, "Temporal off works frame by frame (each frame scaled on its "
-                "own): for stills, or cuts inside the clip; it can flicker. "
-                "Finer detail is slower and needs more memory.")
-        self._view_card(n, line, (("rgb", "Picture"), ("z", "Z grey"),
-                                  ("heat", "Z heat")),
-                        "What the viewer shows of this node's result (render "
-                        "it first). Under the picture: the frame's nearest "
-                        "and farthest Z.")
+        self._p_combo(c, "Detail", dn.QUALITY, opts["size"],
+                      lambda v: put("size", v),
+                      tip="The size the model looks at the frame.\n"
+                          "Finer is slower and needs more memory.")
+        self._p_combo(c, "Temporal", dn.TEMPORAL, opts["temporal"],
+                      lambda v: put("temporal", v),
+                      tip="On: steady from frame to frame (the model\n"
+                          "reads 32 frames at a time).\n\n"
+                          "Off: each frame on its own, scaled on its\n"
+                          "own — for stills, or cuts inside the clip.\n"
+                          "It can flicker.")
+        self._p_tick(c, "Edge refine", opts["edge"],
+                     lambda v: put("edge", bool(v)),
+                     tip="Depth edges follow the plate's own edges\n"
+                         "at full resolution.")
+        self._view_card(n, (("rgb", "Picture"), ("z", "Z grey"),
+                            ("heat", "Z heat")))
         c = app._card(self.block_body, "Output")
-        tick(c, self.ADD_LAYER, opts["layer"],
-             lambda v: put("layer", bool(v)))
-        line(c, "On: the frame stays as it was — RGB(A) and every other "
-                "channel copied bit for bit — with the depth added as Z "
-                "(Nuke: depth.Z, straight into ZDefocus). Off: a depth "
-                "picture on its own (R = G = B = depth, and Z).")
-        self._model_card(n, line, buttons, "Video Depth Anything Small — "
-                         "ByteDance, Apache-2.0 (free for commercial use).")
+        self._p_tick(c, self.ADD_LAYER, opts["layer"],
+                     lambda v: put("layer", bool(v)),
+                     tip="On: the frame stays as it was — RGB(A) and\n"
+                         "every other channel copied bit for bit —\n"
+                         "with the depth added as Z (Nuke: depth.Z,\n"
+                         "straight into ZDefocus).\n\n"
+                         "Off: a depth picture on its own\n"
+                         "(R = G = B = depth, and Z).")
 
     ADD_LAYER = "Add as EXR layer"     # the one name for it, in every node
 
-    def _view_card(self, n, line, modes, note):
-        """Buttons for what the viewer shows of an estimator's result."""
+    def _view_card(self, n, modes):
+        """Buttons for what the viewer shows of the node's result."""
         app, at = self.app, self.at
         c = app._card(self.block_body, "View")
         mode = self._view_state.get("chan", "rgb")
@@ -4034,10 +4090,14 @@ class NodeGraphUI:
         row = tk.Frame(c, bg=at.S)
         row.pack(fill="x", pady=(2, 2))
         for key, text in modes:
-            app._mkbtn(row, ("● " if key == mode else "") + text,
-                       lambda k=key: self._view_chan(k)).pack(side="left",
-                                                              padx=(0, 4))
-        line(c, note)
+            b = app._mkbtn(row, text, lambda k=key: self._view_chan(k),
+                           bg="#1A0808" if key == mode else "#0D0D0D",
+                           fg="#CC4444" if key == mode else at.G)
+            try:
+                tk.Label.configure(b._lbl, width=0, pady=4, padx=10)
+            except Exception:
+                pass
+            b.pack(side="left", padx=(0, 4))
 
     def _view_chan(self, key):
         """The viewer: the picture, or a data layer of it (Z grey /
@@ -4088,87 +4148,47 @@ class NodeGraphUI:
                 pass
 
     def _normals_panel(self, n, head, line, buttons, choose, tick):
-        """Normals' settings: how they are written, and the model."""
+        """Normals' settings."""
         import normals_node as mn
         app, nid = self.app, n["id"]
         opts = mn.options(n)
-        head("Normals \u2014 MoGe-2 small",
-             "A surface normal for every pixel, in camera space. It runs on "
-             "this computer; nothing is uploaded.")
+        head("Normals", "A surface normal for every pixel, in camera space.")
+        self._p_missing(n)
 
         def put(key, value):
             st = dict(((n.get("settings") or {}).get("normals") or {}))
+            if key in st and st[key] == value:
+                return
             st[key] = value
             self.set_node(nid, settings={"normals": st})
-
-        def pick(c, label, table, key):
-            names = dict(table)
-            choose(c, label, [v for _k, v in table],
-                   names.get(str(opts[key]), names[mn.DEFAULTS[key]]),
-                   lambda v: put(key, {b: a for a, b in table}[v]))
         c = app._card(self.block_body, "Normals")
-        pick(c, "Written as", mn.LOOKS, "look")
-        pick(c, "Detail", mn.QUALITY, "tokens")
-        pick(c, "Steady", mn.STEADY, "steady")
-        line(c, "The model looks at one frame at a time; Steady averages "
-                "each frame with its neighbours to calm any shimmer (too "
-                "strong softens fast motion). Fine is the model's own "
-                "setting; Fast and Standard look at the frame more coarsely "
-                "and are quicker.")
-        line(c, "The first choice of \u201cWritten as\u201d matches a "
-                "renderer's camera-space N pass: x right, y up, z towards "
-                "the camera, \u22121\u20261.")
-        self._view_card(n, line, (("rgb", "Picture"), ("n", "Normals")),
-                        "What the viewer shows of this node's result (render "
-                        "it first).")
+        self._p_combo(c, "Written as", mn.LOOKS, opts["look"],
+                      lambda v: put("look", v),
+                      tip="The axes the normals are written in.\n\n"
+                          "The first matches a renderer's camera-space\n"
+                          "N pass: x right, y up, z towards the\n"
+                          "camera, −1…1.")
+        c = app._card(self.block_body, "Quality")
+        self._p_combo(c, "Detail", mn.QUALITY, opts["tokens"],
+                      lambda v: put("tokens", v),
+                      tip="Fine is the model's own setting. Fast and\n"
+                          "Standard look at the frame more coarsely\n"
+                          "and are quicker.")
+        self._p_combo(c, "Steady", mn.STEADY, opts["steady"],
+                      lambda v: put("steady", v),
+                      tip="The model looks at one frame at a time.\n"
+                          "Steady averages each frame with its\n"
+                          "neighbours to calm any shimmer (too strong\n"
+                          "softens fast motion).")
+        self._view_card(n, (("rgb", "Picture"), ("n", "Normals")))
         c = app._card(self.block_body, "Output")
-        tick(c, self.ADD_LAYER, opts["layer"],
-             lambda v: put("layer", bool(v)))
-        line(c, "On: the frame stays as it was \u2014 every channel copied "
-                f"bit for bit \u2014 with the normals added as {mn.LAYER}.R / "
-                f"{mn.LAYER}.G / {mn.LAYER}.B (half float). Off: a normal "
-                "picture on its own (R, G, B).")
-        self._model_card(n, line, buttons, "MoGe-2 \u2014 Microsoft "
-                         "Research, MIT licence, code and weights (free for "
-                         "commercial use).")
-
-    def _model_card(self, n, line, buttons, credit):
-        """The estimator's model: installed or not, and a download."""
-        mod = estimator(n["type"])
-        c = self.app._card(self.block_body, "Model")
-        ready, said = mod.status()
-        line(c, said, self.at.W if ready else None)
-        if not ready:
-            buttons(c, ("Download now",
-                        lambda: self._model_download(n["type"])))
-        line(c, credit)
-
-    def _model_download(self, t):
-        """Fetch a node's model now (it would be fetched by the first
-        run)."""
-        import threading
-        mod, label = estimator(t), _LABEL[t]
-        lines = []
-
-        def work():
-            try:
-                mod.ensure(lines.append)
-                lines.append(f"{label}: the model is ready.")
-            except Exception as ex:
-                lines.append(f"\u2716 {label}: download failed \u2014 {ex}")
-            lines.append(None)
-
-        def pump():
-            while lines:
-                ln = lines.pop(0)
-                if ln is None:
-                    return self._block_refresh()
-                self._block_log_add(ln)
-                self.say(ln, err=ln.startswith("\u2716"))
-            self.app.after(300, pump)
-        self.say(f"{label}: downloading the model\u2026")
-        threading.Thread(target=work, daemon=True).start()
-        self.app.after(300, pump)
+        self._p_tick(c, self.ADD_LAYER, opts["layer"],
+                     lambda v: put("layer", bool(v)),
+                     tip="On: the frame stays as it was — every\n"
+                         "channel copied bit for bit — with the\n"
+                         f"normals added as {mn.LAYER}.R / {mn.LAYER}.G / "
+                         f"{mn.LAYER}.B.\n\n"
+                         "Off: a normal picture on its own (R, G, B).")
 
     def _make_holders(self):
         """In every tab, at the top of its right (viewer) pane: a holder
@@ -7961,74 +7981,71 @@ def install(app):
 
 
 def setup_models_card(app):
-    """Setup & Install: the local models the nodes run (Z Depth,
-    Normals) -- installed or not, and an Install button each. Their
-    first run would fetch them anyway; this is the way to do it ahead
-    of a deadline, or on a machine about to go offline."""
+    """Setup & Install -> Components: a row each for Z Depth and
+    Normals, like every other component -- a dot, what is there, and
+    Install (or Working, which checks again). The install is here and
+    nowhere else; a run still fetches a missing model by itself."""
+    import sys
     import threading
+    at_ = sys.modules[type(app).__module__]      # (ai_toolbox, or __main__)
     comp = getattr(app, "_setup_comp_frame", None)
-    if comp is None:
+    if comp is None or not hasattr(app, "_step_ui"):
         return
-    card = app._card(comp.master.master, "Local models (nodes)")
-    try:                              # right under Components
-        card.master.pack_configure(after=comp.master)
-    except Exception:
-        pass
-    rows = {}
-    BG = card.cget("bg")
+    DESC = {"depth": "Video Depth Anything Small — depth per frame, "
+                     "local, Apache-2.0  (~116 MB)",
+            "normals": "MoGe-2 small — surface normals, local, MIT  "
+                       "(~140 MB)"}
 
-    def refresh():
-        for t, (lbl, btn) in rows.items():
-            try:
-                ready, said = estimator(t).status()
-            except Exception as ex:
-                ready, said = False, str(ex)
-            lbl.configure(text=f"{_LABEL[t]}: {said}",
-                          fg="#66CC66" if ready else "#999999")
-            if ready:
-                btn.pack_forget()
-            elif not btn.winfo_ismapped():
-                btn.pack(side="right")
+    def show(t, state, detail):
+        key = "ng_" + t
+        app._step_set(key, state, detail)
+        info = app._setup_steps[key]
+        if at_.STEP_CONF[state]["active"]:
+            info["btn"].configure(
+                command=(lambda t=t: check(t))
+                if state == at_.ST_WORKING else (lambda t=t: install(t)))
+
+    def check(t):
+        try:
+            ready, said = estimator(t).status()
+        except Exception as ex:
+            return show(t, at_.ST_BROKEN, str(ex))
+        show(t, at_.ST_WORKING if ready else at_.ST_MISSING,
+             said if ready else "Not installed — click Install")
 
     def install(t):
-        lbl, btn = rows[t]
         lines = []
+        show(t, at_.ST_INSTALLING, "Downloading…")
 
         def work():
             try:
                 estimator(t).ensure(lines.append)
-                lines.append(f"\u2713 {_LABEL[t]}: installed.")
+                lines.append(("ok", f"✓ {_LABEL[t]}: installed."))
             except Exception as ex:
-                lines.append(f"\u2716 {_LABEL[t]}: install failed \u2014 {ex}")
-            lines.append(None)
+                lines.append(("err", f"✖ {_LABEL[t]}: install failed "
+                                     f"— {ex}"))
 
         def pump():
             while lines:
                 ln = lines.pop(0)
-                if ln is None:
-                    return refresh()
+                end = isinstance(ln, tuple)
+                text = ln[1] if end else ln
                 try:
-                    app.log(app.setup_log, ln,
-                            "err" if ln.startswith("\u2716") else "hi")
+                    app.log(app.setup_log, text,
+                            ln[0] if end else "hi")
                 except Exception:
                     pass
-                lbl.configure(text=ln.strip())
+                if end:
+                    if ln[0] == "ok":
+                        return check(t)
+                    return show(t, at_.ST_BROKEN,
+                                "Install failed — see log")
+                app._setup_steps["ng_" + t]["status_lbl"].configure(
+                    text=text.strip()[:60])
             app.after(300, pump)
-        lbl.configure(text=f"{_LABEL[t]}: installing\u2026")
         threading.Thread(target=work, daemon=True).start()
         app.after(300, pump)
 
     for t in ESTIMATORS:
-        row = tk.Frame(card, bg=BG)
-        row.pack(fill="x", pady=2)
-        lbl = tk.Label(row, text=_LABEL[t], font=("Helvetica Neue", 10),
-                       bg=BG, fg="#999999", anchor="w", justify="left",
-                       wraplength=260)
-        lbl.pack(side="left", fill="x", expand=True)
-        btn = app._mkbtn(row, "Install", lambda t=t: install(t))
-        rows[t] = (lbl, btn)
-    tk.Label(card, text="They run on this computer, and are free for "
-             "commercial use (Apache-2.0 / MIT).", font=("Helvetica Neue", 10),
-             bg=BG, fg="#777777", anchor="w", justify="left",
-             wraplength=330).pack(anchor="w", pady=(4, 0))
-    refresh()
+        app._step_ui(comp, "ng_" + t, _LABEL[t], DESC.get(t, ""))
+        check(t)

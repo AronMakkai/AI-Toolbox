@@ -302,6 +302,10 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Z Depth / Normals: install in Setup only, panels like the studios (7 Dec 2026)
+- `setup_models_card` now adds two rows to Setup → **Components** with the app's own `_step_ui` / `_step_set` (keys `ng_depth`, `ng_normals`; button command re-pointed after each `_step_set`: Install → `ensure()` in a thread, Working → re-check). The separate "Local models" card and the nodes' Model card / Download button (`_model_card`, `_model_download`) are gone. A run still fetches a missing model; the panel shows one amber line pointing to Setup while it is missing (`_p_missing`).
+- Panels rebuilt from module parts: `_p_combo` (app._combo + ⓘ tip), `_p_tick` (module-style tick + ⓘ); long explanations moved into tooltips; View buttons styled like the app's toggles (`_view_card(n, modes)`).
+
 ## "Add as EXR layer" everywhere + Render button (7 Dec 2026)
 - One name, `NodeGraphUI.ADD_LAYER` = "Add as EXR layer", default on: Z Depth (`settings.depth.layer`; `options()` derives `output` add_z / depth_only, old `output` still read), Normals (`settings.normals.layer` → source EXR copied + `N.R/G/B` half via `depth_node.add_channels`; off = normal picture), Lens Studio (`organic_layer_var`, label renamed), SAM 3 (`sam_exr_var`, was "Multi-layer (+ per-object channels)", now default on). Lens/SAM renames are in ai_toolbox.py on all branches.
 - Normals writes `_adw_normals.json`; panel has a View card (Picture / Normals, `_n_image`) via shared `_view_card`.
