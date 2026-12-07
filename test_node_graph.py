@@ -1675,5 +1675,19 @@ class TestPatienceNotice(unittest.TestCase):
         self.assertFalse(ui._has_fal_video_node())     # it will not run
 
 
+
+class TestFalCancelInTheGraph(unittest.TestCase):
+    def test_cancelling_fal_stops_the_run_and_the_shots_left(self):
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        said = []
+        ui.say = lambda m, err=False: said.append(m)
+        ui.app = type("A", (), {})()
+        ui.app._pipeline_state = {"queue": ["x"]}
+        ui._shots_queue = ["sh020", "sh030"]
+        ui._fal_cancelled()
+        self.assertTrue(ui.app._pipeline_state["cancel"])
+        self.assertEqual(ui._shots_queue, [])
+        self.assertIn("2 shot(s)", said[0])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

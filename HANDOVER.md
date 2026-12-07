@@ -302,6 +302,11 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Cancel fal render (7 Dec 2026, all branches)
+- `App._fal_cancel_btn` in the window's progress bar, packed only while `_fal_hold_n > 0` (`_fal_cancel_show` from `_fal_hold_begin/_end` and `progress(-1)`). Click → `_fal_cancel_all()`: confirm, `_fal_cancel_req = True` (every `_fal_call_with_watchdog_inner` wait raises at its next poll, whatever its own cancel_check), raises `FAL_CANCEL_FLAGS` (`_usc_cancel`, `_ups_cancel`, `_det_cancel`, `_ip_vace_cancel`), runs `_fal_cancel_hooks`. `VACE_FAL_POLL_S` 5 → 1 s.
+- Graph (`install`) registers `NodeGraphUI._fal_cancelled`: sets the run's `cancel` (`_next` stops) and empties Run on shots' remaining queue (`_shots_queue`).
+- Tests: TestFalCancel (test_organic_masks), TestFalCancelInTheGraph.
+
 ## Retime node + shutter graphic (7 Dec 2026, nodes_optimised)
 - `retime_node.py`, type `retime` (ESTIMATORS, folder `Retime_vNN`): ADW-Blur's speed-up rebuilt on AdjustMotionBlur's engine. `motionblur_node.run_times(app, src, out_dir, names, times, outs, chans_from, ...)` is now the shared engine: output j = Σ w·clip(t) over `times[j]`, written as `outs[j]` with other channels from source frame `chans_from[j]`. Worker job takes `times` (per-output [(t, w)]) instead of `plan`; `moment_at(t, count, steps)`.
 - Retime: output j at source time j×Speed; shutter measured in OUTPUT frames (spans Speed×Shutter/360 source frames); samples grow with the span (cap `MAX_SAMPLES` 33). `out_count(n, speed)`; frames renamed in the source's pattern from its first number (`numbered`); `_adw_retime.json`. `run_window` → whole clip for a Retime upstream. Speeds 0.25× … 8× (2.5× = 60→24 fps). Heads/tails retimed too; EXR Merge with an un-retimed branch will refuse (frame counts differ).

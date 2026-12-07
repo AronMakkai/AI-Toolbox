@@ -5990,6 +5990,21 @@ class NodeGraphUI:
         self.say("Stopping\u2026 (a module part-way through finishes its "
                  "step first)")
 
+    def _fal_cancelled(self):
+        """The fal.ai render was cancelled from the progress bar: the
+        script run stops, and a Run on shots ends after this shot."""
+        st = self.app._pipeline_state
+        if st is not None:
+            st["cancel"] = True
+        q = self.__dict__.get("_shots_queue")
+        if q:
+            left = len(q)
+            del q[:]
+            self.say(f"fal render cancelled \u2014 the {left} shot(s) still "
+                     "to run were dropped.", err=True)
+        elif st is not None:
+            self.say("fal render cancelled \u2014 the run stops.", err=True)
+
     def execute(self, nid=None, all_frames=False):
         """Run the script as far as one node and keep what it wrote:
         the nodes after it then open on that result, and a later Run
@@ -7714,6 +7729,7 @@ class NodeGraphUI:
         next one starts. The summary goes to the log."""
         import shot_tracker
         queue, results = list(shots), []
+        self._shots_queue = queue
         pub = {}                     # shot label -> its ShotGrid line
         self.log_lines = [f"Running on {len(queue)} shot(s)"]
         # many shots: it will take a while, and the notice says so
@@ -8085,6 +8101,9 @@ def install(app):
     bar was. The Batch tab stays built (its engine is what runs the
     nodes) but nothing points at it any more."""
     ui = NodeGraphUI(app)
+    # The progress bar's "Cancel fal render": the run stops too (and
+    # Run on shots does not go on to the next shot).
+    app.__dict__.setdefault("_fal_cancel_hooks", []).append(ui._fal_cancelled)
     try:
         setup_models_card(app)
     except Exception:
