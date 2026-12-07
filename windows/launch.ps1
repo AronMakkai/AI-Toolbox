@@ -9,6 +9,11 @@ $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Join-Path $env:USERPROFILE ".ai_toolbox"
 $Remember = Join-Path $Root "python"
 $App = Join-Path $Here "ai_toolbox.py"
+if (-not (Test-Path $App)) {
+    # (run from the repo's windows\ folder: the app is one level up)
+    $Up = Split-Path -Parent $Here
+    if (Test-Path (Join-Path $Up "ai_toolbox.py")) { $Here = $Up; $App = Join-Path $Up "ai_toolbox.py" }
+}
 
 function Usable($p) {
     if (-not $p -or -not (Test-Path $p)) { return $false }
@@ -46,7 +51,7 @@ if (-not $py) {
     $r = [System.Windows.Forms.MessageBox]::Show($msg, "Studio Toolbox Nodes", "OKCancel", "Question")
     if ($r -ne "OK") { exit 1 }
     Start-Process powershell.exe -Wait -ArgumentList `
-        "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Here 'setup_python.ps1')`""
+        "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'setup_python.ps1')`""
     $py = Find-Python
     if (-not $py) { exit 1 }
 }

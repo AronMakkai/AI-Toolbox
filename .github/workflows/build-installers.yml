@@ -99,39 +99,57 @@ jobs:
   # Python setup (Miniforge, the env, torch...), then the Start-menu
   # launcher opening the app. Slow (10+ min), and it does not hold up
   # the installers.
+  # The whole first-run path on a clean Windows machine, as a user gets
+  # it: the installer, then the one-time Python setup it offers
+  # (Miniforge, the env, torch...), then the Start-menu launcher
+  # opening the app. Slow, and it does not hold up the release.
   windows-first-run:
+    needs: windows
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - name: The two scripts parse
-        shell: pwsh
+      - uses: actions/download-artifact@v4
+        with: {name: windows}
+      - name: Install
+        shell: powershell
         run: |
-          foreach ($f in "windows\setup_python.ps1","windows\launch.ps1") {
+          Start-Process .\Studio-Toolbox-Nodes-Setup.exe -Wait -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+          $d = Join-Path $env:LOCALAPPDATA "Programs\Studio Toolbox Nodes"
+          "APP_DIR=$d" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $d | Select-Object Name, Length | Format-Table -AutoSize
+      - name: The two scripts parse
+        shell: powershell
+        run: |
+          foreach ($f in "setup_python.ps1","launch.ps1") {
             $err = $null
-            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$err) | Out-Null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:APP_DIR $f), [ref]$null, [ref]$err) | Out-Null
             if ($err) { $err | ForEach-Object { Write-Error "$f : $_" }; exit 1 }
           }
           "both parse"
-      - name: One-time Python setup
+      - name: One-time Python setup (as the installer runs it)
         shell: powershell
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup_python.ps1 -OpenApp
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:APP_DIR\setup_python.ps1"
           $py = Get-Content "$env:USERPROFILE\.ai_toolbox\python"
           "remembered: $py"
           & $py -c "import torch, cv2, numpy, PIL, OpenEXR; print('imports OK, torch', torch.__version__)"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & $py -c "import shutil; print('ffmpeg:', shutil.which('ffmpeg')); print('git:', shutil.which('git'))"
-      - name: The launcher opens the app
+          $ff = Join-Path (Split-Path $py) "Library\bin\ffmpeg.exe"
+          if (-not (Test-Path $ff)) { Write-Error "no ffmpeg in the env"; exit 1 }
+          "ffmpeg: $ff"
+      - name: The Start-menu launcher opens the app
         shell: powershell
         run: |
-          Get-Process pythonw -ErrorAction SilentlyContinue | Stop-Process -Force
-          powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File windows\launch.ps1
-          Start-Sleep -Seconds 25
+          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter "Studio Toolbox Nodes.lnk" | Select-Object -First 1
+          if (-not $lnk) { Write-Error "no Start-menu shortcut"; exit 1 }
+          $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk.FullName)
+          "shortcut: $($sh.TargetPath) $($sh.Arguments)"
+          Start-Process -FilePath $sh.TargetPath -ArgumentList $sh.Arguments -WorkingDirectory $sh.WorkingDirectory
+          Start-Sleep -Seconds 30
           $p = Get-Process pythonw -ErrorAction SilentlyContinue
-          "--- app_errors.log"; Get-Content "$env:USERPROFILE\.ai_toolbox\app_errors.log" -ErrorAction SilentlyContinue | Select-Object -Last 30
-          if (-not $p) { Write-Error "the app is not running 25 s after the launcher"; exit 1 }
-          "app running: pid $($p.Id)"
+          "--- app_errors.log"; Get-Content "$env:USERPROFILE\.ai_toolbox\app_errors.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
+          if (-not $p) { Write-Error "the app is not running 30 s after the shortcut"; exit 1 }
+          "app running: pid $($p.Id), window: '$($p.MainWindowTitle)'"
           $p | Stop-Process -Force
 
   release:
