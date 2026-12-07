@@ -41777,6 +41777,25 @@ def load_alpha(png_dir, fi):
 def load_rgb_src(src_path):
     try:
         if src_path.lower().endswith(".exr"):
+            # The file's own numbers, read with OpenEXR: ffmpeg cannot
+            # decode every EXR (DWAA/DWAB, many-layer files), and a
+            # frame it could not read used to come out with black RGB.
+            try:
+                _f = OpenEXR.InputFile(src_path)
+                _hd = _f.header()
+                _dw = _hd["dataWindow"]
+                _w = _dw.max.x - _dw.min.x + 1
+                _h = _dw.max.y - _dw.min.y + 1
+                _pt = Imath.PixelType(Imath.PixelType.FLOAT)
+                if all(c in _hd["channels"] for c in "RGB"):
+                    _a = np.stack([np.frombuffer(_f.channel(c, _pt),
+                                   np.float32).reshape(_h, _w)
+                                   for c in "RGB"], -1)
+                    _f.close()
+                    return np.nan_to_num(_a)
+                _f.close()
+            except Exception as e:
+                print(f"  OpenEXR read failed ({{e}}) -- trying ffmpeg")
             import subprocess, json as _j
             pr = subprocess.run(
                 ["ffprobe","-v","quiet","-print_format","json",
@@ -41819,10 +41838,19 @@ for fi, fname in enumerate(frames):
         print(f"  Frame {{fi+1}}: no mask data — skipping")
         errors += 1
         continue
-    if rgb is None or rgb.shape[:2] != (h, w):
+    if rgb is None:
+        print(f"  Frame {{fi+1}}: the source picture could not be read -- RGB is black")
         rgb = np.zeros((h, w, 3), np.float32)
-    elif cs_in and cs_out and cs_in != cs_out:
-        rgb = cs_convert(rgb, cs_in, cs_out)
+    else:
+        if rgb.shape[:2] != (h, w):
+            # mattes at another size than the picture: the picture is
+            # kept as it is, the mattes are brought to its size
+            h, w = rgb.shape[:2]
+            masks = [None if m is None else np.asarray(
+                Image.fromarray(np.ascontiguousarray(m, np.float32), "F")
+                .resize((w, h), Image.BILINEAR), np.float32) for m in masks]
+        if cs_in and cs_out and cs_in != cs_out:
+            rgb = cs_convert(np.maximum(rgb, 0), cs_in, cs_out)
 
     # Combined alpha = max across all objects
     combined_a = np.zeros((h, w), np.float32)
