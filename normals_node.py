@@ -327,15 +327,18 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
     del pics
     nrm = steady(nrm, opts["steady"])
     os.makedirs(out_dir, exist_ok=True)
-    exr_in = all(f.lower().endswith(".exr") for f in names)
+    exr_in = any(f.lower().endswith(".exr") for f in names)
     layer = bool(opts.get("layer", True))
-    if layer and not exr_in:
-        log("  the frames are not EXR \u2014 writing normal pictures instead")
+    if not exr_in:
+        log("  the frames are not EXR \u2014 writing normal pictures")
         layer = False
     aspect = depth_node._aspect(os.path.join(src, names[0])) \
         if exr_in else None
     for i, f in enumerate(names):
-        if layer:
+        exr_f = f.lower().endswith(".exr")
+        if exr_f:
+            # the source frame, every channel of it, is kept: the node
+            # adds the normals (as a layer, or in place of R, G, B)
             hdr, chans = depth_node.read_exr(os.path.join(src, f))
             dw = hdr["dataWindow"]
             fw, fh = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
@@ -345,14 +348,14 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
             a = a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True),
                                1e-6)
         out = os.path.join(out_dir, os.path.splitext(f)[0] + ".exr")
-        if layer:
-            # the frame as it was, the normals beside it as N.R/G/B
-            c = convert(a, opts["look"])
+        c = convert(a, opts["look"])
+        if exr_f:
+            names_ = ([f"{LAYER}.{ch}" for ch in "RGB"] if layer
+                      else list("RGB"))
             depth_node.add_channels(out, hdr, chans, {
-                f"{LAYER}.{ch}": (c[:, :, k], "half")
-                for k, ch in enumerate("RGB")})
+                nm: (c[:, :, k], "half") for k, nm in enumerate(names_)})
         else:
-            write_frame(out, convert(a, opts["look"]), aspect)
+            write_frame(out, c, aspect)
     try:
         if layer:             # the picture is the picture it was
             for note in os.listdir(src):

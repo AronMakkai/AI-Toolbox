@@ -286,6 +286,8 @@ class CompareView:
             q = n.get("path")
             if q and os.path.isdir(str(q)):
                 return q
+        if n is not None and n["type"] == "output":
+            return self.ui.final_path()
         return None
 
     # ── drawing ──────────────────────────────────────────────────────

@@ -1767,6 +1767,92 @@ class TestCompare(unittest.TestCase):
         self.assertIn("depth_picture(z, opts, opts[\"show\"])",
                       open(dn.__file__, encoding="utf-8").read())
 
+    def test_z_depth_and_normals_add_to_the_stream_never_strip_it(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import depth_node as dn
+        import normals_node as mn
+
+        class App:
+            CS_AUTO = "auto"
+
+            def _resolve_input_colour(self, *a):
+                return ("linear",)
+
+            def _ups_raw_float(self, p):
+                return dn.exr_rgb(*dn.read_exr(p))
+
+            def _cs_to_lin709(self, a, k):
+                return a
+
+            def _organic_linear_to_display(self, lin):
+                return (np.clip(lin, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
+
+            def _adw_write_colorspace(self, *a):
+                pass
+
+            def _cs_sidecar(self, *a):
+                return ()
+        root = "/home/claude/vda_root"
+        if not os.path.isdir(dn.code_dir(root)) \
+                or not os.path.isdir("/home/claude/moge_root/code"):
+            self.skipTest("no local copies of the models' code")
+        with tempfile.TemporaryDirectory() as src:
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            extra = {"A": None, "mask.R": None, "lens.R": None}
+            for i in range(2):
+                hdr = OpenEXR.Header(84, 56)
+                hdr["channels"] = {c: half for c in list("RGB") + list(extra)}
+                f = OpenEXR.OutputFile(os.path.join(src, f"p.{i:04d}.exr"), hdr)
+                data = {c: (np.random.rand(56, 84) * 0.8).astype(np.float16)
+                        .tobytes() for c in hdr["channels"]}
+                f.writePixels(data)
+                f.close()
+            ff = lambda d: sorted(x for x in os.listdir(d) if x.endswith(".exr"))
+            kept = set(list("RGB") + list(extra))
+            for layer in (True, False):
+                with tempfile.TemporaryDirectory() as out:
+                    dn.run(App(), src, out, dict(dn.DEFAULTS, layer=layer,
+                                                 temporal="off", edge=False),
+                           log=lambda m: None, frame_files=ff, root=root,
+                           weights=False)
+                    chans = set(dn.read_exr(os.path.join(out, "p.0000.exr"))[1])
+                    self.assertTrue(kept <= chans, (layer, chans))
+                    self.assertIn("Z", chans)
+                    self.assertEqual("depth.R" in chans, layer)
+            mn.MODEL_DIR = "/home/claude/moge_root"
+            for layer in (True, False):
+                with tempfile.TemporaryDirectory() as out:
+                    mn.run(App(), src, out, dict(mn.DEFAULTS, layer=layer,
+                                                 tokens="1200"),
+                           log=lambda m: None, frame_files=ff,
+                           root="/home/claude/moge_root", weights=False)
+                    chans = set(dn.read_exr(os.path.join(out, "p.0000.exr"))[1])
+                    self.assertTrue(kept <= chans, (layer, chans))
+                    self.assertEqual("N.R" in chans, layer)
+
+    def test_the_output_shows_the_final_image(self):
+        s, (a, b) = chain("organic", "depth")
+        ui = ng.NodeGraphUI.__new__(ng.NodeGraphUI)
+        ui.script = s
+        out = ng.the(s, "output")["id"]
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "x.0001.exr"), "w").close()
+            ui._outputs = {out: tmp}
+            ui.cache_path = lambda nid: None
+            self.assertEqual(ui.final_path(), tmp)
+            self.assertEqual(ui._what_reaches(ng.the(s, "output"))["who"],
+                             "Final image")
+            ui._outputs = {}
+            ui.cache_path = lambda nid: "/cache/b" if nid == b else None
+            self.assertEqual(ui.final_path(), "/cache/b")
+            ui.cache_path = lambda nid: None
+            self.assertIsNone(ui.final_path())
+
     def test_a_right_click_counts_only_on_the_line(self):
         import compare_view as cv
         self.assertTrue(cv.near_line(105, 300, 100, 50, 0))

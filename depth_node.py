@@ -729,10 +729,11 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
     del pics
     each = opts["temporal"] == "off"
     lo, hi = clip_range(disp)
-    exr_in = all(f.lower().endswith(".exr") for f in names)
-    mode = opts["output"]
-    if mode == "add_z" and not exr_in:
-        log("  the frames are not EXR — writing depth pictures instead")
+    exr_in = any(f.lower().endswith(".exr") for f in names)
+    mode = "add_z" if opts.get("layer", opts.get("output") == "add_z") \
+        else "depth_only"
+    if not exr_in:
+        log("  the frames are not EXR — writing depth pictures")
         mode = "depth_only"
     aspect = _aspect(os.path.join(src, names[0])) if exr_in else None
     log(f"  writing {len(names)} frame(s): "
@@ -745,7 +746,11 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         d = disp[i]
         a, b = clip_range(d) if each else (lo, hi)
         hdr = chans = rgb = None
-        if exr_in and (mode == "add_z" or opts["edge"]):
+        exr_f = f.lower().endswith(".exr")
+        if exr_f:
+            # the source frame, every channel of it: the output is the
+            # source plus the depth (RGB replaced by it with the layer
+            # off) -- a node adds to the stream, it never strips it
             hdr, chans = read_exr(os.path.join(src, f))
             rgb = exr_rgb(hdr, chans)
             fh, fw = rgb.shape[:2]
@@ -759,11 +764,16 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         z = convert(u, opts)
         out = os.path.join(out_dir, os.path.splitext(f)[0] + ".exr")
         pic = depth_picture(z, opts, opts["show"])
-        if mode == "add_z":
-            # the frame as it was + Z, and depth.R/G/B as grey or heat
+        if exr_f:
             extra = {"Z": (z, "float")}
-            for k, c in enumerate("RGB"):
-                extra[f"{DEPTH_LAYER}.{c}"] = (pic[:, :, k], "half")
+            if mode == "add_z":
+                # the frame as it was + Z, and depth.R/G/B grey or heat
+                for k, c in enumerate("RGB"):
+                    extra[f"{DEPTH_LAYER}.{c}"] = (pic[:, :, k], "half")
+            else:
+                # the depth picture in R, G, B; everything else kept
+                for k, c in enumerate("RGB"):
+                    extra[c] = (pic[:, :, k], "half")
             add_channels(out, hdr, chans, extra)
         else:
             write_depth_only(out, pic, z, aspect)

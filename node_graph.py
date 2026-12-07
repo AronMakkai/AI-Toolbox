@@ -2876,17 +2876,52 @@ class NodeGraphUI:
         except Exception:
             pass
 
+    def final_path(self):
+        """The Output's result: the folder the last Run Chain wrote, if
+        it is still there; else the cached result of the node before
+        the Output (the stream as it stands). (None: nothing yet.)"""
+        out = the(self.script, "output")
+        p = self._outputs.get(out["id"]) if out else None
+        if p and os.path.isdir(str(p)) and frame_files(p):
+            return p
+        if out:
+            return self.cache_path(source_of(self.script, out["id"]))
+        return None
+
     def _what_reaches(self, n):
-        """An Output or a Merge in the viewer: the result of the node
-        before it when that is on disk, else the Input -- described as
-        the Input is, for _view_open."""
+        """An Output or a Merge in the viewer: for the Output the final
+        image (final_path), for a Merge the result of the node before
+        it; when that is not on disk, the nearest result before it,
+        said to be what it is -- described as the Input is, for
+        _view_open."""
         inp = the(self.script, "input")
+        if n["type"] == "output":
+            p = self.final_path()
+            if p:
+                who = ("Final image" if p == self._outputs.get(n["id"])
+                       else "Final image (the node before the Output)")
+                win = window_of_path(p)
+                if win:
+                    who += f"  \u00b7  frames {win[0] + 1}\u2013{win[1]}"
+                return {"path": p, "colour": None, "who": who}
         p = self._upstream_path(n["id"])
         if not p or os.path.abspath(str(p)) == os.path.abspath(
                 str(inp.get("path") or "")):
-            return inp
-        before = node(self.script, source_of(self.script, n["id"]))
-        who = f"From {_LABEL.get((before or {}).get('type'), 'the node before')}"
+            d = dict(inp)
+            if n["type"] == "output":
+                d["who"] = "Not rendered yet \u2014 showing the Input. Render " \
+                           "the Output for the final image"
+            return d
+        # which node's result this is (not always the one just before)
+        cur, name = source_of(self.script, n["id"]), None
+        while cur:
+            m = node(self.script, cur)
+            q = self.cache_path(cur) or self._outputs.get(cur)
+            if q and os.path.abspath(str(q)) == os.path.abspath(str(p)):
+                name = _LABEL.get(m["type"], "the node before")
+                break
+            cur = source_of(self.script, cur)
+        who = f"From {name or 'the node before'}"
         win = window_of_path(p)
         if win:
             who += f"  \u00b7  frames {win[0] + 1}\u2013{win[1]}"
