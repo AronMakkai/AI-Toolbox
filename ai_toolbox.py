@@ -39072,6 +39072,7 @@ def cs_convert(a, src, dst):
             # Store full-res bases for resize
             self._wipe_orig_base = orig
             self._wipe_mask_base = keyed
+            self._wipe_alpha_base = mask     # the matte itself (L, 0..255)
             # Cache per active SAM object
             if hasattr(self,"sam_objects") and self.sam_objects:
                 self.sam_objects[self.sam_active_obj]["_preview_orig"] = orig
