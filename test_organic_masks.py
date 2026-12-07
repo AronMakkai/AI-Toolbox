@@ -12809,7 +12809,7 @@ class TestFixFramesRifeFirst(unittest.TestCase):
         venv/script/script_dir resolution and the same
         _rife_run_pair_stepped call ADW-Blur already relies on."""
         body = self._src(App._ff_rife_interp_frame)
-        self.assertIn('"~/RifeApp/venv/bin/python3"', body)
+        self.assertIn("RIFE_VENV_PY", body)
         self.assertIn("self._rife_inference_script()", body)
         self.assertIn("self._rife_run_pair_stepped(", body)
 
@@ -16379,8 +16379,9 @@ class TestWindowsPortability(unittest.TestCase):
         import inspect
         src = inspect.getsource(App)
         i = src.index('extra = ["/opt/homebrew/bin"')
-        seg = src[max(0, i - 400):i]
+        seg = src[max(0, i - 900):i]
         self.assertIn('sys.platform == "win32"', seg)
+        self.assertIn('"Library", "bin"', seg)      # a conda env's ffmpeg
 
     # ── ffmpeg installer: clear guard, not a silent Homebrew attempt ──
     def test_ffmpeg_installer_guards_windows_before_attempting_homebrew(self):
@@ -16443,10 +16444,12 @@ class TestRuncmdArgvLists(unittest.TestCase):
         no equivalent), so they are left as shell strings with an
         honest comment explaining why, rather than something that
         looks converted but would not actually run correctly."""
+        # (Since the Windows port they are argv lists too: the venv's
+        # own Python runs pip, no activation needed on either system.)
         src = open("ai_toolbox.py", encoding="utf-8").read()
-        self.assertIn("source venv/bin/activate", src)
-        i = src.index("Genuinely macOS/Linux-only as written")
-        self.assertGreater(i, 0)
+        self.assertNotIn("source venv/bin/activate", src)
+        self.assertIn('self.runcmd([RIFE_VENV_PY, "-m", "pip", "install",', src)
+        self.assertIn("self.runcmd([RIFE_VENV_PY, dl_script]", src)
 
     def test_a_converted_command_actually_runs_real_ffmpeg_correctly(self):
         """Not just syntax-checked -- a real EXR sequence through the
