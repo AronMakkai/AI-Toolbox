@@ -191,13 +191,19 @@ class CompareView:
         show = ttk.Combobox(bar, textvariable=self.layer, values=[RGB],
                             state="readonly", font=fsm, width=12)
         show.pack(side="left", padx=(0, 14))
-        # the Compare toggle: large and orange, so it is never missed
-        tk.Checkbutton(bar, text="  Compare", variable=self.on, bg=BAR_BG,
-                       fg=ORANGE, selectcolor="#1A1A1A",
-                       activebackground=BAR_BG, activeforeground=ORANGE,
-                       font=COMPARE_FONT, bd=0, highlightthickness=0,
-                       padx=6, pady=2
-                       ).pack(side="left", padx=(0, 10), pady=2)
+        # The Compare toggle: one tile, box and word together -- grey
+        # off, orange on, like Shot Mode. A click anywhere on it flips.
+        tile = tk.Frame(bar, bg=BAR_BG, highlightthickness=1,
+                        highlightbackground="#333333", cursor="hand2")
+        tile.pack(side="left", padx=(0, 10), pady=3)
+        box = tk.Label(tile, text="\u2610", font=COMPARE_FONT, bg=BAR_BG,
+                       fg="#8A8A8A", padx=4)
+        box.pack(side="left", padx=(6, 0))
+        word = tk.Label(tile, text="Compare", font=COMPARE_FONT, bg=BAR_BG,
+                        fg="#8A8A8A", padx=4, pady=2)
+        word.pack(side="left", padx=(0, 8))
+        for w in (tile, box, word):
+            w.bind("<Button-1>", lambda e: self.on.set(not self.on.get()))
         tk.Label(bar, text="vs", font=fsm, bg=BAR_BG,
                  fg=ui.at.G).pack(side="left")
         combo = ttk.Combobox(bar, textvariable=self.target, values=[PREVIOUS],
@@ -226,7 +232,7 @@ class CompareView:
         for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
             cv.bind(seq, self._rotate)
         self.bars[key] = {"bar": bar, "combo": combo, "show": show,
-                          "btns": btns,
+                          "tile": (tile, box, word), "btns": btns,
                           "amt": amt, "amt_lbl": amt_lbl, "note": note,
                           "cv": cv, "rf": rf}
         self._style(key)
@@ -234,6 +240,13 @@ class CompareView:
     def _style(self, key):
         b = self.bars[key]
         mode = self.mode.get()
+        on = self.on.get()
+        tile, box, word = b["tile"]
+        bg = "#2A2110" if on else BAR_BG
+        fg = ORANGE if on else "#8A8A8A"
+        tile.configure(bg=bg, highlightbackground=ORANGE if on else "#333333")
+        box.configure(text="\u2611" if on else "\u2610", bg=bg, fg=fg)
+        word.configure(bg=bg, fg=fg)
         for m, w in b["btns"].items():
             w.configure(bg="#1A0808" if m == mode else BAR_BG,
                         fg="#CC4444" if m == mode else self.ui.at.G)
