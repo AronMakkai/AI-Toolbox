@@ -3625,11 +3625,6 @@ class NodeGraphUI:
             # nodes will be handed (the working space), through that
             # module's own display step (its exposure and gamma too).
             from PIL import Image
-            st["znote"] = ""
-            if os.path.isdir(p) and st.get("chan", "rgb") != "rgb":
-                img = self._z_image(p, st["names"][k], st["chan"])
-                if img is not None:
-                    return img
             if os.path.isdir(p):
                 arr = app._ups_raw_float(os.path.join(p, st["names"][k]))
                 lin = app._cs_to_lin709(arr[:, :, :3], st.get("key") or "linear")
@@ -3651,10 +3646,6 @@ class NodeGraphUI:
                     text=f"Could not read frame {k + 1}: {err}")
                 return
             st["img"] = img
-            if st.get("znote"):
-                self._view_info.configure(
-                    text=self._view_info.cget("text").split("  ·  Z ")[0]
-                    + "  ·  " + st["znote"])
             self._view_draw()
         self._bg(work, done)
 
@@ -4091,17 +4082,24 @@ class NodeGraphUI:
                      lambda v: put("edge", bool(v)),
                      tip="Depth edges follow the plate's own edges\n"
                          "at full resolution.")
-        self._view_card(n, (("rgb", "Picture"), ("z", "Z grey"),
-                            ("heat", "Z heat")))
         c = app._card(self.block_body, "Output")
         self._p_tick(c, self.ADD_LAYER, opts["layer"],
                      lambda v: put("layer", bool(v)),
-                     tip="On: the frame stays as it was — RGB(A) and\n"
-                         "every other channel copied bit for bit —\n"
-                         "with the depth added as Z (Nuke: depth.Z,\n"
-                         "straight into ZDefocus).\n\n"
-                         "Off: a depth picture on its own\n"
-                         "(R = G = B = depth, and Z).")
+                     tip="On: the picture passes through in the main\n"
+                         "channels — RGB(A) and every other channel\n"
+                         "copied bit for bit — and the depth is added\n"
+                         "as the layer “depth”: depth.Z (the values,\n"
+                         "straight into ZDefocus) and depth.R / G / B\n"
+                         "(the grey or heat picture below).\n\n"
+                         "Off: the depth picture is the main image\n"
+                         "(R, G, B grey or heat), with Z.")
+        self._p_combo(c, "Depth as", dn.SHOWS, opts["show"],
+                      lambda v: put("show", v),
+                      tip="How depth.R / G / B look: grey (near white,\n"
+                          "far black) or a heat map (near red, far\n"
+                          "blue). The Z channel holds the values\n"
+                          "either way. See it with the viewport's\n"
+                          "Show dropdown.")
 
     ADD_LAYER = "Add as EXR layer"     # the one name for it, in every node
 
@@ -4282,13 +4280,6 @@ class NodeGraphUI:
                 return
             st[key] = value
             self.set_node(nid, settings={"normals": st})
-        c = app._card(self.block_body, "Normals")
-        self._p_combo(c, "Written as", mn.LOOKS, opts["look"],
-                      lambda v: put("look", v),
-                      tip="The axes the normals are written in.\n\n"
-                          "The first matches a renderer's camera-space\n"
-                          "N pass: x right, y up, z towards the\n"
-                          "camera, −1…1.")
         c = app._card(self.block_body, "Quality")
         self._p_combo(c, "Detail", mn.QUALITY, opts["tokens"],
                       lambda v: put("tokens", v),
@@ -4301,15 +4292,22 @@ class NodeGraphUI:
                           "Steady averages each frame with its\n"
                           "neighbours to calm any shimmer (too strong\n"
                           "softens fast motion).")
-        self._view_card(n, (("rgb", "Picture"), ("n", "Normals")))
         c = app._card(self.block_body, "Output")
         self._p_tick(c, self.ADD_LAYER, opts["layer"],
                      lambda v: put("layer", bool(v)),
                      tip="On: the frame stays as it was — every\n"
                          "channel copied bit for bit — with the\n"
                          f"normals added as {mn.LAYER}.R / {mn.LAYER}.G / "
-                         f"{mn.LAYER}.B.\n\n"
-                         "Off: a normal picture on its own (R, G, B).")
+                         f"{mn.LAYER}.B. See them with the viewport's\n"
+                         "Show dropdown.\n\n"
+                         "Off: the normal picture is the main image\n"
+                         "(R, G, B).")
+        self._p_combo(c, "Written as", mn.LOOKS, opts["look"],
+                      lambda v: put("look", v),
+                      tip="The axes the normals are written in.\n\n"
+                          "The first matches a renderer's camera-space\n"
+                          "N pass: x right, y up, z towards the\n"
+                          "camera, \u22121\u20261.")
 
     def _make_holders(self):
         """In every tab, at the top of its right (viewer) pane: a holder
@@ -5908,7 +5906,7 @@ class NodeGraphUI:
         tab shown has to be laid out first; a dragged playhead calls
         this many times)."""
         cmp_ = self.__dict__.get("compare")
-        if cmp_ is None or not cmp_.on.get():
+        if cmp_ is None:
             return
         if self.__dict__.get("_cmp_due"):
             return

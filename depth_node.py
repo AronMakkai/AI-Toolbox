@@ -73,8 +73,10 @@ QUALITY = (("518", "Standard (518 px)"), ("756", "Fine (756 px)"),
            ("1024", "Finest (1024 px)"))
 TEMPORAL = (("on", "On — steady"),
             ("off", "Off — each frame alone"))
-DEFAULTS = {"layer": True, "output": "add_z", "convention": "norm",
-            "size": "518",
+SHOWS = (("grey", "Z grey"), ("heat", "Z heat"))
+DEPTH_LAYER = "depth"      # depth.R / G / B (grey or heat) beside Z
+DEFAULTS = {"layer": True, "show": "grey", "output": "add_z",
+            "convention": "norm", "size": "518",
             "near": 1.0, "far": 100.0, "sky_far": True, "edge": True,
             "temporal": "on"}
 MAX_SIDE = 1280        # frames are read at most this wide for the model
@@ -107,6 +109,7 @@ def options(n):
     d["near"] = max(1e-4, d["near"])
     d["far"] = max(d["near"] * 1.001, d["far"])
     d["size"] = str(d["size"]) if str(d["size"]) in dict(QUALITY) else "518"
+    d["show"] = d["show"] if d["show"] in dict(SHOWS) else "grey"
     return d
 
 
@@ -504,6 +507,21 @@ def to_display(z, meta):
     return np.clip((inv - 1.0 / far) / (1.0 / near - 1.0 / far), 0, 1)
 
 
+def depth_picture(z, meta, show="grey"):
+    """What depth.R/G/B hold: the Z channel as a picture, 0..1 float
+    (H, W, 3) -- grey (near white) or a heat map (near red), scaled by
+    the convention in `meta`."""
+    import numpy as np
+    u = np.clip(to_display(z, meta), 0, 1).astype(np.float32)
+    if show == "heat":
+        import cv2
+        g = (u * 255).astype(np.uint8)
+        heat = cv2.cvtColor(cv2.applyColorMap(g, cv2.COLORMAP_TURBO),
+                            cv2.COLOR_BGR2RGB)
+        return heat.astype(np.float32) / 255.0
+    return np.repeat(u[..., None], 3, axis=2)
+
+
 def guided(guide, src, radius, eps=1e-3):
     """He et al.'s guided filter: `src` smoothed so that its edges fall
     where the guide's do (both (H, W) float32, guide 0..1)."""
@@ -609,12 +627,15 @@ def add_channels(dst_path, header, chans, extra):
 
 
 def write_depth_only(path, shown, z, aspect=None):
-    """A depth picture: R = G = B = `shown` (half), Z = `z` (float)."""
+    """A depth picture: R, G, B = `shown` (half; (H, W) grey or
+    (H, W, 3)), Z = `z` (float)."""
     import numpy as np
     import OpenEXR
     import Imath
     d = np.ascontiguousarray(shown, np.float32)
-    h, w = d.shape
+    if d.ndim == 2:
+        d = np.repeat(d[..., None], 3, axis=2)
+    h, w = d.shape[:2]
     hdr = OpenEXR.Header(w, h)
     half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
     full = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
@@ -622,11 +643,11 @@ def write_depth_only(path, shown, z, aspect=None):
     if aspect:
         hdr["pixelAspectRatio"] = float(aspect)
     hdr["compression"] = Imath.Compression(Imath.Compression.ZIP_COMPRESSION)
-    h16 = d.astype(np.float16).tobytes()
     f = OpenEXR.OutputFile(path, hdr)
     try:
-        f.writePixels({"R": h16, "G": h16, "B": h16,
-                       "Z": np.ascontiguousarray(z, np.float32).tobytes()})
+        f.writePixels({c: np.ascontiguousarray(d[:, :, k]).astype(
+            np.float16).tobytes() for k, c in enumerate("RGB")}
+                      | {"Z": np.ascontiguousarray(z, np.float32).tobytes()})
     finally:
         f.close()
 
@@ -737,12 +758,15 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
             u = guided(g, u, edge_radius(fw, mw))
         z = convert(u, opts)
         out = os.path.join(out_dir, os.path.splitext(f)[0] + ".exr")
+        pic = depth_picture(z, opts, opts["show"])
         if mode == "add_z":
-            add_z(None, out, z, hdr, chans)
+            # the frame as it was + Z, and depth.R/G/B as grey or heat
+            extra = {"Z": (z, "float")}
+            for k, c in enumerate("RGB"):
+                extra[f"{DEPTH_LAYER}.{c}"] = (pic[:, :, k], "half")
+            add_channels(out, hdr, chans, extra)
         else:
-            shown = to_display(z, opts) if opts["convention"] in (
-                "inv_z", "distance") else z
-            write_depth_only(out, shown, z, aspect)
+            write_depth_only(out, pic, z, aspect)
         if i % 10 == 0 or i == len(names) - 1:
             tell(0.8 + 0.2 * (i + 1) / len(names),
                  f"Z Depth: writing ({i + 1}/{len(names)})")
@@ -763,7 +787,8 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
             "units": ("scene units" if opts["convention"] == "distance" else
                       "1 / scene units" if opts["convention"] == "inv_z" else
                       "relative, 0..1"),
-            "near": opts["near"], "far": opts["far"],
+            "show": opts["show"], "layer": DEPTH_LAYER if mode == "add_z"
+            else None, "near": opts["near"], "far": opts["far"],
             "sky_far": bool(opts["sky_far"]), "size": int(opts["size"]),
             "temporal": opts["temporal"], "edge_refine": bool(opts["edge"]),
             "note": "relative depth from the picture, not measured"}

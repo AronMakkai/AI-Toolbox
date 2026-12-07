@@ -1725,6 +1725,48 @@ class TestCompare(unittest.TestCase):
         src = open(cv.__file__, encoding="utf-8").read()
         self.assertIn('labels.insert(0, MASKED)', src)
 
+    def test_show_lists_what_the_exr_holds(self):
+        try:
+            import OpenEXR
+            import Imath
+        except ImportError:
+            self.skipTest("OpenEXR")
+        import numpy as np
+        import compare_view as cv
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "a.exr")
+            hdr = OpenEXR.Header(2, 2)
+            half = Imath.Channel(Imath.PixelType(Imath.PixelType.HALF))
+            hdr["channels"] = {c: half for c in (
+                "R", "G", "B", "A", "Z", "depth.R", "depth.G", "depth.B",
+                "N.R", "N.G", "N.B", "mask.R", "object_1")}
+            f = OpenEXR.OutputFile(p, hdr)
+            f.writePixels({c: np.zeros((2, 2), np.float16).tobytes()
+                           for c in hdr["channels"]})
+            f.close()
+            labels = [l for l, _c in cv.layers_of(p)]
+            self.assertEqual(labels, ["RGB", "A", "Z", "object_1", "N",
+                                      "depth", "mask.R"])
+            self.assertEqual(dict(cv.layers_of(p))["N"],
+                             ["N.R", "N.G", "N.B"])
+        self.assertEqual(cv.layers_of("/nope.exr"), [])
+
+    def test_z_depth_writes_grey_or_heat_beside_z(self):
+        import numpy as np
+        import depth_node as dn
+        o = dn.options({})
+        self.assertEqual(o["show"], "grey")
+        self.assertEqual(dn.options({"settings": {"depth": {"show": "x"}}})
+                         ["show"], "grey")
+        z = np.linspace(0, 1, 16, dtype=np.float32).reshape(4, 4)
+        g = dn.depth_picture(z, o, "grey")
+        self.assertEqual(g.shape, (4, 4, 3))
+        self.assertTrue(np.allclose(g[..., 0], g[..., 2]))
+        h = dn.depth_picture(z, o, "heat")
+        self.assertFalse(np.allclose(h[..., 0], h[..., 2]))   # coloured
+        self.assertIn("depth_picture(z, opts, opts[\"show\"])",
+                      open(dn.__file__, encoding="utf-8").read())
+
     def test_a_right_click_counts_only_on_the_line(self):
         import compare_view as cv
         self.assertTrue(cv.near_line(105, 300, 100, 50, 0))

@@ -1,9 +1,13 @@
-"""Compare, in the viewport of every node.
+"""Show and Compare, in the viewport of every node.
 
 One bar at the top of every node's viewer -- the modules' tabs and the
 Input / Output / Merge / Z Depth / Normals panel alike -- and one set
 of choices shared by all of them:
 
+  Show     what is in the node's result EXR, at all times: RGB, or
+           any other channel or layer it holds (A, Z, depth, N, lens,
+           the mattes...). Anything but RGB is drawn over the module's
+           own viewer, from the node's rendered frames.
   Compare  on / off
   vs       what the open node (A) is held against (B): "Previous node"
            (whatever feeds it), or any node upstream of it, the Input
@@ -26,6 +30,11 @@ import os
 import tkinter as tk
 
 MODES = ("Wipe", "Difference", "Dissolve")
+RGB = "RGB"
+# 3-channel layers that are data, not colour: shown as they are
+# (normals -1..1 brought to 0..1), not through the display transform.
+DATA_LAYERS = {"N", "depth", "normal", "normals", "P", "position", "uv",
+               "motion", "velocity"}
 PREVIOUS = "Previous node"
 # SAM 3 nodes: the node's own cut-out -- the masked element over the
 # colour chosen in SAM 3's panel (its Colour swatch) -- against the
@@ -58,6 +67,40 @@ def over_colour(pic, alpha, name):
                    0, 255).astype(np.uint8)
 BAR_BG = "#0D0D0D"
 LINE = "#E6C229"
+
+
+def layers_of(path):
+    """What an EXR holds, as the Show dropdown lists it: [(label,
+    [channel names])] -- "RGB" first (R, G, B), then the other plain
+    channels one by one (A, Z...), then each layer: name for its
+    R/G/B, name.X for a single channel. [] if it cannot be read."""
+    import OpenEXR
+    try:
+        names = list(OpenEXR.InputFile(path).header()["channels"].keys())
+    except Exception:
+        return []
+    plain = [c for c in names if "." not in c]
+    out = []
+    if all(c in plain for c in "RGB"):
+        out.append((RGB, ["R", "G", "B"]))
+    for c in plain:
+        if c not in ("R", "G", "B"):
+            out.append((c, [c]))
+    groups = {}
+    for c in names:
+        if "." in c:
+            layer, ch = c.rsplit(".", 1)
+            groups.setdefault(layer, []).append(ch)
+    for layer in sorted(groups):
+        chs = groups[layer]
+        if all(c in chs for c in "RGB"):
+            out.append((layer, [f"{layer}.{c}" for c in "RGB"]))
+            rest = [c for c in chs if c not in ("R", "G", "B")]
+        else:
+            rest = chs
+        for c in rest:
+            out.append((f"{layer}.{c}", [f"{layer}.{c}"]))
+    return out
 
 
 def wipe_side(w, h, px, py, angle_deg):
@@ -101,6 +144,7 @@ class CompareView:
         self.on = tk.BooleanVar(value=False)
         self.target = tk.StringVar(value=PREVIOUS)
         self.mode = tk.StringVar(value="Wipe")
+        self.layer = tk.StringVar(value=RGB)
         self.amount = tk.DoubleVar(value=50.0)
         self.px, self.py, self.angle = 0.5, 0.5, 0.0
         self.bars = {}            # tab key -> {"bar", "combo", "cv", ...}
@@ -114,7 +158,7 @@ class CompareView:
                 col.trace_add("write", lambda *_: self.refresh())
             except Exception:
                 pass
-        for v in (self.on, self.target, self.mode):
+        for v in (self.on, self.target, self.mode, self.layer):
             v.trace_add("write", lambda *_: self.refresh())
         self.amount.trace_add("write", lambda *_: self.draw())
 
@@ -140,11 +184,16 @@ class CompareView:
         else:
             bar.pack(side="top", fill="x")
         fsm = ui.at.FSM
+        tk.Label(bar, text="Show", font=fsm, bg=BAR_BG,
+                 fg=ui.at.G).pack(side="left", padx=(12, 4), pady=4)
+        show = ttk.Combobox(bar, textvariable=self.layer, values=[RGB],
+                            state="readonly", font=fsm, width=12)
+        show.pack(side="left", padx=(0, 14))
         tk.Checkbutton(bar, text="Compare", variable=self.on, bg=BAR_BG,
                        fg=ui.at.W, selectcolor="#222222",
                        activebackground=BAR_BG, activeforeground=ui.at.W,
                        font=fsm, bd=0, highlightthickness=0
-                       ).pack(side="left", padx=(12, 8), pady=4)
+                       ).pack(side="left", padx=(0, 8), pady=4)
         tk.Label(bar, text="vs", font=fsm, bg=BAR_BG,
                  fg=ui.at.G).pack(side="left")
         combo = ttk.Combobox(bar, textvariable=self.target, values=[PREVIOUS],
@@ -172,7 +221,8 @@ class CompareView:
         cv.bind("<B1-Motion>", self._drag)
         for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
             cv.bind(seq, self._rotate)
-        self.bars[key] = {"bar": bar, "combo": combo, "btns": btns,
+        self.bars[key] = {"bar": bar, "combo": combo, "show": show,
+                          "btns": btns,
                           "amt": amt, "amt_lbl": amt_lbl, "note": note,
                           "cv": cv, "rf": rf}
         self._style(key)
@@ -266,13 +316,21 @@ class CompareView:
         if self.target.get() not in labels:
             self.target.set(PREVIOUS)
             return                          # (the trace calls again)
+        frame = int(getattr(ui, "_frame", 0) or 0)
+        pa = self.result_path(nid) if n is not None else None
+        shows = self.shows(pa, frame) if pa else [(RGB, ["R", "G", "B"])]
+        if self.layer.get() not in [l for l, _c in shows]:
+            self.layer.set(RGB)
+            return                          # (the trace calls again)
+        on = self.on.get() or self.layer.get() != RGB
         for key, b in self.bars.items():
             b["combo"].configure(values=labels)
+            b["show"].configure(values=[l for l, _c in shows])
             self._style(key)
-            if not self.on.get():
+            if not on:
                 b["cv"].place_forget()
                 b["note"].configure(text="")
-        if not self.on.get():
+        if not on:
             return
         key = self._visible_key()
         if key is None:
@@ -287,6 +345,8 @@ class CompareView:
         for other, ob in self.bars.items():
             if other != key:
                 ob["cv"].place_forget()
+        if not self.on.get():
+            return self._show_only(b, n, nid, pa, frame)
         if n is None or n["type"] == "input" and self.target.get() == PREVIOUS:
             return self._say(b, "Open a node to compare it with one before "
                                 "it.")
@@ -301,15 +361,18 @@ class CompareView:
         if missing:
             return self._say(b, " and ".join(missing) + " not rendered "
                              "at this frame — Render it first.")
-        frame = int(getattr(ui, "_frame", 0) or 0)
+        layer = self.layer.get()
         b["note"].configure(text=f"A {self._label(n)}  ·  B "
                                  f"{self._label(node(ui.script, tid))}"
-                                 f"  ·  frame {frame + 1}")
+                                 f"  ·  frame {frame + 1}"
+                                 + (f"  ·  {layer}" if layer != RGB
+                                    else ""))
         self._token += 1
         token = self._token
 
         def work():
-            return (self.picture(pa, frame), self.picture(pb, frame))
+            return (self.shown(pa, frame, layer),
+                    self.shown(pb, frame, layer))
 
         def done(res, err):
             if token != self._token:
@@ -320,6 +383,100 @@ class CompareView:
             self._shown = res
             self.draw()
         ui._bg(work, done)
+
+    def shows(self, folder, frame):
+        """The Show dropdown's entries for that frame of a result."""
+        from node_graph import frame_files, window_of_path
+        names = frame_files(folder)
+        win = window_of_path(folder)
+        j = frame - (win[0] if win else 0)
+        if not names or not 0 <= j < len(names) \
+                or not names[j].lower().endswith(".exr"):
+            return [(RGB, ["R", "G", "B"])]
+        key = ("layers", folder, names[j])
+        if key not in self.pics:
+            self.pics[key] = layers_of(os.path.join(folder, names[j])) \
+                or [(RGB, ["R", "G", "B"])]
+        return self.pics[key]
+
+    def shown(self, folder, frame, layer):
+        """Frame `frame` of a result as the viewer shows `layer`: the
+        picture for RGB, else that channel or layer as a picture (a
+        result without it shows its RGB)."""
+        import numpy as np
+        import depth_node as dn
+        from node_graph import frame_files, window_of_path
+        if layer == RGB:
+            return self.picture(folder, frame)
+        names = frame_files(folder)
+        win = window_of_path(folder)
+        j = frame - (win[0] if win else 0)
+        if not names or not 0 <= j < len(names):
+            return None
+        chans = dict(self.shows(folder, frame)).get(layer)
+        if not chans:
+            return self.picture(folder, frame)
+        key = (folder, names[j], layer)
+        if key in self.pics:
+            return self.pics[key]
+        path = os.path.join(folder, names[j])
+        hdr, data = dn.read_exr(path)
+        if len(chans) == 3:
+            h2 = dict(hdr)
+            h2["channels"] = {c: hdr["channels"][k]
+                              for c, k in zip("RGB", chans)}
+            a = dn.exr_rgb(h2, {c: data[k] for c, k in zip("RGB", chans)})
+            name = layer.rsplit(".", 1)[0]
+            if name in DATA_LAYERS:
+                if float(np.nanmin(a)) < -0.01:       # normals: -1..1
+                    a = a * 0.5 + 0.5
+                pic = (np.clip(np.nan_to_num(a), 0, 1) * 255).astype(np.uint8)
+            else:                                     # a colour layer
+                try:
+                    cs = self.app._resolve_input_colour(
+                        self.app.CS_AUTO, folder, names)[0]
+                except Exception:
+                    cs = "linear"
+                pic = np.asarray(self.app._e2m_exposed_display(
+                    self.app._cs_to_lin709(np.nan_to_num(a), cs or "linear")))
+        else:
+            h2 = dict(hdr)
+            h2["channels"] = {c: hdr["channels"][chans[0]] for c in "RGB"}
+            v = dn.exr_rgb(h2, {c: data[chans[0]] for c in "RGB"})[:, :, 0]
+            if layer == "Z" or layer.endswith(".Z"):
+                u = dn.to_display(v, dn.sidecar(folder))
+            else:
+                u = np.clip(np.nan_to_num(v), 0, 1)
+            pic = np.repeat((u * 255).astype(np.uint8)[..., None], 3, axis=2)
+        if len(self.pics) > 24:
+            self.pics.clear()
+        self.pics[key] = pic
+        return pic
+
+    def _show_only(self, b, n, nid, pa, frame):
+        """Show (no Compare): the chosen layer of the open node's
+        result over the module's viewer."""
+        layer = self.layer.get()
+        if not pa:
+            return self._say(b, f"{self._label(n)} not rendered at this "
+                                f"frame \u2014 Render it to see its {layer}.")
+        b["note"].configure(text=f"{self._label(n)}  \u00b7  {layer}  "
+                                 f"\u00b7  frame {frame + 1}")
+        self._token += 1
+        token = self._token
+
+        def work():
+            return self.shown(pa, frame, layer)
+
+        def done(res, err):
+            if token != self._token:
+                return
+            if err or res is None:
+                return self._say(b, f"Could not read frame {frame + 1}"
+                                    + (f": {err}" if err else "."))
+            self._shown = (res, None)
+            self.draw()
+        self.ui._bg(work, done)
 
     def _masked(self, b, n, nid):
         """A SAM 3 node: the plate (A) against its masked element over
@@ -426,7 +583,7 @@ class CompareView:
         from PIL import Image, ImageTk
         import numpy as np
         key = self._visible_key()
-        if key is None or not self.on.get():
+        if key is None or not (self.on.get() or self.layer.get() != RGB):
             return
         cv = self.bars[key]["cv"]
         if self._shown is None:
@@ -441,11 +598,14 @@ class CompareView:
         a, b = self._shown
         w, h, size, ox, oy = self._fit(cv, a.shape)
         A = np.asarray(Image.fromarray(a).resize(size, Image.BILINEAR))
-        B = np.asarray(Image.fromarray(b).resize(size, Image.BILINEAR))
         mode = self.mode.get()
-        amt = float(self.amount.get()) / 100.0
-        out = compose(A, B, mode, self.px, self.py, self.angle,
-                      mix=amt, gain=1.0 + amt * 15.0)
+        if b is None:                         # Show alone: no compare
+            out, mode = A, None
+        else:
+            B = np.asarray(Image.fromarray(b).resize(size, Image.BILINEAR))
+            amt = float(self.amount.get()) / 100.0
+            out = compose(A, B, mode, self.px, self.py, self.angle,
+                          mix=amt, gain=1.0 + amt * 15.0)
         self._photo = ImageTk.PhotoImage(Image.fromarray(out))
         cv.delete("all")
         cv.create_image(ox, oy, image=self._photo, anchor="nw")
