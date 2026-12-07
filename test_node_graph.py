@@ -1740,7 +1740,10 @@ class TestCompare(unittest.TestCase):
         ch = cv.over_colour(pic, alpha, "Checker")
         self.assertIn(int(ch[0, 3, 0]), (150, 90))
         src = open(cv.__file__, encoding="utf-8").read()
-        self.assertIn('labels.insert(0, MASKED)', src)
+        self.assertIn('labels = [MASKED, INVERTED]', src)
+        inv = cv.over_colour(pic, 1 - alpha, "Green")
+        self.assertEqual(tuple(inv[0, 0]), cv.SWATCHES["Green"])
+        self.assertEqual(tuple(inv[0, 3]), (200, 200, 200))
 
     def test_show_lists_what_the_exr_holds(self):
         try:

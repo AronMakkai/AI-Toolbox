@@ -6203,7 +6203,11 @@ class NodeGraphUI:
                     return                  # a stale preview: not shown
                 a = np.asarray(o.convert("RGB"))
                 b = np.asarray(m.convert("RGB").resize(o.size))
-                cmp_.set_preview(self.sel, int(self._frame), a, b)
+                al = getattr(app, "_wipe_alpha_base", None)
+                if al is not None:
+                    al = np.asarray(al.convert("L").resize(o.size),
+                                    np.float32) / 255.0
+                cmp_.set_preview(self.sel, int(self._frame), a, b, al)
             app._wipe_draw_on_main = to_compare
         try:
             if getattr(app, "sam_mode", None) == "wipe":

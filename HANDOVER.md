@@ -541,3 +541,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 ## 2026-12-07 — SAM 3: no Play
 
 - In the graph, SAM 3 and SAM 3 – Shot lose Play, Loop and the speed button (`_sam_no_wipe` hides `sam_play_btn`, `sam_loop_btn`, `sam_speed_btn`). The standalone SAM module on the other branches is untouched.
+
+## 2026-12-07 — SAM 3 compare: Masked or Inverted only
+
+- On SAM 3 and SAM 3 – Shot the vs dropdown holds only `MASKED` and the new `INVERTED` ("Inverted mask over colour": everything but the element, over the Colour). No Previous node / upstream nodes there.
+- `_masked(..., invert)` does both; a preview carries its matte (`app._wipe_alpha_base`, set in `ai_toolbox.py` on main) so the inverted view works before a render too.

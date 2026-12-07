@@ -41,6 +41,7 @@ PREVIOUS = "Previous node"
 # colour chosen in SAM 3's panel (its Colour swatch) -- against the
 # plate. Offered first on those nodes, and chosen when one is opened.
 MASKED = "Masked element over colour"
+INVERTED = "Inverted mask over colour"
 SWATCHES = {"Green": (0, 200, 64), "Red": (204, 51, 51),
             "Blue": (51, 102, 204), "Teal": (0, 170, 170),
             "Purple": (153, 51, 204), "Yellow": (204, 170, 0)}
@@ -379,7 +380,9 @@ class CompareView:
                                if n is not None else [])
         sam = n is not None and n["type"] in ("sam", "samshot")
         if sam:
-            labels.insert(0, MASKED)
+            # SAM 3 compares the plate with its own matte only: the
+            # element over the colour, or everything but the element.
+            labels = [MASKED, INVERTED]
         came, self._was = nid != self._was, nid
         was_sam, self._sam = self._sam, sam
         if came and sam:
@@ -388,8 +391,8 @@ class CompareView:
             # another node is opened.)
             if not was_sam:
                 self._on_before = self.on.get()
-            if self.target.get() != MASKED or not self.on.get() \
-                    or self.mode.get() != "Wipe":
+            if self.target.get() not in (MASKED, INVERTED) \
+                    or not self.on.get() or self.mode.get() != "Wipe":
                 self.target.set(MASKED)
                 self.mode.set("Wipe")
                 self.on.set(True)
@@ -403,7 +406,7 @@ class CompareView:
             self.mode.set("Wipe")
             return
         if self.target.get() not in labels:
-            self.target.set(PREVIOUS)
+            self.target.set(MASKED if sam else PREVIOUS)
             return                          # (the trace calls again)
         frame = int(getattr(ui, "_frame", 0) or 0)
         pa = self.result_path(nid) if n is not None else None
@@ -458,8 +461,9 @@ class CompareView:
         if n is None or n["type"] == "input" and self.target.get() == PREVIOUS:
             return self._say(b, "Open a node to compare it with one before "
                                 "it.")
-        if self.target.get() == MASKED:
-            return self._masked(b, n, nid)
+        if self.target.get() in (MASKED, INVERTED):
+            return self._masked(b, n, nid,
+                                self.target.get() == INVERTED)
         tid = self.target_id(nid)
         if tid is None:
             return self._say(b, "Nothing comes before this node.")
@@ -598,28 +602,38 @@ class CompareView:
             self.draw()
         self.ui._bg(work, done)
 
-    def set_preview(self, nid, frame, plate, masked):
-        """SAM 3's Preview mask came back: show it (Compare on)."""
-        self.preview = (nid, int(frame), plate, masked)
+    def set_preview(self, nid, frame, plate, masked, alpha=None):
+        """SAM 3's Preview mask came back: show it (Compare on). alpha:
+        its matte (0..1), for the inverted compare."""
+        self.preview = (nid, int(frame), plate, masked, alpha)
         if not self.on.get():
             self.on.set(True)               # (the trace refreshes)
         else:
             self.refresh()
 
-    def _masked(self, b, n, nid):
+    def _masked(self, b, n, nid, invert=False):
         """A SAM 3 node: the plate (A) against its masked element over
         the panel's colour (B) -- from a Preview mask just made, else
         from the node's own rendered frames."""
         ui = self.ui
         pv = self.preview
+        what = "inverted mask" if invert else "masked element"
+        try:
+            colour = self.app.sam_removal_color.get()
+        except Exception:
+            colour = "Green"
         if pv and pv[0] == nid and pv[1] == int(getattr(ui, "_frame", 0)
                                                 or 0):
+            other = pv[3]
+            if invert and pv[4] is not None:
+                a = pv[4]
+                other = over_colour(pv[2], 1 - a, colour)
             b["note"].configure(
                 text="Preview (not rendered)  \u00b7  Selected: plate  "
-                     "\u00b7  Other: masked element over the colour  "
+                     f"\u00b7  Other: {what} over the colour  "
                      f"\u00b7  frame {pv[1] + 1}")
             self._token += 1
-            self._shown = (pv[2], pv[3])
+            self._shown = (pv[2], other)
             return self.draw()
         pa = self.result_path(nid)
         if not pa:
@@ -633,11 +647,7 @@ class CompareView:
                                      "tune it, Render to keep it.")
             return
         frame = int(getattr(ui, "_frame", 0) or 0)
-        try:
-            colour = self.app.sam_removal_color.get()
-        except Exception:
-            colour = "Green"
-        b["note"].configure(text=f"Selected: plate  \u00b7  Other: masked element over "
+        b["note"].configure(text=f"Selected: plate  \u00b7  Other: {what} over "
                                  f"{colour}  \u00b7  frame {frame + 1}")
         self._token += 1
         token = self._token
@@ -647,7 +657,8 @@ class CompareView:
             alpha = self.alpha(pa, frame)
             if pic is None or alpha is None:
                 return pic, None
-            return pic, over_colour(pic, alpha, colour)
+            return pic, over_colour(pic, 1 - alpha if invert else alpha,
+                                    colour)
 
         def done(res, err):
             if token != self._token:
