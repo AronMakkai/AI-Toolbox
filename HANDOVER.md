@@ -302,6 +302,11 @@ prefixes. Use this table before searching.
 - To keep the picture: branch Z Depth off and EXR Merge it back (layer e.g. `depth`).
 - Not verified: real weights (huggingface.co is blocked from the dev sandbox; tested with random weights on CPU, 40 frames 480×270 ≈ 2 min), MPS on a Mac. Tests: `TestZDepth`.
 
+## Slow-model notice narrowed; Lens layer default (7 Dec 2026, all branches)
+- Blip Blop (`_slow_model_notice`) now only when the selection about to run has a **fal.ai video model** on: `App.FAL_VIDEO_MODELS` = topaz, wan_vace, seedvr, flashvsr. Gate `_slow_notice_due(attr)` reads `self.__dict__[attr]` (`_usc_sel` / `_ups_sel` / `_det_sel`; `SLOW_NOTICE_SEL` maps Batch keys). Graph: `patience()` now gated by `_has_fal_video_node()` (non-bypassed nodes' `settings.state.models`); `AI_NODES` gone. Tests: TestPatienceNotice; TestSlowModelNotice still passes (one `self._slow_model_notice()` per entry, after the guard).
+- Lens Studio: `organic_layer_var` (Effect as EXR layer "lens", source stays main) **defaults on**; non-EXR source still falls back to a plain render with a log line.
+- Merged main → studio-toolbox → studio-toolbox-nodes → nodes_optimised.
+
 ## Z Depth node, as planned (7 Dec 2026, nodes_optimised)
 Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is research-only, VDA Base/Large non-commercial; DA3 Base is Apache but not needed).
 - **Write**: `add_z` (default) copies the source EXR — header and every channel, raw bytes — and adds `Z` float (`add_z`, `read_exr`); `depth_only` = R=G=B shown + Z. Non-EXR frames fall back to depth_only.
