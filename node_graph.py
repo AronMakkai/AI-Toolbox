@@ -5444,23 +5444,41 @@ class NodeGraphUI:
         return self.run_input()
 
     # ── the patience notice ──────────────────────────────────────────
-    AI_NODES = ("upstudio", "detail", "upscale", "fixframes")
+    # Only models that run on fal.ai AND take many frames per call
+    # (App.FAL_VIDEO_MODELS) are slow enough to warrant it; a script of
+    # local nodes (tone map, ESRGAN, Z Depth, RIFE...) runs quietly.
 
     MANY_SHOTS_TEXT = ("Furthermore, you are running this on multiple shots. "
                        "This can take hours, rather than minutes.")
 
+    def _has_fal_video_node(self):
+        """True when a node of the script that will run has a fal.ai
+        video model switched on."""
+        fal = getattr(self.app, "FAL_VIDEO_MODELS", None) or ()
+        for n in self.script["nodes"]:
+            if is_bypassed(n, self.shot_mode):
+                continue
+            models = ((n.get("settings") or {}).get("state")
+                      or {}).get("models") or {}
+            try:
+                if any(on and m in fal for m, on in dict(models).items()):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def patience(self, always=False, many=False):
         """The app's "external models are slow" notice, once at the
-        start of a run from the graph: when the script has a node that
-        calls an AI model, and always for a run over many shots. "I
+        start of a run from the graph: when the script has a node with
+        a fal.ai video model switched on, and nothing else. (`always`
+        only widens the text for a many-shot run, never the trigger.) "I
         hear you" keeps it away for the rest of the session. (During
         the run itself the modules' own notices stay quiet, or there
         would be one per node per shot.)"""
         app = self.app
         if getattr(app, "_ng_notice_heard", False):
             return False
-        if not always and not any(n["type"] in self.AI_NODES
-                                  for n in self.script["nodes"]):
+        if not self._has_fal_video_node():
             return False
         try:
             app._slow_notice_heard = False
