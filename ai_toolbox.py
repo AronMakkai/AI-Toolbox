@@ -27681,6 +27681,22 @@ def cs_convert(a, src, dst):
         self.sam_scale_btn._lbl.bind("<Button-2>", self._sam_scale_menu)
         self.sam_scale_btn._lbl.bind("<Button-3>", self._sam_scale_menu)
 
+        # The variable is what a project or a node's settings bring
+        # back; the number the run uses (and the button's text) follow
+        # it, so a saved "0.5 — Half" really runs at half size.
+        def _sam_scale_follow(*_a):
+            try:
+                val = float(self.sam_scale_var.get().split()[0])
+            except Exception:
+                return
+            self.sam_input_scale = max(0.1, min(1.0, val))
+            try:
+                self.sam_scale_btn.configure(
+                    text=f"⧺  Scale: {self.sam_input_scale:.2f}")
+            except Exception:
+                pass
+        self.sam_scale_var.trace_add("write", _sam_scale_follow)
+
         # Corridor keyer pixel pickers — click a button, then click a
         # pixel on the frame; its Rec.709 luma becomes Luma Hi / Lo.
         self._sam_pick_luma = None
