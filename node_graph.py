@@ -6299,7 +6299,29 @@ class NodeGraphUI:
         if os.path.isdir(str(p)):
             return len(frame_files(p)) or None
         st = self.__dict__.get("_view_state") or {}
-        return int(st.get("n") or 0) or None if st.get("path") == p else None
+        if st.get("path") == p and int(st.get("n") or 0):
+            return int(st["n"])
+        # A movie whose length the viewer has not read (another node is
+        # open, or it has not been looked at yet): asked of the file
+        # itself, once. Without a length Render could not pick its few
+        # frames and rendered the whole clip.
+        try:
+            key = (str(p), os.path.getmtime(str(p)))
+        except Exception:
+            return None
+        memo = self.__dict__.setdefault("_movie_len", {})
+        if key not in memo:
+            cnt = 0
+            try:
+                app = self.app
+                fps = float(app._ff_probe_fps(p) or 24.0)
+                info = app._x264_probe(p)
+                cnt = int(info.get("nb_frames") or 0) or int(
+                    round(float(info.get("duration") or 0) * fps))
+            except Exception:
+                cnt = 0
+            memo[key] = cnt
+        return memo[key] or None
 
     def _whole_clip_node(self, n):
         """A Fix Missing Frames with markers saved for this shot: they

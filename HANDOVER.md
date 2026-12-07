@@ -583,3 +583,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 
 - `settings.motionblur.layer` / `settings.retime.layer`, OFF by default (these nodes exist to change the picture). On: `_write(..., layer)` leaves R, G, B as they came and adds the result as `motionblur.R/G/B` or `retime.R/G/B` (`motionblur_node.LAYER`). Retime: each new frame keeps the picture of the nearest source frame.
 - Frames that pass through untouched (nothing to blur) get no layer.
+
+## 2026-12-07 — Render on a movie Input: the few frames, not the clip
+
+- `frame_count()` only knew a movie's length from the viewer (`_view_state`, when the Input was the thing being viewed); otherwise None → `run_window` said "the Input's length is not known" → every frame. It now asks the file (ffprobe, memo per path+mtime in `_movie_len`).
+- Still whole-clip by design: SAM 3 – Shot, Retime, Wan inpaint ticked in Expansion (`WHOLE_SHOT_MODELS`), Fix Missing Frames with saved markers in Shot Mode. The log line "Render — every frame: <why>" names which.
