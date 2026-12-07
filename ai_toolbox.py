@@ -284,7 +284,7 @@ FSM = ("Helvetica Neue", 10)
 # picture has -- red and bold, so it is seen at a glance.
 LAYER_FONT = ("Helvetica Neue", 10, "bold")
 LAYER_FG = "#FF4444"
-FM  = ("Menlo", 10)
+FM  = ("Consolas", 10) if IS_WIN else ("Menlo", 10)   # monospace
 
 # ── SETUP STEP STATES ────────────────────────────────────────────────
 ST_UNKNOWN    = "unknown"
@@ -370,6 +370,14 @@ class App(tk.Tk):
         caches, project save/load) keeps working; only the tab BUTTONS
         for other modules are hidden. None = full toolbox."""
         super().__init__()
+        if IS_WIN:
+            # Tk on Windows counts a point as 96/72 of a pixel; on macOS
+            # as one. The layout was drawn on a Mac, so text sizes are
+            # read the Mac way -- the same proportions on both.
+            try:
+                self.tk.call("tk", "scaling", 1.0)
+            except Exception:
+                pass
         self._enabled_tabs = list(modules) if modules else None
         self.title(title or f"AI-Toolbox {APP_VERSION} — Aron Makkai")
         self.minsize(1020, 760)
