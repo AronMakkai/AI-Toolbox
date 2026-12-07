@@ -2369,10 +2369,16 @@ def sam_is_running(app):
     fn = getattr(app, "_sam_is_running", None)
     if fn is not None:
         return bool(fn())
-    try:
-        return "CANCEL" in str(app.sam_btn.cget("text")).upper()
-    except Exception:
-        return False
+    # (the button is a frame around a label: the words are the label's.
+    # Asking the frame for them raised, was read as "not running", and
+    # every SAM 3 node "failed: did not start" while SAM 3 ran on.)
+    btn = getattr(app, "sam_btn", None)
+    for w in (getattr(btn, "_lbl", None), btn):
+        try:
+            return "CANCEL" in str(w.cget("text")).upper()
+        except Exception:
+            continue
+    return False
 
 
 def _next(app):
@@ -3002,7 +3008,9 @@ class NodeGraphUI:
     # (Its "Preview mask on frame" stays: one frame, straight from the
     # panel's settings, nothing cached -- the quick way to tune. What
     # it finds is shown by the viewport's Compare: _sam_no_wipe.)
-    OWN_COMPARES = ("sam_wipe_btn",)
+    # SAM 3's "Open output folder" goes too: a node's frames are in the
+    # cache, and the Output node is where a script's result lands.
+    OWN_COMPARES = ("sam_wipe_btn", "sam_jump")
 
     def _hide_run_buttons(self):
         for name in self.RUN_BUTTONS + self.OWN_COMPARES:

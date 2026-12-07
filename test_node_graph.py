@@ -1928,5 +1928,21 @@ class TestStopStopsEverything(unittest.TestCase):
         ui.stop_run()
         self.assertEqual(said[-1], "Nothing is running.")
 
+
+class TestSamIsRunning(unittest.TestCase):
+    def test_the_words_are_read_from_the_buttons_label(self):
+        class Lbl:
+            def __init__(self, t): self.t = t
+            def cget(self, k): return self.t
+
+        class Btn:                         # a frame: it has no "text"
+            def __init__(self, t): self._lbl = Lbl(t)
+            def cget(self, k): raise RuntimeError('unknown option "-text"')
+        app = type("A", (), {})()
+        app.sam_btn = Btn("CANCEL RENDER")
+        self.assertTrue(ng.sam_is_running(app))
+        app.sam_btn = Btn("RUN SAM 3 ON SEQUENCE")
+        self.assertFalse(ng.sam_is_running(app))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
