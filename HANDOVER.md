@@ -525,3 +525,10 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - Pass the mask channels through Lens Studio's output.
 - Keep source highlights when Expansion Studio's input is already HDR.
 - Fixed-size aspect-fit in Upscale Studio.
+
+## 2026-12-07 — Expansion Studio: "Add as EXR layer"
+
+- The old "Multi model output" tick is now "Add as EXR layer" (red, bold, same as every other node) in Expansion, Upscale and Detail Studio.
+- Expansion Studio: on by default (`usc_multi_var`). Every ticked model is written as its own layer (tonemap / topaz / wan_inpaint); main RGB holds the model being viewed. Off = only the viewed model is written.
+- Upscale and Detail Studio: renamed only, still off by default.
+- Changed on main (`ai_toolbox.py`, `test_organic_masks.py`) and merged down.
