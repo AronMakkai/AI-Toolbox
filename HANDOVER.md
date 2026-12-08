@@ -597,3 +597,9 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - Mac: `build_dmg.sh` now copies every non-test .py (it listed four by name, so new nodes were missing from builds); no `open` on CI.
 - `.github/workflows/build-installers.yml`: on every push to nodes_optimised (not .md): Windows job (tests, app opens, ISCC build, silent install check), macOS job (tests, app opens, build_dmg.sh, mounts the DMG and checks the files), `windows-first-run` (the real one-time setup + launcher on a clean runner, not blocking), then `release` publishes both files as the `nodes-latest` pre-release.
 - Unsigned: SmartScreen ("More info → Run anyway") on Windows, Gatekeeper on Mac (Fix Permissions.command).
+
+## 2026-12-08 — Expansion Studio, Wan inpaint: "Max (nits)"
+
+- Problem: Wan's detail MULTIPLIES the analytic level (`_hdr_ai_merge` modulates by gen/mean), so its brighter strokes go far past the Target peak (3732 nits on a 1000-nit peak in the test plate).
+- `usc_ai_max_var` (0.1–1.0, a share of the Target peak; label shows nits) on the Highlights tab. `_hdr_rolloff(scene, max_white)`: identity below 0.6 × max, tanh shoulder above, on luminance (colour ratios kept). `_usc_ai_cap` is applied in `_usc_merge_wan` (preview) and `_usc_ai_apply` (render, only when a Wan generation is in play). Default 1.0 = never past the Target peak.
+- Max and Amount redraw the Wan preview from the cache (debounced 60 ms). Saved with the node (usc_ prefix).
