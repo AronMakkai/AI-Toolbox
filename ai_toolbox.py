@@ -9582,6 +9582,37 @@ def cs_convert(a, src, dst):
         return (analytic * (1.0 - w)
                 + modulated * w).astype(np.float32)
 
+    @classmethod
+    def _hdr_rolloff(cls, scene, max_white, start=0.6):
+        """A soft ceiling on a scene-referred frame (1.0 = diffuse
+        white): luminance below `start` x max is left exactly as it is;
+        above, it is eased towards `max_white` and never reaches past
+        it. Colour ratios are kept (the pixel is scaled, not each
+        channel clipped).
+
+        Why not just a lower Target peak: that moves every highlight
+        the knee touches, across the frame. The trouble with Wan inpaint
+        is narrower -- its detail MULTIPLIES the expanded level, so its
+        brighter-than-average strokes land above the peak itself. A
+        shoulder takes only those tops down, smoothly (the curve leaves
+        the straight line with slope 1, so there is no visible kink),
+        and the detail inside stays readable rather than flattening
+        into a plateau as a clip would."""
+        import numpy as np
+        x = np.asarray(scene, np.float32)
+        m = max(1e-3, float(max_white))
+        s0 = float(start) * m
+        y = x @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        hi = y > s0
+        if not np.any(hi):
+            return x
+        span = max(1e-6, m - s0)
+        y2 = y.copy()
+        y2[hi] = s0 + span * np.tanh((y[hi] - s0) / span)
+        ratio = np.ones_like(y)
+        ratio[hi] = y2[hi] / np.maximum(y[hi], 1e-9)
+        return (x * ratio[..., None]).astype(np.float32)
+
     HDR_MODEL_DIR = os.path.join(os.path.expanduser("~"), ".ai_toolbox",
                                  "models", "hdr")
     _hdr_sessions = {}
@@ -32401,14 +32432,36 @@ print("EXR write complete")
         # ---- Highlights tab ----
         self.usc_ai_amount = tk.DoubleVar(value=1.0)
         self.usc_ai_thresh = tk.DoubleVar(value=0.96)
+        # Max: a share of the Target peak (1.0 = the peak itself), so it
+        # means the same whichever peak is chosen; shown in nits.
+        self.usc_ai_max_var = tk.DoubleVar(value=1.0)
         self.usc_ai_thresh.trace_add("write", lambda *_: (
             self._usc_mode == "hlblack" and self._usc_display()))
+
+        def _max_nits(v):
+            try:
+                return f"{v * self._hdr_peak_nits(self.usc_hdr_peak_var.get()):.0f}"
+            except Exception:
+                return "?"
         for _lbl, _var, _a, _b, _res, _fmt, _tip in (
             ("Amount", self.usc_ai_amount, 0.0, 1.0, 0.05,
              lambda v: f"{v:.2f}",
              "How much of the generated detail is\nmixed in. It never darkens the "
              "result,\nso 0 is exactly the analytic expansion\nand 1 is as much as "
              "the model offers."),
+            ("Max (nits)", self.usc_ai_max_var, 0.1, 1.0, 0.01, _max_nits,
+             "How bright the result may get, in nits\n"
+             "(a share of the Target peak: all the way\n"
+             "right is the peak itself).\n\n"
+             "A soft shoulder, not a clip: brightness\n"
+             "below about 60% of it is untouched, above\n"
+             "that it is eased towards it -- the detail\n"
+             "Wan put in stays readable, it just cannot\n"
+             "overshoot. Wan's detail is brightest on top\n"
+             "of what was blown, which is why it can come\n"
+             "out hotter than the Target peak alone.\n\n"
+             "Live: moving it redraws the preview from\n"
+             "the cached result, nothing is re-generated."),
             ("Clip level", self.usc_ai_thresh, 0.80, 1.0, 0.01,
              lambda v: f"{v:.2f}",
              "What counts as blown. Lower it and\nmore of the image is handed to the "
@@ -32416,6 +32469,31 @@ print("EXR write complete")
              "it will repaint\nwith invented detail.")):
             self._ff_slider_factory(_hi_tab)(_lbl, _var, _a, _b, _res,
                                              _fmt, _tip)
+        def _ai_live(*_a):
+            # Max / Amount: the Wan result on screen is rebuilt from
+            # the cached generation -- debounced, so a drag does not
+            # queue one rebuild per pixel of travel.
+            if self.__dict__.get("_usc_ai_live_job"):
+                try:
+                    self.after_cancel(self._usc_ai_live_job)
+                except Exception:
+                    pass
+
+            def go():
+                self._usc_ai_live_job = None
+                try:
+                    if self._usc_view_model == "wan_vace":
+                        self._usc_view("wan_vace", explicit=False)
+                except Exception:
+                    pass
+            self._usc_ai_live_job = self.after(60, go)
+        for _v in (self.usc_ai_max_var, self.usc_ai_amount):
+            _v.trace_add("write", _ai_live)
+        # (its label reads the peak: nudge it when the peak changes)
+        self.usc_hdr_peak_var.trace_add(
+            "write", lambda *_: self.usc_ai_max_var.set(
+                self.usc_ai_max_var.get()))
+
         self.usc_ai_mask_btn = tk.Label(_hi_tab, text="Show blown mask",
             font=FSM, bg="#1A1A1A", fg=G, cursor="hand2", padx=8, pady=3,
             highlightthickness=1, highlightbackground=BD)
@@ -33860,6 +33938,23 @@ print("EXR write complete")
             to_pq=False, eotf=self._usc_eotf(), gamut="bt709",
             scale="white", soft=self._usc_soft())
 
+    def _usc_ai_max_white(self):
+        """Wan inpaint's Max as a level (1.0 = diffuse white): the
+        share of the Target peak the slider is at."""
+        try:
+            frac = float(self.usc_ai_max_var.get())
+        except Exception:
+            frac = 1.0
+        frac = min(1.0, max(0.05, frac))
+        try:
+            peak = float(self._hdr_peak_nits(self.usc_hdr_peak_var.get()))
+        except Exception:
+            peak = 1000.0
+        return frac * peak / self.HDR_SDR_WHITE
+
+    def _usc_ai_cap(self, scene):
+        return self._hdr_rolloff(scene, self._usc_ai_max_white())
+
     def _usc_merge_wan(self, base, g, code):
         import numpy as np
         import cv2
@@ -33867,13 +33962,13 @@ print("EXR write complete")
         if g.shape != code.shape:
             g = cv2.resize(g, (code.shape[1], code.shape[0]),
                            interpolation=cv2.INTER_LINEAR)
-        return self._hdr_ai_merge(
+        return self._usc_ai_cap(self._hdr_ai_merge(
             base, g, code,
             amount=float(self.usc_ai_amount.get()),
             thresh=float(self.usc_ai_thresh.get()),
             eotf=self.HDR_AI_SPACE,
             shadow_thresh=self._usc_shadow_thresh(),
-            shadow_amount=self._usc_shadow_amount())
+            shadow_amount=self._usc_shadow_amount()))
 
     def _usc_model_result(self, m):
         """Scene-referred result of model `m` for the frame on screen,
@@ -33904,7 +33999,7 @@ print("EXR write complete")
             if mem and mem.get("kind") == "gen":
                 return self._usc_merge_wan(base, mem["g"], code)
             if mem and mem.get("kind") == "analytic":
-                return base
+                return self._usc_ai_cap(base)
         return None
 
     # -- drawing -------------------------------------------------------
@@ -35024,26 +35119,28 @@ print("EXR write complete")
         a missing or short generation degrades rather than fails."""
         import numpy as np
         import cv2
-        if not gen_dir or i >= len(gen_names):
-            return expanded
+        if not gen_dir:
+            return expanded                 # not a Wan render
+        if i >= len(gen_names):
+            return self._usc_ai_cap(expanded)
         try:
             g = np.asarray(self._usc_read_rgb(
                 os.path.join(gen_dir, gen_names[i])), np.float32) / 255.0
         except Exception:
-            return expanded
+            return self._usc_ai_cap(expanded)
         if g.shape != code.shape:
             g = cv2.resize(g, (code.shape[1], code.shape[0]),
                            interpolation=cv2.INTER_LINEAR)
         # The MODEL's space, not the plate's: `g` came back from the
         # generation, which was fed staged frames. Decoding it with the
         # source's curve would undo the wrong transform.
-        return self._hdr_ai_merge(
+        return self._usc_ai_cap(self._hdr_ai_merge(
             expanded, g, code,
             amount=float(self.usc_ai_amount.get()),
             thresh=float(self.usc_ai_thresh.get()),
             eotf=self.HDR_AI_SPACE,
             shadow_thresh=self._usc_shadow_thresh(),
-            shadow_amount=self._usc_shadow_amount())
+            shadow_amount=self._usc_shadow_amount()))
 
     # ── the mask buttons are toggles ──
     # Showing a mask used to overwrite the picture on screen (the

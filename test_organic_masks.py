@@ -7366,6 +7366,51 @@ class TestHdrExpansionMath(unittest.TestCase):
         self.assertEqual(App._hdr_knee("nonsense"), 0.60)
 
 
+class TestWanMaxRolloff(unittest.TestCase):
+    """Expansion Studio, Wan inpaint: the Max shoulder."""
+
+    def setUp(self):
+        import numpy as np
+        self.np = np
+        from ai_toolbox import App
+        self.App = App
+
+    def _lum(self, x):
+        return x @ self.np.array([0.2126, 0.7152, 0.0722], self.np.float32)
+
+    def test_never_past_the_max_and_untouched_below_the_shoulder(self):
+        np = self.np
+        y = np.linspace(0.0, 40.0, 4001, dtype=np.float32)
+        x = np.repeat(y[:, None], 3, axis=1)[None]          # grey ramp
+        out = self.App._hdr_rolloff(x, 4.0)
+        ly = self._lum(out)[0]
+        self.assertLessEqual(float(ly.max()), 4.0 + 1e-4)
+        below = y <= 0.6 * 4.0
+        np.testing.assert_allclose(ly[below], y[below], rtol=1e-5, atol=1e-6)
+        self.assertTrue(bool(np.all(np.diff(ly) >= -1e-5)))   # order kept (float32 at the top)
+        # no kink: just past the shoulder it still follows the line
+        i = int(np.searchsorted(y, 0.6 * 4.0 + 0.05))
+        self.assertAlmostEqual(float(ly[i]), float(y[i]), delta=0.01)
+
+    def test_colour_ratios_are_kept(self):
+        np = self.np
+        x = np.array([[[12.0, 6.0, 3.0]]], np.float32)
+        out = self.App._hdr_rolloff(x, 2.0)[0, 0]
+        self.assertLess(float(out[0]), 12.0)
+        self.assertAlmostEqual(float(out[0] / out[1]), 2.0, places=4)
+        self.assertAlmostEqual(float(out[1] / out[2]), 2.0, places=4)
+
+    def test_the_slider_is_wired_on_both_paths(self):
+        src = open("ai_toolbox.py", encoding="utf-8").read()
+        self.assertIn('self.usc_ai_max_var = tk.DoubleVar(value=1.0)', src)
+        self.assertIn('("Max (nits)", self.usc_ai_max_var', src)
+        # preview (_usc_merge_wan) and render (_usc_ai_apply) both cap
+        for fn in ("    def _usc_merge_wan", "    def _usc_ai_apply"):
+            i = src.index(fn)
+            body = src[i:src.index("\n    def ", i + 10)]
+            self.assertIn("self._usc_ai_cap(self._hdr_ai_merge(", body)
+
+
 class TestHdrMlHook(unittest.TestCase):
     """The socket for a highlight-reconstruction model. No model is
     bundled: the published ones are mostly MIT or Apache on the CODE
