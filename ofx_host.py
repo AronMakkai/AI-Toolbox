@@ -1349,6 +1349,13 @@ def render_job(job, say=print):
 
 
 def main(argv):
+    # one encoding for what goes back to the app, whatever the console's
+    # (Windows pipes default to cp1252, which cannot hold every name)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     if len(argv) >= 3 and argv[1] == "describe":
         # the plugin may print to stdout itself: the answer goes last,
         # on a line of its own

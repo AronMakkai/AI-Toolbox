@@ -15,6 +15,10 @@ import ofx_node     # noqa: E402
 
 
 def main(argv):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     import numpy as np
     import OpenEXR
     import Imath

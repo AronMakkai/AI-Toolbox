@@ -109,7 +109,8 @@ def describe(path, timeout=120):
     """Ask the host program what a plugin is. Raises with what the
     plugin (or the loader) said when it cannot be read."""
     r = subprocess.run([python(), HOST, "describe", path],
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout,
+                       encoding="utf-8", errors="replace")
     i = r.stdout.rfind("OFXJSON ")
     if i < 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
@@ -232,7 +233,7 @@ def run(app, src, out_dir, opts=None, log=print, frame_files=None,
         + (f", as layer \u201c{job['layer']}\u201d" if job["layer"] else ""))
     proc = subprocess.Popen([python(), HOST, "render", jf],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True)
+                            text=True, encoding="utf-8", errors="replace")
     err, done = None, False
     try:
         for line in proc.stdout:
