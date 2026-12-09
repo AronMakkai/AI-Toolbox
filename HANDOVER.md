@@ -609,3 +609,8 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - Was: Gaussian blur of the gain map → mean-preserving, so thin bright areas near a blown core lost their gain (looked inverted: harder cut-out, darker surround).
 - Now `_hdr_soften_gain(gain, soft, y, knee, boost)`: floor = per-pixel gain; glow = sqrt(2 × mean of a wide and a tight (σ/4) blur of the over-knee amount), computed at 384 px wide; edge stop = smoothstep on luminance (0.15×knee → knee) so dark silhouettes are not lifted; result = max(gain, 1 + (boost−1)·glow). After Rempel et al., LDR2HDR (SIGGRAPH 2007).
 - `HDR_SOFTS`: Low 0.02, Medium 0.05, High 0.10, new Extra wide 0.20 (fraction of width).
+
+## 2026-12-09 — Compare shows Expansion Studio previews
+
+- `CompareView.studio_preview(n, key)`: with a model preview up in Expansion Studio (`app._usc_view_model`, `_usc_up_float`), Compare uses it as the Selected side (note: "Preview: <model> (not rendered)"), against the chosen other node. RGB only. The `_usc_models_changed` wrapper in `_watch_models` refreshes Compare (debounced) when a preview appears, changes or goes.
+- Not done for Upscale / Detail / Lens previews.

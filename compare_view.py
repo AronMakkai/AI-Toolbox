@@ -468,6 +468,40 @@ class CompareView:
         if tid is None:
             return self._say(b, "Nothing comes before this node.")
         pa, pb = self.result_path(nid), self.result_path(tid)
+        # Expansion Studio with a model's Preview up: that preview is
+        # the Selected side (with the settings as they are now), so a
+        # look can be judged against another node before any Render.
+        pv = self.studio_preview(n, key)
+        if pv is not None and pb and self.layer.get() == RGB:
+            b["note"].configure(
+                text=f"Preview: {pv[0]} (not rendered)  \u00b7  Other: "
+                     f"{self._label(node(ui.script, tid))}"
+                     f"  \u00b7  frame {frame + 1}")
+            self._token += 1
+            token = self._token
+
+            def work_pv():
+                import numpy as np
+                other = self.picture(pb, frame)
+                if other is None:
+                    return None
+                mine = np.asarray(self.app._e2m_exposed_display(
+                    np.nan_to_num(np.asarray(pv[1], np.float32))))
+                if mine.shape[:2] != other.shape[:2]:
+                    import cv2
+                    mine = cv2.resize(mine, (other.shape[1], other.shape[0]),
+                                      interpolation=cv2.INTER_AREA)
+                return mine, other
+
+            def done_pv(res, err):
+                if token != self._token:
+                    return
+                if err or not res:
+                    return self._say(b, f"Could not read frame {frame + 1}"
+                                        + (f": {err}" if err else "."))
+                self._shown = res
+                self.draw()
+            return ui._bg(work_pv, done_pv)
         missing = [self._label(node(ui.script, i))
                    for i, p in ((nid, pa), (tid, pb)) if not p]
         if missing:
@@ -495,6 +529,22 @@ class CompareView:
             self._shown = res
             self.draw()
         ui._bg(work, done)
+
+    def studio_preview(self, n, key):
+        """(model name, scene-linear Rec.709 float) of the preview
+        Expansion Studio has up for the frame on screen; None when the
+        open node is not one, or nothing is previewed there."""
+        app = self.app
+        if n is None or n.get("type") != "upscale" or key != "upscale":
+            return None
+        m = getattr(app, "_usc_view_model", None)
+        px = getattr(app, "_usc_up_float", None)
+        if not m or px is None:
+            return None
+        try:
+            return app.USC_MODEL_NAMES[m], px
+        except Exception:
+            return None
 
     def added(self, nid, pa, frame, shows):
         """The layers this node's result has that its source's has not,

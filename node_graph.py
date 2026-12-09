@@ -3311,6 +3311,17 @@ class NodeGraphUI:
                 self._whole_shot_hint()
             except Exception:
                 pass
+            # a preview came up, changed or went: Compare shows it
+            cmp_ = getattr(self, "compare", None)
+            if cmp_ is not None and cmp_.on.get() \
+                    and not self.__dict__.get("_cmp_pv_job"):
+                def go():
+                    self._cmp_pv_job = None
+                    try:
+                        cmp_.refresh()
+                    except Exception:
+                        pass
+                self._cmp_pv_job = app.after(80, go)
             return out
         app._usc_models_changed = changed
 
