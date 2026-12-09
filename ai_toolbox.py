@@ -9754,18 +9754,19 @@ def cs_convert(a, src, dst):
         knee = float(min(0.95, max(0.0, knee)))
         gain = np.ones_like(y)
         hi = y > knee
+        boost = float(peak_nits) / cls.HDR_SDR_WHITE
         if np.any(hi):
             t = (y[hi] - knee) / max(1e-6, 1.0 - knee)
-            boost = float(peak_nits) / cls.HDR_SDR_WHITE
             gain[hi] = 1.0 + (boost - 1.0) * (t * t)
-        gain = cls._hdr_soften_gain(gain, soft)
+        gain = cls._hdr_soften_gain(gain, soft, y=y, knee=knee, boost=boost)
         return (lin * gain[..., None]) * cls.HDR_SDR_WHITE
 
     # Softness of the Tone map expansion: how far the gain falls off
     # around an expanded area, as a fraction of the frame's width (so a
     # preview and a 4K render look the same).
-    HDR_SOFTS = (("Off  (hard edge)", 0.0), ("Low", 0.004),
-                 ("Medium", 0.012), ("High  (wide fall-off)", 0.03))
+    HDR_SOFTS = (("Off  (hard edge)", 0.0), ("Low", 0.02),
+                 ("Medium", 0.05), ("High  (wide fall-off)", 0.10),
+                 ("Extra wide", 0.20))
 
     @classmethod
     def _hdr_soft(cls, label):
@@ -9776,9 +9777,36 @@ def cs_convert(a, src, dst):
         return 0.0
 
     @staticmethod
-    def _hdr_soften_gain(gain, soft):
-        """The gain map with a Gaussian fall-off of `soft` x width. Only
-        the gain is blurred -- the picture's own detail is untouched."""
+    def _hdr_soften_gain(gain, soft, y=None, knee=0.6, boost=None):
+        """Softness: a glow of gain AROUND each expanded area, on top
+        of the per-pixel gain -- never instead of it.
+
+        The first version blurred the gain map itself. A blur keeps the
+        mean, so a big blown core kept its gain while everything thin
+        around it (bright sky between branches, the gradient next to
+        the sun) was averaged with its gain-1 surroundings and went
+        DARK: the highlight came out as a harder cut-out than with
+        Softness off. That is the known failure of a plain blurred
+        expansion map, and the fix is the shape of Rempel et al.'s
+        LDR2HDR "brightness enhancement function" (SIGGRAPH 2007):
+
+          floor   the per-pixel gain stays as it is (Off is the least
+                  any pixel gets);
+          smooth  how far over the knee each pixel is (0..1), blurred
+                  WIDE at two scales -- a tight one that hugs the
+                  source and a broad one that carries the fall-off --
+                  and normalised so a large source reaches full
+                  strength at its edge;
+          stop    the spill only lifts pixels that are themselves
+                  fairly bright (sky beside the sun), fading to nothing
+                  on dark ones, so a silhouette in front of the light
+                  keeps its edge and its blacks. A cheap stand-in for
+                  their gradient flood-fill, and continuous, so it
+                  cannot flicker from frame to frame.
+
+        `soft` = the broad blur's sigma as a fraction of the width.
+        Blurred on a small copy (the map is smooth), so 4K costs what a
+        preview does."""
         import numpy as np
         try:
             soft = float(soft or 0.0)
@@ -9787,10 +9815,35 @@ def cs_convert(a, src, dst):
         g = np.asarray(gain, np.float32)
         if soft <= 0.0 or g.ndim != 2 or float(g.max()) <= 1.0:
             return g
-        sigma = max(0.3, soft * g.shape[1])
         import cv2
-        return cv2.GaussianBlur(g, (0, 0), sigmaX=sigma, sigmaY=sigma,
+        h, w = g.shape
+        if boost is None:
+            boost = float(g.max())
+        span = max(1e-6, float(boost) - 1.0)
+        e = np.clip((g - 1.0) / span, 0.0, 1.0)      # 0..1 over the knee
+        sw = min(w, 384)
+        sh = max(1, int(round(h * sw / float(w))))
+        small = cv2.resize(e, (sw, sh), interpolation=cv2.INTER_AREA)
+        sig = max(0.5, soft * sw)
+        wide = cv2.GaussianBlur(small, (0, 0), sigmaX=sig, sigmaY=sig,
                                 borderType=cv2.BORDER_REPLICATE)
+        tight = cv2.GaussianBlur(small, (0, 0), sigmaX=max(0.5, sig / 4),
+                                 sigmaY=max(0.5, sig / 4),
+                                 borderType=cv2.BORDER_REPLICATE)
+        # x2: the edge of a large flat source blurs to one half
+        glow = np.clip(2.0 * (0.5 * wide + 0.5 * tight), 0.0, 1.0)
+        # A blur thins a small source out to almost nothing, so the wide
+        # settings reached no further than the narrow ones. The root
+        # lifts the tail: the fall-off is visibly wider, and a larger
+        # source still glows more than a small one.
+        glow = np.sqrt(glow)
+        glow = cv2.resize(glow, (w, h), interpolation=cv2.INTER_LINEAR)
+        if y is not None:
+            k = max(1e-3, float(knee))
+            lo = 0.15 * k
+            t = np.clip((np.asarray(y, np.float32) - lo) / (k - lo), 0, 1)
+            glow = glow * (t * t * (3.0 - 2.0 * t))
+        return np.maximum(g, 1.0 + span * glow).astype(np.float32)
 
     @classmethod
     def _hdr_expand_frame(cls, rgb_code, peak_nits=1000.0, knee=0.60,
@@ -49936,9 +49989,12 @@ print("EXR write complete")
                 "Off: every pixel above the knee is expanded on\n"
                 "its own, so a highlight goes bright right up\n"
                 "to a hard edge.\n\n"
-                "Low / Medium / High: the expansion is feathered\n"
-                "around the highlight -- strongest in its middle,\n"
-                "falling away towards and past its edge.")
+                "Low ... Extra wide: a glow of expansion is\n"
+                "added AROUND each highlight, falling away with\n"
+                "distance -- the bright sky beside a blown sun\n"
+                "is lifted with it. Nothing gets darker than\n"
+                "with Off, and dark things in front of the\n"
+                "light (a silhouette) keep their edge.")
 
         def _tm_changed(*_a):
             # the preview on screen follows the setting at once

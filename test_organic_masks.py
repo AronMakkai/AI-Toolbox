@@ -5884,23 +5884,52 @@ class TestToneMapSoftness(unittest.TestCase):
         b = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.0)
         self.assertTrue(np.array_equal(a, b))
 
-    def test_soft_makes_the_edge_fall_off(self):
-        lin = self._frame()
-        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)[30, :, 1]
-        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.03)[30, :, 1]
-        # just inside the edge: less bright than the hard version
-        self.assertLess(soft[41], hard[41] * 0.8)
-        # the middle is still clearly expanded above SDR white
-        self.assertGreater(soft[60], App.HDR_SDR_WHITE * 2)
-        # inside the highlight it now rises from the edge to the middle
-        self.assertLess(soft[41], soft[50])
-        self.assertLessEqual(soft[50], soft[60] + 1e-3)
+    def test_soft_adds_a_glow_and_never_darkens(self):
+        lin = np.full((60, 120, 3), 0.4, np.float32)   # bright-ish sky
+        lin[20:40, 40:80] = 1.0
+        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.10)
+        # (the fault reported: softness made things darker than Off)
+        self.assertTrue(bool(np.all(soft >= hard - 1e-3)))
+        row_h, row_s = hard[30, :, 1], soft[30, :, 1]
+        self.assertAlmostEqual(float(row_s[60]), float(row_h[60]), delta=1.0)
+        # beside the highlight: lifted, and falling away with distance
+        self.assertGreater(row_s[38], row_h[38] * 1.5)
+        self.assertGreater(row_s[38], row_s[30])
+        self.assertGreater(row_s[30], row_s[10] - 1e-3)
+        # still below the highlight itself
+        self.assertLess(row_s[38], row_s[60])
+
+    def test_thin_bright_areas_near_a_source_keep_their_gain(self):
+        lin = np.full((60, 120, 3), 0.05, np.float32)
+        lin[20:40, 40:80] = 1.0
+        lin[10:50, 90] = 0.9                           # sky through branches
+        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.10)
+        self.assertGreaterEqual(float(soft[30, 90, 1]),
+                                float(hard[30, 90, 1]) - 1e-3)
+
+    def test_a_dark_silhouette_keeps_its_edge(self):
+        lin = np.full((60, 120, 3), 0.4, np.float32)
+        lin[20:40, 40:80] = 1.0
+        lin[:, 82:90] = 0.01                           # in front of the light
+        hard = App._hdr_expand_linear(lin, 1000.0, 0.6)
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.10)
+        self.assertTrue(np.allclose(soft[:, 83:89], hard[:, 83:89],
+                                    atol=1e-3))
+
+    def test_wider_setting_reaches_further(self):
+        lin = np.full((60, 400, 3), 0.4, np.float32)
+        lin[20:40, 40:80] = 1.0
+        lo = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.02)[30, 160, 1]
+        hi = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.20)[30, 160, 1]
+        self.assertGreater(hi, lo * 1.2)
 
     def test_far_from_any_highlight_nothing_moves(self):
         lin = np.full((60, 400, 3), 0.2, np.float32)
         lin[20:40, 10:30] = 1.0
         hard = App._hdr_expand_linear(lin, 1000.0, 0.6)
-        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.012)
+        soft = App._hdr_expand_linear(lin, 1000.0, 0.6, soft=0.02)
         self.assertTrue(np.allclose(hard[:, 300:], soft[:, 300:], rtol=1e-3))
 
     def test_a_frame_with_nothing_to_expand_is_untouched(self):
@@ -5915,6 +5944,8 @@ class TestToneMapSoftness(unittest.TestCase):
         self.assertLess(App._hdr_soft("Low"), App._hdr_soft("Medium"))
         self.assertLess(App._hdr_soft("Medium"),
                         App._hdr_soft("High  (wide fall-off)"))
+        self.assertLess(App._hdr_soft("High  (wide fall-off)"),
+                        App._hdr_soft("Extra wide"))
 
 
 class TestMovToExrLegalRange(unittest.TestCase):
