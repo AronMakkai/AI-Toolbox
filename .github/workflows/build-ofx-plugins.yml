@@ -1,0 +1,114 @@
+# Builds open-source OpenFX plugins from openfx-misc (GPL v2,
+# https://github.com/NatronGitHub/openfx-misc) for macOS (Apple Silicon
+# + Intel) and Windows, tries each in the app's host, and publishes the
+# bundles as the "ofx-plugins" pre-release.
+#
+# The plugins are not part of this app and none of their source is in
+# this repository: it is cloned at build time, and each bundle carries
+# the GPL licence text and the commits it was built from.
+#
+# Which plugins: tools/ofx_test/plugins.txt, one openfx-misc folder
+# name per line (a plugin that is one <Name>/<Name>.cpp).
+name: Build OpenFX plugins
+
+on:
+  push:
+    branches: [nodes_optimised]
+    paths:
+      - tools/ofx_test/plugins.txt
+      - .github/workflows/build-ofx-plugins.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python -m pip install numpy OpenEXR
+      - name: openfx-misc
+        run: |
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/NatronGitHub/openfx-misc.git misc
+          cd misc
+          {
+            echo "Built from https://github.com/NatronGitHub/openfx-misc"
+            echo "openfx-misc $(git rev-parse HEAD)"
+            git submodule status
+          } > ../SOURCE.txt
+          cat ../SOURCE.txt
+      - name: Build
+        run: |
+          M=misc
+          INC="-I$M/openfx/include -I$M/openfx/Support/include -I$M/openfx/Support/Plugins/include -I$M/SupportExt -I$M/openfx/Support/Library"
+          DEF="-DOFX_EXTENSIONS_NATRON -DOFX_EXTENSIONS_NUKE -DOFX_EXTENSIONS_TUTTLE -DOFX_EXTENSIONS_VEGAS -DOFX_SUPPORTS_OPENGLRENDER -DNDEBUG"
+          LIB="$M/openfx/Support/Library/ofxsCore.cpp $M/openfx/Support/Library/ofxsImageEffect.cpp $M/openfx/Support/Library/ofxsInteract.cpp $M/openfx/Support/Library/ofxsLog.cpp $M/openfx/Support/Library/ofxsMultiThread.cpp $M/openfx/Support/Library/ofxsParams.cpp $M/openfx/Support/Library/ofxsProperty.cpp $M/openfx/Support/Library/ofxsPropertyValidation.cpp $M/SupportExt/ofxsThreadSuite.cpp"
+          mkdir -p out
+          for P in $(grep -v '^#' tools/ofx_test/plugins.txt | tr -d '\r'); do
+            B=out/$P.ofx.bundle
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              mkdir -p $B/Contents/MacOS $B/Contents/Resources
+              clang++ -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
+                -O2 -std=c++11 -fvisibility=hidden -Wno-deprecated-declarations -DGL_SILENCE_DEPRECATION \
+                $INC $DEF $LIB $M/$P/$P.cpp -framework OpenGL -o $B/Contents/MacOS/$P.ofx
+              codesign --force --sign - $B/Contents/MacOS/$P.ofx
+              lipo -info $B/Contents/MacOS/$P.ofx
+            else
+              mkdir -p $B/Contents/Win64 $B/Contents/Resources
+              g++ -shared -static -static-libgcc -static-libstdc++ \
+                -O2 -std=c++11 -DNOMINMAX -D_WIN32_WINNT=0x0600 -DWINVER=0x0600 \
+                $INC $DEF $LIB $M/$P/$P.cpp -lopengl32 -o $B/Contents/Win64/$P.ofx
+            fi
+            cp $M/$P/*.png $M/$P/*.svg $B/Contents/Resources/ 2>/dev/null || true
+            cp $M/LICENSE $B/Contents/Resources/LICENSE-GPLv2.txt
+            cp SOURCE.txt $B/Contents/Resources/SOURCE.txt
+          done
+      - name: Try each in the app's host
+        run: |
+          for P in $(grep -v '^#' tools/ofx_test/plugins.txt | tr -d '\r'); do
+            python tools/ofx_test/try_plugin.py out/$P.ofx.bundle
+          done
+      - name: Zip
+        run: |
+          cd out
+          OS=$([ "$RUNNER_OS" = "macOS" ] && echo mac || echo windows)
+          for B in *.ofx.bundle; do
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              ditto -c -k --keepParent "$B" "../${B%.ofx.bundle}-$OS.zip"
+            else
+              7z a -tzip "../${B%.ofx.bundle}-$OS.zip" "$B" > /dev/null
+            fi
+          done
+          ls -la ..
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ofx-${{ matrix.os }}
+          path: "*.zip"
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: out, merge-multiple: true}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la out
+          gh release delete ofx-plugins --yes --cleanup-tag || true
+          gh release create ofx-plugins out/* --target "${{ github.sha }}" --prerelease \
+            --title "OpenFX plugins for Studio Toolbox (openfx-misc builds)" \
+            --notes "Open-source OpenFX plugins from openfx-misc (https://github.com/NatronGitHub/openfx-misc), GPL v2, built unmodified for macOS (Apple Silicon + Intel) and Windows. Each bundle holds the licence (Contents/Resources/LICENSE-GPLv2.txt) and the exact source commits (SOURCE.txt).
+
+          Unzip, then in Studio Toolbox: Setup -> OpenFX plugins -> Install plugin... and pick the .ofx.bundle."
