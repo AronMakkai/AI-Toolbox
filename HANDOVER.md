@@ -614,3 +614,12 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 
 - `CompareView.studio_preview(n, key)`: with a model preview up in Expansion Studio (`app._usc_view_model`, `_usc_up_float`), Compare uses it as the Selected side (note: "Preview: <model> (not rendered)"), against the chosen other node. RGB only. The `_usc_models_changed` wrapper in `_watch_models` refreshes Compare (debounced) when a preview appears, changes or goes.
 - Not done for Upscale / Detail / Lens previews.
+
+## 2026-12-09 — OpenFX plugins as nodes (own host, no Natron)
+
+- `ofx_host.py`: an OpenFX image-effect host in ctypes. Suites: property, image effect, parameter, memory, multi-thread (real threads), message, progress, time line. Offers: filter / general / generator contexts, one input (Source), 32-bit float RGBA (or RGB / Alpha), whole frame, CPU, frames at other times, params Integer/Double/Boolean/Choice/StrChoice/String/Custom/RGB/RGBA/2D/3D + Group/Page (one value each, no animation). Not offered: OpenGL/GPU, overlays, parametric params, tiles, 8/16-bit.
+  - Variadic param calls (`paramGetValue(param, ...)`) cannot be declared in ctypes: `variadic()` declares fixed arguments placed where each ABI puts the variable ones (`ABI` = regs / slots (Win64) / stack (Apple Silicon)). `tools/ofx_test/testgain.c` fails its render if any set/get comes back wrong; CI builds and runs it on Windows and macOS (`test_ofx.py`).
+  - Always run as a program (`describe <bundle>` → `OFXJSON {...}`; `render job.json` → `P k n` / `L text` / `E error` / `D`), never loaded into the app: a plugin crash cannot take the app down. `OFX_HOST_DEBUG=1` logs unknown properties a plugin asked for.
+- `ofx_node.py`: install (copy to `~/.ai_toolbox/ofx/`, in place for the system OFX folder; quarantine flag removed on macOS), `plugins.json` list, remove, and the estimator contract (`run`) → node type `ofx` (`ESTIMATORS`). Settings: `settings.ofx = {bundle, id, label, values{name: [..]}, layer}`.
+- `node_graph.py`: + Node → OpenFX sub-menu (`_menu_ofx`), `_ofx_panel` (controls generated from the plugin's parameters), `ofx_install_dialog`, `setup_ofx_card` (Setup → OpenFX plugins).
+- Tested with the OpenFX SDK examples built on Linux (Basic, Invert, ChoiceParams, Generator, Retimer, Tester — both the plain-C and the Support-library ones). No commercial plugin has been tried.

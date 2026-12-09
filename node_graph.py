@@ -66,6 +66,7 @@ NODE_TYPES = (
     ("motionblur", "AdjustMotionBlur",  None),
     ("retime",    "Retime",             None),
     ("exrselect", "EXR Select",         None),
+    ("ofx",       "OpenFX",             None),
     ("merge",     "EXR Merge",          None),
     ("output",    "Output",             None),
 )
@@ -2153,7 +2154,8 @@ ESTIMATORS = {"depth": ("depth_node", "Z_Depth"),
               "normals": ("normals_node", "NORMALS"),
               "motionblur": ("motionblur_node", "MotionBlur"),
               "retime": ("retime_node", "Retime"),
-              "exrselect": ("exrselect_node", "EXR_Select")}
+              "exrselect": ("exrselect_node", "EXR_Select"),
+              "ofx": ("ofx_node", "OpenFX")}
 
 
 def estimator(t):
@@ -2760,7 +2762,8 @@ NODE_NAME = {"exr": ("MOV \u2192", "EXR"),
              "normals": ("Normals", "MoGe-2 S"),
              "motionblur": ("Adjust", "MotionBlur"),
              "retime": ("Retime", "RIFE"),
-             "exrselect": ("EXR", "Select")}
+             "exrselect": ("EXR", "Select"),
+             "ofx": ("OpenFX", "plugin")}
 
 
 def block_type(t):
@@ -4226,6 +4229,8 @@ class NodeGraphUI:
             self._motionblur_panel(n, head)
         elif t == "exrselect":
             self._exrselect_panel(n, head, line)
+        elif t == "ofx":
+            self._ofx_panel(n, head, line, buttons)
         else:
             head("EXR Merge", "The branch wired in from below becomes a named "
                  "layer of the stream passing through.")
@@ -4568,6 +4573,182 @@ class NodeGraphUI:
                             "source frame nearest to it." if retime
                             else ""))
 
+    def _ofx_panel(self, n, head, line, buttons):
+        """An OpenFX plugin: a control for each parameter it declares
+        (sliders for numbers with a range, boxes for the rest, a tick,
+        a dropdown), grouped as the plugin groups them."""
+        import ofx_node
+        app, at, nid = self.app, self.at, n["id"]
+        opts = ofx_node.options(n)
+        info = ofx_node.find(opts["id"], opts.get("bundle")) \
+            if opts["id"] else None
+        head(opts.get("label") or "OpenFX",
+             "An OpenFX plugin, run by the host built into this app.")
+        if info is None:
+            c = app._card(self.block_body, "Plugin")
+            line(c, (f"\u201c{opts.get('label') or opts['id']}\u201d is not "
+                     "installed on this machine.") if opts["id"] else
+                 "No plugin chosen: add this node from + Node \u2192 OpenFX.",
+                 fg="#FF8A80")
+            buttons(c, ("Install OpenFX plugin\u2026",
+                        lambda: ofx_install_dialog(app, self)))
+            return
+        if info.get("problems"):
+            c = app._card(self.block_body, "Cannot run here")
+            line(c, "; ".join(info["problems"]) + ".", fg="#FF8A80")
+
+        def put(name, value):
+            st = dict(((n.get("settings") or {}).get("ofx") or {}))
+            vals = dict(st.get("values") or {})
+            if vals.get(name) == value:
+                return
+            vals[name] = value
+            st["values"] = vals
+            n.setdefault("settings", {})["ofx"] = st
+            self.status.pop(nid, None)
+            self.redraw()
+
+        def cur(pr):
+            v = opts["values"].get(pr["name"])
+            d = list(pr.get("default") or [])
+            return list(v) if isinstance(v, (list, tuple)) \
+                and len(v) == pr["n"] else d
+
+        def finite(pr, k):
+            try:
+                lo, hi = pr["display_min"][k], pr["display_max"][k]
+            except Exception:
+                return None
+            return (lo, hi) if abs(lo) < 1e6 and abs(hi) < 1e6 and hi > lo \
+                else None
+
+        cards = {}
+
+        def card_for(pr):
+            g = pr.get("parent") or ""
+            if g not in cards:
+                gp = next((q for q in info["params"]
+                           if q["name"] == g and q["type"] == "Group"), None)
+                cards[g] = app._card(self.block_body,
+                                     (gp or {}).get("label") or "Parameters")
+            return cards[g]
+
+        def label_row(c, pr):
+            row = tk.Frame(c, bg=at.S)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=pr["label"][:22], font=at.FSM, bg=at.S,
+                     fg=at.G, width=16, anchor="w").pack(side="left")
+            if pr.get("hint"):
+                i = tk.Label(row, text="\u24d8", font=at.FSM, bg=at.S,
+                             fg="#555555", cursor="hand2")
+                i.pack(side="left")
+                app._tooltip(pr["hint"])(i)
+            return row
+
+        shown = 0
+        for pr in info["params"]:
+            typ = pr["type"]
+            if pr.get("secret") or typ in ("Group", "Page", "PushButton") \
+                    or not pr.get("n"):
+                continue
+            shown += 1
+            c = card_for(pr)
+            val = cur(pr)
+            name = pr["name"]
+            if typ == "Boolean":
+                self._p_tick(c, pr["label"], bool(val[0]),
+                             lambda v, name=name: put(name, [int(bool(v))]),
+                             tip=pr.get("hint") or None)
+            elif typ == "Choice" and pr.get("options"):
+                table = [(str(i), o) for i, o in enumerate(pr["options"])]
+                i0 = min(max(int(val[0]), 0), len(table) - 1)
+                self._p_combo(c, pr["label"][:16], table, str(i0),
+                              lambda v, name=name: put(name, [int(v)]),
+                              tip=pr.get("hint") or None)
+            elif pr["kind"] == "s":
+                row = label_row(c, pr)
+                v = tk.StringVar(value=str(val[0]))
+                e = tk.Entry(row, textvariable=v, font=at.FSM, bg=at.S2,
+                             fg=at.W, insertbackground=at.W, relief="flat",
+                             highlightthickness=1, highlightbackground=at.BD)
+                e.pack(side="left", fill="x", expand=True, padx=(4, 0))
+                for ev in ("<Return>", "<FocusOut>"):
+                    e.bind(ev, lambda _e, v=v, name=name: put(name, [v.get()]))
+                self._block_vars[name] = v
+            else:
+                # numbers: one slider (when the plugin gives a range) or
+                # one box per value
+                integer = pr["kind"] == "i"
+                tvars = []
+
+                svbox = []
+
+                def commit(name=name, tvars=tvars, integer=integer,
+                           fallback=tuple(val), svbox=svbox):
+                    out = []
+                    for k, tv in enumerate(tvars):
+                        try:
+                            x = float(tv.get())
+                        except Exception:
+                            x = float(fallback[k])
+                        out.append(int(round(x)) if integer else x)
+                    put(name, out)
+                    if svbox:                     # the slider follows a typed value
+                        try:
+                            svbox[0].set(float(out[0]))
+                        except Exception:
+                            pass
+                rng = finite(pr, 0) if pr["n"] == 1 else None
+                row = label_row(c, pr)
+                for k in range(pr["n"]):
+                    tv = tk.StringVar(value=(str(int(val[k])) if integer
+                                             else f"{float(val[k]):g}"))
+                    tvars.append(tv)
+                    e = tk.Entry(row, textvariable=tv, font=at.FM, bg=at.S2,
+                                 fg=at.W, insertbackground=at.W, width=7,
+                                 relief="flat", highlightthickness=1,
+                                 highlightbackground=at.BD, justify="right")
+                    e.pack(side="right" if rng else "left", padx=(4, 0))
+                    for ev in ("<Return>", "<FocusOut>"):
+                        e.bind(ev, lambda _e, commit=commit: commit())
+                if rng:
+                    lo, hi = rng
+                    res = 1 if integer else max((hi - lo) / 200.0, 1e-6)
+                    sv = tk.DoubleVar(value=float(val[0]))
+                    svbox.append(sv)
+
+                    def slid(_v, sv=sv, tv=tvars[0], integer=integer):
+                        x = sv.get()
+                        tv.set(str(int(round(x))) if integer else f"{x:g}")
+                    sc = tk.Scale(row, variable=sv, from_=lo, to=hi,
+                                  resolution=res, orient="horizontal",
+                                  bg=at.S, fg=at.W, troughcolor=at.BD,
+                                  highlightthickness=0, bd=0, showvalue=False,
+                                  activebackground=at.R, command=slid)
+                    sc.pack(side="left", fill="x", expand=True)
+                    sc.bind("<ButtonRelease-1>",
+                            lambda _e, commit=commit: commit())
+                self._block_vars[name] = tvars[0]
+        if not shown:
+            c = app._card(self.block_body, "Parameters")
+            line(c, "This plugin has no parameters.")
+        c = app._card(self.block_body, "Output")
+        lay = ofx_node.layer_name(opts)
+
+        def set_layer(v):
+            st = dict(((n.get("settings") or {}).get("ofx") or {}))
+            st["layer"] = bool(v)
+            self.set_node(nid, settings={"ofx": st})
+        self._p_tick(c, self.ADD_LAYER, opts["layer"], set_layer,
+                     tip="Off: the plugin's result is the picture (the\n"
+                         "main R, G, B).\n\n"
+                         "On: the picture stays as it came in and the\n"
+                         f"result is added as {lay}.R / {lay}.G / {lay}.B.")
+        buttons(c, ("Reset values", lambda: (
+            n.setdefault("settings", {}).__setitem__(
+                "ofx", dict(opts, values={})),
+            self.status.pop(nid, None), self._block_panel(n))))
+
     def _exrselect_panel(self, n, head, line):
         """EXR Select: which layer of what arrives becomes the picture."""
         import exrselect_node as xs
@@ -4889,6 +5070,11 @@ class NodeGraphUI:
             sub_y = ty + 16
         else:
             l1, l2 = NODE_NAME.get(t, (_LABEL[t], ""))
+            if t == "ofx":                       # the plugin's own name
+                lab = str(((n.get("settings") or {}).get("ofx") or {})
+                          .get("label") or "")
+                if lab:
+                    l1, l2 = lab[:max(6, int(w / 8))], "OpenFX"
             if w < 84 and t == "fixframes":
                 l1 = "Fix"                      # crowded: "Fix" / "Frames"
             cv.create_text(x + 9, y + 13, anchor="w", text=l1, font=at.FSM,
@@ -5119,12 +5305,47 @@ class NodeGraphUI:
         node that is only hand work is not offered."""
         if t in self.HIDDEN_WITHOUT_SHOT and not self.shot_mode:
             return
+        if t == "ofx":
+            return self._menu_ofx(menu, prefix, command)
         if t in SHOT_ONLY and self.shot_mode:
             menu.add_command(label=f"{prefix}{_LABEL[t]}  \u2014  {SHOT_NOTE}",
                              command=command, foreground=COL_SHOT,
                              activeforeground="#FF8A80")
         else:
             menu.add_command(label=prefix + _LABEL[t], command=command)
+
+    def _menu_ofx(self, menu, prefix, command):
+        """OpenFX in a node menu: a sub-menu of the installed plugins.
+        Choosing one adds the node (as `command` does for any type) and
+        gives it that plugin."""
+        import ofx_node
+        plugins = ofx_node.installed()
+        sub = tk.Menu(menu, tearoff=0)
+
+        def add(pl):
+            before = {n["id"] for n in self.script["nodes"]}
+            command()
+            for n in self.script["nodes"]:
+                if n["id"] not in before and n["type"] == "ofx":
+                    self.set_node(n["id"], settings={"ofx": {
+                        "bundle": pl.get("bundle", ""), "id": pl["id"],
+                        "label": pl.get("label") or pl["id"],
+                        "values": {}, "layer": False}})
+        for pl in sorted(plugins, key=lambda q: (q.get("group") or "",
+                                                 q.get("label") or q["id"])):
+            lab = pl.get("label") or pl["id"]
+            if pl.get("group"):
+                lab = f"{pl['group']}  /  {lab}"
+            if pl.get("problems"):
+                sub.add_command(label=lab + "   (cannot run here)",
+                                state="disabled")
+            else:
+                sub.add_command(label=lab, command=lambda pl=pl: add(pl))
+        if plugins:
+            sub.add_separator()
+        sub.add_command(label="Install OpenFX plugin\u2026",
+                        command=lambda: ofx_install_dialog(self.app, self))
+        menu.add_cascade(label=prefix + "OpenFX", menu=sub)
 
     def _type_menu(self, e, cmd, prefix="", dy=0):
         m = tk.Menu(self.app, tearoff=0)
@@ -5622,6 +5843,8 @@ class NodeGraphUI:
                                 "on the left.",
                       "exrselect": "EXR Select \u2014 the layer is chosen on "
                                    "the left.",
+                      "ofx": "OpenFX \u2014 the plugin's parameters are on "
+                             "the left.",
                       "output": "Output \u2014 where and how the script writes "
                                 "is on the left.",
                       "input": "Input \u2014 what the script reads is on the "
@@ -8698,7 +8921,155 @@ def install(app):
         setup_models_card(app)
     except Exception:
         pass
+    try:
+        setup_ofx_card(app)
+    except Exception:
+        pass
     return ui
+
+
+def ofx_install_dialog(app, ui=None, folder=False):
+    """Setup -> Install OpenFX plugin...: choose a plugin, have the host
+    read it, list it. Says in a pop-up (and the Setup log) what was
+    added, or why it could not be."""
+    import threading
+    from tkinter import filedialog
+    import ofx_node
+    start = next((d for d in ofx_node.system_dirs() if os.path.isdir(d)),
+                 os.path.expanduser("~"))
+    if folder:
+        path = filedialog.askdirectory(
+            parent=app, initialdir=start,
+            title="A .ofx.bundle, or a folder of them")
+    else:
+        path = filedialog.askopenfilename(
+            parent=app, initialdir=start,
+            title="OpenFX plugin (.ofx.bundle, or the .ofx inside it)",
+            filetypes=[("OpenFX plugin", "*.bundle *.ofx"),
+                       ("All files", "*")])
+    if not path:
+        return
+    paths = [path]
+    if os.path.isdir(path) and not path.rstrip("/\\").lower().endswith(".bundle"):
+        inside = sorted(os.path.join(path, f) for f in os.listdir(path)
+                        if f.lower().endswith(".ofx.bundle"))
+        paths = inside or [path]
+    box = {"added": [], "errors": []}
+
+    def log(text, tag="hi"):
+        try:
+            app.after(0, lambda: app.log(app.setup_log, text, tag))
+        except Exception:
+            pass
+
+    def work():
+        for p in paths:
+            log(f"OpenFX: reading {os.path.basename(p)}\u2026")
+            try:
+                box["added"] += ofx_node.install(p, log=log)
+            except Exception as ex:
+                box["errors"].append(f"{os.path.basename(p)}: {ex}")
+                log(f"\u2716 {os.path.basename(p)}: {ex}", "err")
+        box["done"] = True
+
+    def poll():
+        if not box.get("done"):
+            return app.after(200, poll)
+        ok = [p for p in box["added"] if not p.get("problems")]
+        bad = [p for p in box["added"] if p.get("problems")]
+        text = ""
+        if ok:
+            text += "Added to + Node \u2192 OpenFX:\n\n" + "\n".join(
+                "  " + (p.get("label") or p["id"]) for p in ok)
+        if bad:
+            text += "\n\nListed, but cannot run in this host:\n\n" + "\n".join(
+                f"  {p.get('label') or p['id']} \u2014 "
+                + "; ".join(p["problems"]) for p in bad)
+        if box["errors"]:
+            text += "\n\nCould not be read:\n\n" + "\n".join(
+                "  " + e for e in box["errors"])
+        try:
+            (messagebox.showinfo if ok else messagebox.showwarning)(
+                "OpenFX plugin", text.strip() or "Nothing was added.",
+                parent=app)
+        except Exception:
+            pass
+        fresh = app.__dict__.get("_ofx_setup_refresh")
+        if fresh:
+            fresh()
+        if ui is not None and ui.sel:
+            n = node(ui.script, ui.sel)
+            if n is not None and n["type"] == "ofx":
+                ui._block_panel(n)
+    threading.Thread(target=work, daemon=True).start()
+    app.after(200, poll)
+
+
+def setup_ofx_card(app):
+    """Setup & Install: the OpenFX plugins that are installed, with
+    Install... and Remove."""
+    import sys
+    import ofx_node
+    at_ = sys.modules[type(app).__module__]
+    comp = getattr(app, "_setup_comp_frame", None)
+    if comp is None:
+        return
+    # (comp is the inside of the Components card: one up is the card,
+    # two up the page the cards are stacked on)
+    card = app._card(comp.master.master, "OpenFX plugins")
+    try:
+        card.master.pack_configure(after=comp.master)
+    except Exception:
+        pass
+    tk.Label(card, text="Third-party OpenFX effects as nodes (+ Node \u2192 "
+                        "OpenFX). CPU plugins that take 32-bit float "
+                        "pictures; no GPU rendering or on-screen handles. "
+                        "Many commercial plugins are licensed for specific "
+                        "hosts and will refuse to load here.",
+             font=at_.FSM, bg=at_.S, fg=at_.G, justify="left", anchor="w",
+             wraplength=330).pack(anchor="w", pady=(0, 4))
+    row = tk.Frame(card, bg=at_.S)
+    row.pack(fill="x", pady=(0, 4))
+    app._mkbtn(row, "Install plugin\u2026",
+               lambda: ofx_install_dialog(app, getattr(app, "node_graph",
+                                                       None))).pack(side="left")
+    app._mkbtn(row, "Install folder\u2026",
+               lambda: ofx_install_dialog(app, getattr(app, "node_graph", None),
+                                          folder=True)).pack(side="left",
+                                                             padx=(4, 0))
+    listing = tk.Frame(card, bg=at_.S)
+    listing.pack(fill="x")
+
+    def refresh():
+        for w in listing.winfo_children():
+            w.destroy()
+        plugins = ofx_node.installed()
+        if not plugins:
+            tk.Label(listing, text="None installed.", font=at_.FSM, bg=at_.S,
+                     fg="#666666").pack(anchor="w")
+        for pl in plugins:
+            r = tk.Frame(listing, bg=at_.S)
+            r.pack(fill="x", pady=1)
+            bad = bool(pl.get("problems"))
+            tk.Label(r, text=("\u25cf " if not bad else "\u25cb ")
+                     + (pl.get("label") or pl["id"]), font=at_.FSM, bg=at_.S,
+                     fg=at_.W if not bad else "#FF8A80",
+                     anchor="w").pack(side="left")
+
+            def rm(pl=pl):
+                ofx_node.remove(pl["bundle"])
+                refresh()
+            x = tk.Label(r, text="Remove", font=at_.FSM, bg=at_.S,
+                         fg="#888888", cursor="hand2")
+            x.pack(side="right")
+            x.bind("<Button-1>", lambda _e, rm=rm: rm())
+            if bad:
+                tk.Label(listing, text="   cannot run: "
+                         + "; ".join(pl["problems"]), font=at_.FSM,
+                         bg=at_.S, fg="#888888", anchor="w", justify="left",
+                         wraplength=330).pack(anchor="w")
+    app._ofx_setup_refresh = refresh
+    refresh()
 
 
 def setup_models_card(app):
