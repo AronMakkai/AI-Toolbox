@@ -603,3 +603,9 @@ Built to the plan written in Aron's other chat (VDA Small only: Depth Pro 2 is r
 - Problem: Wan's detail MULTIPLIES the analytic level (`_hdr_ai_merge` modulates by gen/mean), so its brighter strokes go far past the Target peak (3732 nits on a 1000-nit peak in the test plate).
 - `usc_ai_max_var` (0.1–1.0, a share of the Target peak; label shows nits) on the Highlights tab. `_hdr_rolloff(scene, max_white)`: identity below 0.6 × max, tanh shoulder above, on luminance (colour ratios kept). `_usc_ai_cap` is applied in `_usc_merge_wan` (preview) and `_usc_ai_apply` (render, only when a Wan generation is in play). Default 1.0 = never past the Target peak.
 - Max and Amount redraw the Wan preview from the cache (debounced 60 ms). Saved with the node (usc_ prefix).
+
+## 2026-12-09 — Expansion Studio Softness redone
+
+- Was: Gaussian blur of the gain map → mean-preserving, so thin bright areas near a blown core lost their gain (looked inverted: harder cut-out, darker surround).
+- Now `_hdr_soften_gain(gain, soft, y, knee, boost)`: floor = per-pixel gain; glow = sqrt(2 × mean of a wide and a tight (σ/4) blur of the over-knee amount), computed at 384 px wide; edge stop = smoothstep on luminance (0.15×knee → knee) so dark silhouettes are not lifted; result = max(gain, 1 + (boost−1)·glow). After Rempel et al., LDR2HDR (SIGGRAPH 2007).
+- `HDR_SOFTS`: Low 0.02, Medium 0.05, High 0.10, new Extra wide 0.20 (fraction of width).
